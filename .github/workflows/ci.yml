@@ -92,6 +92,20 @@ jobs:
       - name: Offline tests
         run: uv run pytest -m "not live"
 
+  summary:
+    name: CI summary
+    if: ${{ always() }}
+    needs:
+      - check
+      # <template-only>
+      - template
+      # </template-only>
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a job failed or was cancelled
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
+
   # <template-only>
   # The template's own self-check: every tracked file classified in
   # template.toml, markers balanced, features and tokens valid. The tool's
