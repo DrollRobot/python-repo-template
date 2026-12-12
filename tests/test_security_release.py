@@ -470,6 +470,8 @@ class FakeGh:
 
     def api(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
         self.calls.append(f"{method} {path}")
+        if "/compare/" in path and path not in self.routes:
+            return {"behind_by": 0}
         return self.routes[path]
 
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
@@ -492,6 +494,7 @@ def a_pr(number: int = 7, **changes: Any) -> dict[str, Any]:
         "base": {"ref": "main"},
         "head": {"ref": "dependabot/uv/foo-1.1.0", "sha": f"{number:x}" * 40},
         "draft": False,
+        "commits": 1,
         "merged_at": None,
     }
     for key, value in changes.items():
@@ -549,7 +552,7 @@ def test_why_not_refuses_a_dependabot_commit_outside_the_two_files(main_repo: Pa
 
 @pytest.mark.unit
 def test_why_not_ignores_commits_by_others(main_repo: Path) -> None:
-    gh, pr = FakeGh(), a_pr()
+    gh, pr = FakeGh(), a_pr(commits=2)
     serve_pr(gh, pr)
     gh.routes[f"/repos/{REPO}/pulls/7/commits"].append(
         {"sha": "b" * 40, "author": {"login": "app[bot]"}}
@@ -565,6 +568,47 @@ def test_why_not_refuses_a_major_update(main_repo: Path) -> None:
     assert reason is not None
     assert "major" in reason
     assert "foo" in reason
+
+
+@pytest.mark.unit
+def test_lock_version_sets_collects_every_entry_of_a_name() -> None:
+    lock = a_lock("1.0.0", extra='[[package]]\nname = "foo"\nversion = "2.0.0"\n\n')
+    assert sr.lock_version_sets(lock)["foo"] == frozenset({"1.0.0", "2.0.0"})
+
+
+@pytest.mark.unit
+def test_why_not_refuses_a_changed_package_listed_twice(main_repo: Path) -> None:
+    gh, pr = FakeGh(), a_pr()
+    old = '[[package]]\nname = "numpy"\nversion = "1.26.0"\n\n'
+    new = '[[package]]\nname = "numpy"\nversion = "2.0.0"\n\n'
+    (main_repo / "uv.lock").write_text(a_lock("1.0.0", extra=old + new), encoding="utf-8")
+    sh(main_repo, "commit", "-qam", "dup")
+    # the first entry jumps a major version; the last entry stays the same
+    serve_pr(gh, pr, head_lock=a_lock("1.0.0", extra=new + new))
+    reason = sr.why_not(gh, REPO, pr, main_repo, "my-proj")
+    assert reason is not None
+    assert "numpy" in reason
+
+
+@pytest.mark.unit
+def test_why_not_allows_a_duplicated_package_that_did_not_change(main_repo: Path) -> None:
+    gh, pr = FakeGh(), a_pr()
+    dup = '[[package]]\nname = "numpy"\nversion = "1.26.0"\n\n'
+    dup2 = '[[package]]\nname = "numpy"\nversion = "2.0.0"\n\n'
+    (main_repo / "uv.lock").write_text(a_lock("1.0.0", extra=dup + dup2), encoding="utf-8")
+    sh(main_repo, "commit", "-qam", "dup")
+    serve_pr(gh, pr, head_lock=a_lock("1.0.1", extra=dup + dup2))
+    assert sr.why_not(gh, REPO, pr, main_repo, "my-proj") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("claimed", [2, 250])
+def test_why_not_waits_when_the_commit_list_is_incomplete(main_repo: Path, claimed: int) -> None:
+    gh, pr = FakeGh(), a_pr(commits=claimed)
+    serve_pr(gh, pr)
+    reason = sr.why_not(gh, REPO, pr, main_repo, "my-proj")
+    assert reason is not None
+    assert "cut short" in reason
 
 
 @pytest.mark.unit
@@ -776,14 +820,82 @@ def test_select_no_merge_back_after_a_manual_release(main_repo: Path) -> None:
 @pytest.mark.unit
 def test_select_no_merge_back_while_one_is_open(main_repo: Path) -> None:
     gh = push_world(main_repo, from_dependabot=True)
-    gh.routes[OPEN_DEVELOP] = [{"head": {"ref": "security-merge-back/1.2.4"}}]
+    gh.routes[OPEN_DEVELOP] = [
+        {"head": {"ref": "security-merge-back/1.2.4", "repo": {"full_name": REPO}}}
+    ]
     assert sr.select(gh, REPO, "push", {}, main_repo).merge_back is False
+
+
+@pytest.mark.unit
+def test_select_a_fork_cannot_block_the_merge_back(main_repo: Path) -> None:
+    gh = push_world(main_repo, from_dependabot=True)
+    gh.routes[OPEN_DEVELOP] = [
+        {"head": {"ref": "security-merge-back/1.2.4", "repo": {"full_name": "someone/r"}}},
+        {"head": {"ref": "security-merge-back/1.2.5", "repo": None}},
+    ]
+    assert sr.select(gh, REPO, "push", {}, main_repo).merge_back is True
+
+
+@pytest.mark.unit
+def test_select_a_git_error_is_not_read_as_develop_lacking_main(main_repo: Path) -> None:
+    gh = push_world(main_repo, from_dependabot=True)
+    # develop points at a commit whose object is gone, so merge-base fails with 128
+    (main_repo / ".git" / "refs" / "remotes" / "origin").mkdir(parents=True, exist_ok=True)
+    (main_repo / ".git" / "refs" / "remotes" / "origin" / "develop").write_text(
+        "b" * 40 + "\n", encoding="utf-8"
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        sr.select(gh, REPO, "push", {}, main_repo)
+
+
+@pytest.mark.unit
+def test_select_on_push_lists_stale_prs_and_takes_a_current_one(main_repo: Path) -> None:
+    gh = FakeGh()
+    main_sha = sh(main_repo, "rev-parse", "HEAD")
+    gh.routes[f"/repos/{REPO}/commits/{main_sha}/pulls"] = []
+    stale, current, other = a_pr(5), a_pr(6), a_pr(8)
+    gh.routes[OPEN_MAIN] = [stale, current, other]
+    for pr in (stale, current, other):
+        serve_pr(gh, pr)
+    gh.routes[f"/repos/{REPO}/compare/{main_sha}...{stale['head']['sha']}"] = {"behind_by": 2}
+    chosen = sr.select(gh, REPO, "push", {}, main_repo)
+    assert chosen.stale_prs == (5,)
+    assert chosen.pr == 6
+    assert chosen.outputs()["stale_prs"] == "5"
+
+
+@pytest.mark.unit
+def test_select_on_push_with_only_stale_prs_picks_none(main_repo: Path) -> None:
+    gh = FakeGh()
+    main_sha = sh(main_repo, "rev-parse", "HEAD")
+    gh.routes[f"/repos/{REPO}/commits/{main_sha}/pulls"] = []
+    first, second = a_pr(5), a_pr(6)
+    gh.routes[OPEN_MAIN] = [first, second]
+    for pr in (first, second):
+        serve_pr(gh, pr)
+        gh.routes[f"/repos/{REPO}/compare/{main_sha}...{pr['head']['sha']}"] = {"behind_by": 1}
+    chosen = sr.select(gh, REPO, "push", {}, main_repo)
+    assert chosen.pr is None
+    assert chosen.stale_prs == (5, 6)
+    assert chosen.outputs()["stale_prs"] == "5 6"
+
+
+@pytest.mark.unit
+def test_select_on_pull_request_target_has_no_stale_prs(main_repo: Path) -> None:
+    gh, pr = FakeGh(), a_pr()
+    serve_pr(gh, pr)
+    main_sha = sh(main_repo, "rev-parse", "HEAD")
+    gh.routes[f"/repos/{REPO}/compare/{main_sha}...{pr['head']['sha']}"] = {"behind_by": 3}
+    chosen = sr.select(gh, REPO, "pull_request_target", {"pull_request": pr}, main_repo)
+    assert chosen.pr == 7
+    assert chosen.stale_prs == ()
+    assert chosen.outputs()["stale_prs"] == ""
 
 
 @pytest.mark.unit
 def test_select_ignores_other_open_pull_requests_into_develop(main_repo: Path) -> None:
     gh = push_world(main_repo, from_dependabot=True)
-    gh.routes[OPEN_DEVELOP] = [{"head": {"ref": "feature/x"}}]
+    gh.routes[OPEN_DEVELOP] = [{"head": {"ref": "feature/x", "repo": {"full_name": REPO}}}]
     assert sr.select(gh, REPO, "push", {}, main_repo).merge_back is True
 
 
@@ -814,6 +926,7 @@ def test_selection_outputs_are_strings() -> None:
         "tag_version": "",
         "merge_back": "false",
         "reason": "line one line two",
+        "stale_prs": "",
     }
 
 

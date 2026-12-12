@@ -37,6 +37,8 @@ _MAIN = "main"
 _DEVELOP = "develop"
 # GitHub lists at most this many files for one commit.
 _COMMIT_FILE_LIMIT = 300
+# GitHub lists at most this many commits for one pull request, even with paging.
+_COMMIT_LIST_LIMIT = 250
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 _NAME_RUNS = re.compile(r"[-_.]+")
 _AUDIT_SCHEMA_VERSION = "preview"
@@ -79,6 +81,25 @@ class Advisory:
     id: str
     package: str
     summary: str
+
+
+def lock_version_sets(lock_text: str) -> dict[str, frozenset[str]]:
+    """Read every version of every package from a ``uv.lock`` file.
+
+    uv lists a package more than once when different Python versions or markers
+    resolve to different versions.
+
+    Args:
+        lock_text: Contents of the lockfile.
+
+    Returns:
+        Package name -> all versions listed for it.
+    """
+    found: dict[str, set[str]] = {}
+    for package in tomllib.loads(lock_text).get("package", []):
+        if "version" in package:
+            found.setdefault(package["name"], set()).add(package["version"])
+    return {name: frozenset(versions) for name, versions in found.items()}
 
 
 def lock_versions(lock_text: str) -> dict[str, str]:
@@ -662,6 +683,8 @@ class Selection:
         tag_version: A release version on ``main`` that has no tag yet, or None.
         merge_back: Whether ``main`` needs merging back into ``develop``.
         reason: A one-line explanation.
+        stale_prs: Qualifying pull requests whose branch lacks the latest commit
+            on ``main``. Only filled on push and manual runs.
     """
 
     pr: int | None
@@ -672,6 +695,7 @@ class Selection:
     tag_version: str | None
     merge_back: bool
     reason: str
+    stale_prs: tuple[int, ...] = ()
 
     def outputs(self) -> dict[str, str]:
         """Write the fields as strings for ``$GITHUB_OUTPUT``.
@@ -697,6 +721,7 @@ class Selection:
             "tag_version": text(self.tag_version),
             "merge_back": text(self.merge_back),
             "reason": text(self.reason),
+            "stale_prs": " ".join(str(number) for number in self.stale_prs),
         }
 
 
@@ -793,19 +818,24 @@ def _project_version(git_dir: Path, rev: str) -> str | None:
     return version if isinstance(version, str) else None
 
 
-def _dependabot_files(gh: Gh, repo: str, number: int) -> set[str] | None:
+def _dependabot_files(gh: Gh, repo: str, number: int, expected: int) -> set[str] | None:
     """List the files that Dependabot's own commits on a pull request change.
 
     Args:
         gh: GitHub.
         repo: ``owner/name``.
         number: The pull request.
+        expected: The number of commits the pull request has, as GitHub counts them.
 
     Returns:
-        The file names, or None when GitHub cut a commit's file list short.
+        The file names, or None when GitHub cut a list short: the commit list
+        (it holds at most 250) or one commit's file list.
     """
+    commits = gh.api_list(f"/repos/{repo}/pulls/{number}/commits")
+    if len(commits) != expected or len(commits) >= _COMMIT_LIST_LIMIT:
+        return None
     files: set[str] = set()
-    for commit in gh.api_list(f"/repos/{repo}/pulls/{number}/commits"):
+    for commit in commits:
         if (commit.get("author") or {}).get("login") != DEPENDABOT:
             continue
         detail = gh.api("GET", f"/repos/{repo}/commits/{commit['sha']}")
@@ -837,9 +867,9 @@ def why_not(gh: Gh, repo: str, pr: Mapping[str, Any], git_dir: Path, project: st
         return "GitHub Actions updates wait for the maintainer"
     if pr.get("draft"):
         return "it is a draft"
-    files = _dependabot_files(gh, repo, pr["number"])
+    files = _dependabot_files(gh, repo, pr["number"], int(pr["commits"]))
     if files is None:
-        return "too many files in a Dependabot commit to check"
+        return "GitHub's list of its commits or files is cut short, so it cannot be checked"
     outside = sorted(files - ALLOWED_DEPENDABOT_FILES)
     if outside:
         return f"Dependabot changed files other than pyproject.toml and uv.lock: {outside}"
@@ -852,6 +882,17 @@ def why_not(gh: Gh, repo: str, pr: Mapping[str, Any], git_dir: Path, project: st
         if error.status == 404:
             return "uv.lock cannot be read on the pull request"
         raise
+    main_sets = lock_version_sets(main_lock)
+    head_sets = lock_version_sets(head_lock)
+    repeated = sorted(
+        name
+        for name in main_sets.keys() | head_sets.keys()
+        if name != project
+        and main_sets.get(name) != head_sets.get(name)
+        and max(len(main_sets.get(name, ())), len(head_sets.get(name, ()))) > 1
+    )
+    if repeated:
+        return f"packages with several versions changed, so they wait: {', '.join(repeated)}"
     majors = []
     for change in lock_changes(main_lock, head_lock, skip=project):
         if change.old is None or change.new is None:
@@ -956,12 +997,20 @@ def _wants_merge_back(gh: Gh, repo: str, git_dir: Path, main_sha: str) -> bool:
         pull request is open.
     """
     ref = f"refs/remotes/origin/{_DEVELOP}"
-    # Exit 0: develop has main. Exit 1: it lacks main. Exit 128: develop does not exist.
-    ancestor = _git(git_dir, "merge-base", "--is-ancestor", main_sha, ref, check=False)
-    if ancestor.returncode == 0:
-        return False
+    if _git(git_dir, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
+        ancestor = _git(git_dir, "merge-base", "--is-ancestor", main_sha, ref, check=False)
+        if ancestor.returncode == 0:
+            return False
+        if ancestor.returncode != 1:
+            raise subprocess.CalledProcessError(
+                ancestor.returncode, ancestor.args, ancestor.stdout, ancestor.stderr
+            )
     open_prs = gh.api_list(f"/repos/{repo}/pulls?base={_DEVELOP}&state=open")
-    return not any(pr["head"]["ref"].startswith(_MERGE_BACK_PREFIX) for pr in open_prs)
+    return not any(
+        pr["head"]["ref"].startswith(_MERGE_BACK_PREFIX)
+        and (pr["head"].get("repo") or {}).get("full_name") == repo
+        for pr in open_prs
+    )
 
 
 def select(
@@ -997,30 +1046,47 @@ def select(
         candidates = gh.api_list(
             f"/repos/{repo}/pulls?base={_MAIN}&state=open&sort=created&direction=asc"
         )
-    waiting = []
+    waiting: list[str] = []
+    stale: list[int] = []
+    chosen: Mapping[str, Any] | None = None
     for pr in candidates:
         reason = why_not(gh, repo, pr, git_dir, project)
-        if reason is None:
-            return Selection(
-                pr=int(pr["number"]),
-                head_sha=pr["head"]["sha"],
-                head_ref=pr["head"]["ref"],
-                main_sha=main_sha,
-                main_clean=clean,
-                tag_version=tag_version,
-                merge_back=merge_back,
-                reason=f"pull request #{pr['number']} qualifies",
-            )
-        waiting.append(f"#{pr['number']} waits: {reason}")
+        if reason is not None:
+            waiting.append(f"#{pr['number']} waits: {reason}")
+            continue
+        if event_name != "pull_request_target":
+            compared = gh.api("GET", f"/repos/{repo}/compare/{main_sha}...{pr['head']['sha']}")
+            if compared["behind_by"] > 0:
+                stale.append(int(pr["number"]))
+                waiting.append(f"#{pr['number']} needs main merged into it")
+                continue
+        if chosen is None:
+            chosen = pr
+            if event_name == "pull_request_target":
+                break
+    stale_prs = tuple(stale)
+    if chosen is None:
+        return Selection(
+            pr=None,
+            head_sha=None,
+            head_ref=None,
+            main_sha=main_sha,
+            main_clean=clean,
+            tag_version=tag_version,
+            merge_back=merge_back,
+            reason="; ".join(waiting) or "no open pull request into main",
+            stale_prs=stale_prs,
+        )
     return Selection(
-        pr=None,
-        head_sha=None,
-        head_ref=None,
+        pr=int(chosen["number"]),
+        head_sha=chosen["head"]["sha"],
+        head_ref=chosen["head"]["ref"],
         main_sha=main_sha,
         main_clean=clean,
         tag_version=tag_version,
         merge_back=merge_back,
-        reason="; ".join(waiting) or "no open pull request into main",
+        reason=f"pull request #{chosen['number']} qualifies",
+        stale_prs=stale_prs,
     )
 
 
