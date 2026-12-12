@@ -14,6 +14,8 @@ changes (see the [README](README.md)).
 
 ### Changed
 
+- Tests run in parallel by default (`pytest-xdist`). Pass `-n 0` to run them
+  in series.
 - `AGENTS.TESTING.md` has agents skip `slow` tests before each commit, and run
   only the `live` tests that cover their change. The full suite runs before a
   push or a release.

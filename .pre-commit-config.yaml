@@ -123,7 +123,7 @@ repos:
       # commit (and therefore into pushed history).
       - id: secrets-baseline-audited
         name: secrets baseline audited
-        entry: uv run pytest tests/test_secrets_baseline_audited.py --no-cov -q
+        entry: uv run pytest tests/test_secrets_baseline_audited.py --no-cov -q -n 0
         language: system
         pass_filenames: false
         always_run: true
@@ -157,7 +157,7 @@ repos:
       # Block mypy overrides that silence imports with published type stubs
       - id: mypy-stub-guard
         name: mypy stub guard
-        entry: uv run pytest tests/test_mypy_stub_guard.py --no-cov -q
+        entry: uv run pytest tests/test_mypy_stub_guard.py --no-cov -q -n 0
         language: system
         files: ^pyproject\.toml$
         pass_filenames: false
@@ -167,7 +167,7 @@ repos:
     hooks:
       - id: no-inline-secret-suppressions
         name: no inline secret suppressions
-        entry: uv run pytest tests/test_no_inline_suppressions_for_secrets.py --no-cov -q
+        entry: uv run pytest tests/test_no_inline_suppressions_for_secrets.py --no-cov -q -n 0
         language: system
         pass_filenames: false
         always_run: true
@@ -178,7 +178,7 @@ repos:
     hooks:
       - id: ascii-only
         name: ascii only
-        entry: uv run pytest tests/test_ascii_only.py --no-cov -q
+        entry: uv run pytest tests/test_ascii_only.py --no-cov -q -n 0
         language: system
         pass_filenames: false
         always_run: true

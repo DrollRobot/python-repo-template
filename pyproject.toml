@@ -55,6 +55,7 @@ test = [
     "pytest>=9.0.3,<10",  # GHSA-6w46-j5rx-g56g
     "pytest-cov>=7.1,<8",
     "pygments>=2.20.0",  # added by audit-dependencies
+    "pytest-xdist>=3.8,<4",
 ]
 secrets = [
     "detect-secrets>=1.5,<2",
@@ -113,6 +114,7 @@ package-data = { python_repo_template = ["py.typed"] }
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = [
+    "-n", "auto",  # run tests in parallel (pytest-xdist); pass -n 0 to run in series
     "--cov=python_repo_template",
     "--cov=scripts",
     # <template-only feature="container_job">
