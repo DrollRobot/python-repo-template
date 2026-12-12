@@ -276,3 +276,23 @@ def test_run_release_script_stops_the_release_on_failure(
         )
     err = capsys.readouterr().err
     assert "scripts/release/pre_tag.py exited with code 3. Nothing was merged." in err
+
+
+def test_run_passes_the_environment_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run() hands the given environment to the command, so SKIP reaches pre-commit."""
+    seen: list[object] = []
+
+    def fake_run(
+        command: list[str], cwd: object = None, env: object = None
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append(env)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    cmd.run(["git", "push"], env={"SKIP": cmd.PUSH_BACK_SKIP})
+    assert seen == [{"SKIP": "pytest-prepush"}]
+
+
+def test_push_back_skips_only_the_test_hook() -> None:
+    """Only the slow test hook is skipped on the push back; the other checks still run."""
+    assert cmd.PUSH_BACK_SKIP.split(",") == ["pytest-prepush"]

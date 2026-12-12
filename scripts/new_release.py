@@ -78,6 +78,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
+# pre-commit hook ids to skip on the push back to the source branch (pre-commit's
+# SKIP variable: comma-separated hook ids).
+PUSH_BACK_SKIP = "pytest-prepush"
+
 # Terminal helpers. Each command carries its own copy, so it runs on its own
 # and no other command depends on it.
 
@@ -251,15 +255,22 @@ def step(prompt: str) -> None:
     sys.exit(1)
 
 
-def run(args: Sequence[str], *, cwd: str | os.PathLike[str] | None = None) -> None:
+def run(
+    args: Sequence[str],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
     """Echo a command, run it with output streaming to the terminal, and stop on failure.
 
     Args:
         args: Command and arguments.
         cwd: Working directory for the command, if not the current one.
+        env: Full environment for the command, if not this process's own.
     """
     echo(subprocess.list2cmdline(args))
-    result = subprocess.run(list(args), cwd=cwd)  # noqa: S603  (fixed argv list, no shell)
+    # fixed argv list, no shell
+    result = subprocess.run(list(args), cwd=cwd, env=env)  # noqa: S603
     if result.returncode != 0:
         die(f"{subprocess.list2cmdline(args)} failed (exit {result.returncode})")
 
@@ -774,7 +785,10 @@ def main() -> None:
     if not args.no_remote:
         section(f"Step: push '{source}'")
         step(f"Push '{source}' to origin?")
-        run(["git", "push", "origin", source])
+        # The merge left this branch's files the same as main's, which passed every
+        # pre-push check moments ago. Skip only the tests, the slow repeat; the other
+        # checks still run.
+        run(["git", "push", "origin", source], env={**os.environ, "SKIP": PUSH_BACK_SKIP})
 
     # Last of all, so a failure cannot strand the repo partway through the release.
     if post_tag:
