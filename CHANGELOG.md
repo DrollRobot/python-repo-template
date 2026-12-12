@@ -8,6 +8,10 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+### Added
+
+- `ascii_only`: a pre-commit hook runs the non-ASCII check on every commit.
+
 ## [2.1.0] - 2026-12-12 - Releases, multi-job containers and optional secrets
 
 ### Added

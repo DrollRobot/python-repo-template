@@ -41,6 +41,8 @@
 #                     -- fails the commit if any file in the repo contains an
 #                        inline detect-secrets suppression pragma (runs the
 #                        enforcement test against the whole working tree)
+#   ascii-only        -- (ascii_only feature) fails the commit if a repo file
+#                        holds a non-ASCII character
 #   template-validate -- (this template repo only) runs
 #                        `uv run scripts/template_sync.py validate`: every
 #                        tracked file classified in template.toml, markers
@@ -169,6 +171,18 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+
+  # <template-only feature="ascii_only">
+  # Block non-ASCII characters at commit time
+  - repo: local
+    hooks:
+      - id: ascii-only
+        name: ascii only
+        entry: uv run pytest tests/test_ascii_only.py --no-cov -q
+        language: system
+        pass_filenames: false
+        always_run: true
+  # </template-only>
 
   # <template-only>
   # Template self-check: an unclassified file or a broken marker cannot be
