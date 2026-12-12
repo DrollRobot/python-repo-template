@@ -19,12 +19,14 @@ a pull request's code.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -32,6 +34,7 @@ from datetime import UTC, date, datetime
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 DEPENDABOT = "dependabot[bot]"
 CHECK_NAME = "CI summary"
@@ -1593,6 +1596,671 @@ def _decide(
     return plan("commit_release", "the release commit is needed", version)
 
 
+_RELEASE_SCRIPTS = frozenset({"build", "pre_tag", "post_tag"})
+_APP_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+_FAILURE_TITLE = "Security auto-merge failed"
+_COMMENT_MARKER = "<!-- security-merge:{key} -->"
+_COMMITS_QUERY = """\
+query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(first: 100, after: $after) {
+        totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          commit {
+            oid
+            author { user { login } }
+            signature { isValid wasSignedByGitHub }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+_CREATE_COMMIT = """\
+mutation($input: CreateCommitOnBranchInput!) {
+  createCommitOnBranch(input: $input) { commit { oid } }
+}
+"""
+# A git credential helper that reads the token from the environment when git asks,
+# so the token never appears in a command line or a file.
+_CREDENTIAL_HELPER = "!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f"
+
+
+class ReleaseError(Exception):
+    """A release step refused to go on, or found something wrong."""
+
+
+def wait_for_check(
+    gh: Gh,
+    repo: str,
+    sha: str,
+    *,
+    name: str = CHECK_NAME,
+    timeout: float = 1800,
+    interval: float = 30,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Wait until the check on a commit has passed.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        sha: The commit.
+        name: The check's name.
+        timeout: Seconds to wait at most.
+        interval: Seconds between looks.
+        clock: Tells the time in seconds; replaced in tests.
+        sleep: Waits for some seconds; replaced in tests.
+
+    Raises:
+        ReleaseError: If a run of the check ended without success, or the time
+            ran out before at least one run had finished well.
+    """
+    path = f"/repos/{repo}/commits/{sha}/check-runs?check_name={quote(name)}"
+    deadline = clock() + timeout
+    while True:
+        runs = [run for run in gh.api_list(path, key="check_runs") if run.get("name") == name]
+        for run in runs:
+            if run.get("status") == "completed" and run.get("conclusion") != "success":
+                raise ReleaseError(
+                    f"The {name!r} check on {sha} ended with {run.get('conclusion')}"
+                )
+        if runs and all(run.get("status") == "completed" for run in runs):
+            return
+        if clock() >= deadline:
+            raise ReleaseError(
+                f"Timed out after {timeout:.0f} seconds waiting for {name!r} on {sha}"
+            )
+        sleep(interval)
+
+
+def _pull_request_commits(gh: Gh, repo: str, pr: int) -> list[Mapping[str, Any]]:
+    """Read every commit of a pull request through GraphQL.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        pr: The pull request.
+
+    Returns:
+        The commits, as GitHub's ``commit`` objects.
+
+    Raises:
+        ReleaseError: If GitHub's list may be cut short or does not add up.
+    """
+    owner, name = repo.split("/", 1)
+    nodes: list[Mapping[str, Any]] = []
+    after: str | None = None
+    total = 0
+    for _ in range(_COMMIT_LIST_LIMIT // 100 + 2):
+        reply = gh.graphql(
+            _COMMITS_QUERY, {"owner": owner, "name": name, "number": pr, "after": after}
+        )
+        if reply.get("errors"):
+            raise ReleaseError(f"GitHub could not list the commits: {reply['errors']}")
+        commits = reply["data"]["repository"]["pullRequest"]["commits"]
+        total = int(commits["totalCount"])
+        nodes.extend(node["commit"] for node in commits["nodes"])
+        if not commits["pageInfo"]["hasNextPage"]:
+            break
+        after = commits["pageInfo"]["endCursor"]
+    if total >= _COMMIT_LIST_LIMIT or len(nodes) != total:
+        raise ReleaseError(
+            f"GitHub's list of the commits on #{pr} is cut short or does not add up "
+            f"({len(nodes)} listed, {total} counted), so they cannot be checked"
+        )
+    return nodes
+
+
+def verify_commits(gh: Gh, repo: str, pr: int, app_slug: str) -> None:
+    """Check that only Dependabot and this App wrote the pull request's commits.
+
+    Every commit must be by ``dependabot[bot]`` or ``{app_slug}[bot]`` and be signed
+    by GitHub with a valid signature. Dependabot's commits may change only
+    ``ALLOWED_DEPENDABOT_FILES``. The App's commits, which include merges of
+    ``main``, are not checked for files.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        pr: The pull request.
+        app_slug: The GitHub App's slug.
+
+    Raises:
+        ReleaseError: Naming the first commit that fails.
+    """
+    allowed = {DEPENDABOT, f"{app_slug}[bot]"}
+    dependabot: list[str] = []
+    for commit in _pull_request_commits(gh, repo, pr):
+        oid = commit["oid"]
+        login = ((commit.get("author") or {}).get("user") or {}).get("login")
+        signature = commit.get("signature") or {}
+        if login not in allowed:
+            raise ReleaseError(f"Commit {oid} on #{pr} is by {login!r}, not Dependabot or the App")
+        if not (signature.get("isValid") and signature.get("wasSignedByGitHub")):
+            raise ReleaseError(f"Commit {oid} on #{pr} is not signed by GitHub")
+        if login == DEPENDABOT:
+            dependabot.append(oid)
+    for oid in dependabot:
+        listed = gh.api("GET", f"/repos/{repo}/commits/{oid}").get("files", [])
+        if len(listed) >= _COMMIT_FILE_LIMIT:
+            raise ReleaseError(f"GitHub's list of files in commit {oid} is cut short")
+        outside = sorted({item["filename"] for item in listed} - ALLOWED_DEPENDABOT_FILES)
+        if outside:
+            raise ReleaseError(f"Dependabot's commit {oid} changes files it may not: {outside}")
+
+
+def run_release_script(repo_dir: Path, name: str, version: str) -> None:
+    """Run ``scripts/release/<name>.py --version X.Y.Z``, when the project has it.
+
+    The script runs with this Python, from ``repo_dir``, without the GitHub tokens.
+
+    Args:
+        repo_dir: A checkout.
+        name: ``build``, ``pre_tag`` or ``post_tag``.
+        version: The version, ``X.Y.Z``.
+
+    Raises:
+        ReleaseError: If the script exits with an error.
+        ValueError: If the name or the version is not one this step may run.
+    """
+    if name not in _RELEASE_SCRIPTS:
+        raise ValueError(f"Unknown release script {name!r}")
+    if _PLAN_VERSION.fullmatch(version) is None:
+        raise ValueError(f"Bad version: {version!r}")
+    script = repo_dir / "scripts" / "release" / f"{name}.py"
+    if not script.is_file():
+        return
+    env = {k: v for k, v in os.environ.items() if k not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [sys.executable, str(script), "--version", version],
+        cwd=repo_dir,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ReleaseError(f"scripts/release/{name}.py failed with exit code {proc.returncode}")
+
+
+def comment_once(gh: Gh, repo: str, pr: int, key: str, text: str) -> bool:
+    """Comment on a pull request, unless the same kind of comment is already there.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        pr: The pull request.
+        key: Names the kind of comment; it goes into a hidden marker.
+        text: The comment.
+
+    Returns:
+        True if a comment was added.
+    """
+    marker = _COMMENT_MARKER.format(key=key)
+    path = f"/repos/{repo}/issues/{pr}/comments"
+    if any(marker in (comment.get("body") or "") for comment in gh.api_list(path)):
+        return False
+    gh.api("POST", path, {"body": f"{text}\n\n{marker}"})
+    return True
+
+
+def _merge_main(gh: Gh, repo: str, head_ref: str) -> bool:
+    """Merge ``main`` into a branch, through the API.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        head_ref: The branch.
+
+    Returns:
+        True when the branch has ``main`` now, False when the merge conflicts.
+
+    Raises:
+        GhError: For any other failure.
+    """
+    body = {"base": head_ref, "head": _MAIN, "commit_message": f"Merge {_MAIN} into {head_ref}"}
+    try:
+        gh.api("POST", f"/repos/{repo}/merges", body)
+    except GhError as error:
+        if error.status == 409:
+            return False
+        raise
+    return True
+
+
+def _conflict_comment(gh: Gh, repo: str, pr: int) -> None:
+    """Tell a pull request that ``main`` cannot be merged into it.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        pr: The pull request.
+    """
+    comment_once(
+        gh,
+        repo,
+        pr,
+        "conflict",
+        f"Merging {_MAIN} into this branch conflicts, so it needs you. "
+        f"Bring {_MAIN} in by hand, or close this pull request.",
+    )
+
+
+def _require_main_unmoved(gh: Gh, repo: str, main_sha: str) -> None:
+    """Check that ``main`` is still where the plan was made.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        main_sha: The commit ``main`` was at.
+
+    Raises:
+        ReleaseError: If ``main`` has moved.
+    """
+    current = gh.api("GET", f"/repos/{repo}/git/ref/heads/{_MAIN}")["object"]["sha"]
+    if current != main_sha:
+        raise ReleaseError(
+            f"{_MAIN} moved to {current} since the plan was made at {main_sha}; "
+            "the run that the push to main starts will redo the release"
+        )
+
+
+def _copy_plan_files(plan_dir: Path, pr_dir: Path) -> None:
+    """Copy the release files of a plan into the pull request checkout.
+
+    Args:
+        plan_dir: Where ``prepare`` wrote its results.
+        pr_dir: A checkout of the pull request's head.
+
+    Raises:
+        ReleaseError: If a file is missing, or is not a regular file.
+    """
+    for name in RELEASE_FILES:
+        source = plan_dir / name
+        if source.is_symlink() or not source.is_file():
+            raise ReleaseError(f"{name} in the plan is missing or is not a regular file")
+        shutil.copyfile(source, pr_dir / name)
+
+
+def _changed_paths(pr_dir: Path) -> tuple[list[str], list[str]]:
+    """List what a build changed in a checkout.
+
+    Args:
+        pr_dir: A checkout.
+
+    Returns:
+        The files to add or change, and the files to delete.
+
+    Raises:
+        ReleaseError: If a change is under ``.github/``, is not a regular file, or
+            is outside the checkout.
+    """
+    out = _git(pr_dir, "status", "--porcelain", "-z", "--untracked-files=all").stdout
+    entries = [entry for entry in out.split("\0") if entry]
+    added: list[str] = []
+    deleted: list[str] = []
+    index = 0
+    while index < len(entries):
+        status, path = entries[index][:2], entries[index][3:]
+        index += 1
+        if status[0] in "RC":
+            if status[0] == "R":
+                deleted.append(entries[index])
+            index += 1
+        (deleted if "D" in status else added).append(path)
+    for path in [*added, *deleted]:
+        parts = Path(path).parts
+        if not parts or parts[0].lower() == ".github" or ".." in parts or Path(path).is_absolute():
+            raise ReleaseError(f"The release commit would change {path}, which is not allowed")
+    for path in added:
+        if (pr_dir / path).is_symlink() or not (pr_dir / path).is_file():
+            raise ReleaseError(f"The release commit would change {path}, which is not a file")
+    return added, deleted
+
+
+def _commit_release(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path) -> None:
+    """Build the release commit and send it to the pull request's branch.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        plan: The plan, whose action is ``commit_release``.
+        plan_dir: Where ``prepare`` wrote its results.
+        pr_dir: A checkout of the pull request's head.
+
+    Raises:
+        ReleaseError: If a step refuses.
+    """
+    if plan.version is None:
+        raise ReleaseError("A release commit needs a version")
+    _copy_plan_files(plan_dir, pr_dir)
+    run_release_script(pr_dir, "build", plan.version)
+    added, deleted = _changed_paths(pr_dir)
+    if not added and not deleted:
+        raise ReleaseError("The release commit would change nothing")
+    changes: dict[str, Any] = {
+        "additions": [
+            {
+                "path": path,
+                "contents": base64.b64encode((pr_dir / path).read_bytes()).decode("ascii"),
+            }
+            for path in added
+        ]
+    }
+    if deleted:
+        changes["deletions"] = [{"path": path} for path in deleted]
+    reply = gh.graphql(
+        _CREATE_COMMIT,
+        {
+            "input": {
+                "branch": {"repositoryNameWithOwner": repo, "branchName": plan.head_ref},
+                "message": {"headline": f"Release v{plan.version} (#{plan.pr})"},
+                "fileChanges": changes,
+                "expectedHeadOid": plan.head_sha,
+            }
+        },
+    )
+    if reply.get("errors"):
+        raise ReleaseError(f"GitHub refused the release commit: {reply['errors']}")
+
+
+def publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_slug: str) -> None:
+    """Carry out a plan on its pull request.
+
+    Merging ``main`` in, or sending the release commit, ends the run: the push
+    starts a new one. A merge to ``main`` ends it too, and the push it causes
+    starts the run that tags.
+
+    Args:
+        gh: GitHub, with the App's token.
+        repo: ``owner/name``.
+        plan: The plan from ``prepare``.
+        plan_dir: Where ``prepare`` wrote its results.
+        pr_dir: A checkout of the pull request's head.
+        app_slug: The GitHub App's slug.
+
+    Raises:
+        ReleaseError: If the plan is for another head, ``main`` moved, a commit
+            fails the check, a merge conflicts, or a release script fails.
+    """
+    pr = gh.api("GET", f"/repos/{repo}/pulls/{plan.pr}")
+    head = pr.get("head") or {}
+    if (
+        pr.get("state") != "open"
+        or head.get("sha") != plan.head_sha
+        or head.get("ref") != plan.head_ref
+    ):
+        raise ReleaseError(f"The head of #{plan.pr} is not the one the plan was made for")
+    if plan.action == "wait":
+        comment_once(gh, repo, plan.pr, "wait", f"This pull request waits for you: {plan.reason}")
+        return
+    if plan.action == "merge_main":
+        if not _merge_main(gh, repo, plan.head_ref):
+            _conflict_comment(gh, repo, plan.pr)
+            raise ReleaseError(f"Merging {_MAIN} into #{plan.pr} conflicts")
+        return
+    if plan.release:
+        _require_main_unmoved(gh, repo, plan.main_sha)
+    if plan.action == "commit_release":
+        verify_commits(gh, repo, plan.pr, app_slug)
+        _commit_release(gh, repo, plan, plan_dir, pr_dir)
+        return
+    wait_for_check(gh, repo, plan.head_sha)
+    verify_commits(gh, repo, plan.pr, app_slug)
+    body: dict[str, Any] = {"merge_method": "squash", "sha": plan.head_sha}
+    if plan.release:
+        if plan.version is None:
+            raise ReleaseError("A release needs a version")
+        _require_main_unmoved(gh, repo, plan.main_sha)
+        run_release_script(pr_dir, "pre_tag", plan.version)
+        body["commit_title"] = f"Release v{plan.version} (#{plan.pr})"
+    gh.api("PUT", f"/repos/{repo}/pulls/{plan.pr}/merge", body)
+
+
+def refresh(gh: Gh, repo: str, prs: Sequence[int]) -> None:
+    """Merge ``main`` into Dependabot pull requests that lack its latest commit.
+
+    A pull request that is not an open Dependabot pull request into ``main``
+    from this repo is skipped. A conflict gets a comment and the others carry on.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        prs: The pull requests' numbers.
+
+    Raises:
+        ReleaseError: Naming every pull request whose merge conflicted.
+    """
+    conflicted: list[int] = []
+    for number in prs:
+        pr = gh.api("GET", f"/repos/{repo}/pulls/{number}")
+        head = pr.get("head") or {}
+        if (
+            pr.get("state") != "open"
+            or (pr.get("user") or {}).get("login") != DEPENDABOT
+            or (pr.get("base") or {}).get("ref") != _MAIN
+            or (head.get("repo") or {}).get("full_name") != repo
+        ):
+            sys.stdout.write(f"#{number} skipped: not an open Dependabot pull request into main\n")
+            continue
+        if not _merge_main(gh, repo, head["ref"]):
+            _conflict_comment(gh, repo, number)
+            conflicted.append(number)
+    if conflicted:
+        raise ReleaseError(
+            f"Merging {_MAIN} conflicted in: {', '.join(f'#{number}' for number in conflicted)}"
+        )
+
+
+def tag_release(gh: Gh, repo: str, main_dir: Path, version: str, sha: str) -> None:
+    """Tag a release commit on ``main``, then run the project's ``post_tag`` step.
+
+    Args:
+        gh: GitHub, with the App's token.
+        repo: ``owner/name``.
+        main_dir: A checkout of ``main`` at ``sha``.
+        version: The version, ``X.Y.Z``.
+        sha: The release commit.
+
+    Raises:
+        ReleaseError: If the version or the commit is badly formed, or the step fails.
+    """
+    if _PLAN_VERSION.fullmatch(version) is None:
+        raise ReleaseError(f"Bad version: {version!r}")
+    if _SHA.fullmatch(sha) is None:
+        raise ReleaseError(f"Bad commit: {sha!r}")
+    tag = gh.api(
+        "POST",
+        f"/repos/{repo}/git/tags",
+        {"tag": f"v{version}", "message": f"Release {version}", "object": sha, "type": "commit"},
+    )
+    gh.api("POST", f"/repos/{repo}/git/refs", {"ref": f"refs/tags/v{version}", "sha": tag["sha"]})
+    run_release_script(main_dir, "post_tag", version)
+
+
+def _bot_identity(gh: Gh, app_slug: str) -> list[str]:
+    """Write the git options that make the App's bot user the author.
+
+    Args:
+        gh: GitHub.
+        app_slug: The GitHub App's slug.
+
+    Returns:
+        ``-c`` options for one git command. Nothing is written to git's config.
+    """
+    login = f"{app_slug}[bot]"
+    found = gh.api("GET", f"/users/{quote(login)}")
+    return [
+        "-c",
+        f"user.name={login}",
+        "-c",
+        f"user.email={found['id']}+{login}@users.noreply.github.com",
+    ]
+
+
+def _merge_main_locally(work_dir: Path, branch: str, main_sha: str, identity: list[str]) -> None:
+    """Merge ``main`` into a new branch from ``develop``, resolving a changelog conflict.
+
+    Args:
+        work_dir: A clone with the remote branches.
+        branch: The new branch.
+        main_sha: The commit of ``main`` to merge.
+        identity: The ``-c`` options naming the author.
+
+    Raises:
+        ReleaseError: If anything other than ``CHANGELOG.md`` conflicts.
+    """
+    develop = f"origin/{_DEVELOP}"
+    _git(work_dir, "checkout", "-q", "-B", branch, develop)
+    message = f"Merge {_MAIN} into {_DEVELOP}"
+    merged = _git(
+        work_dir, *identity, "merge", "--no-ff", "--no-edit", "-m", message, main_sha, check=False
+    )
+    if merged.returncode == 0:
+        return
+    unmerged = _git(work_dir, "diff", "--name-only", "--diff-filter=U").stdout.split()
+    if unmerged != ["CHANGELOG.md"]:
+        _git(work_dir, "merge", "--abort", check=False)
+        raise ReleaseError(
+            f"Merging {_MAIN} into {_DEVELOP} conflicts in {unmerged or 'unknown files'}: "
+            f"{(merged.stderr or merged.stdout).strip()}"
+        )
+    base = _git(work_dir, "merge-base", develop, main_sha).stdout.strip()
+    texts = [_git_show(work_dir, rev, "CHANGELOG.md") for rev in (develop, main_sha, base)]
+    if any(text is None for text in texts):
+        _git(work_dir, "merge", "--abort", check=False)
+        raise ReleaseError("CHANGELOG.md is missing on develop, main or their merge base")
+    develop_text, main_text, base_text = (text or "" for text in texts)
+    resolved = merge_changelogs(develop_text, main_text, base_text)
+    (work_dir / "CHANGELOG.md").write_text(resolved, encoding="utf-8", newline="\n")
+    _git(work_dir, "add", "CHANGELOG.md")
+    _git(work_dir, *identity, "commit", "--no-edit")
+
+
+def _finish_merge_back(gh: Gh, repo: str, number: int, sha: str, branch: str) -> None:
+    """Wait for a merge-back pull request, merge it with a merge commit, and delete its branch.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        number: The pull request.
+        sha: The branch's last commit.
+        branch: The branch.
+    """
+    wait_for_check(gh, repo, sha)
+    gh.api("PUT", f"/repos/{repo}/pulls/{number}/merge", {"merge_method": "merge", "sha": sha})
+    gh.api("DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
+
+
+def merge_back(gh: Gh, repo: str, work_dir: Path, main_sha: str, app_slug: str) -> None:
+    """Bring ``main`` into ``develop`` through a pull request.
+
+    The only ``git push`` this script makes is here. It reads the token from
+    ``GH_TOKEN`` through a one-command credential helper.
+
+    Args:
+        gh: GitHub, with the App's token.
+        repo: ``owner/name``.
+        work_dir: A clone with all remote branches, and no stored credentials.
+        main_sha: The commit of ``main`` to bring in.
+        app_slug: The GitHub App's slug.
+
+    Raises:
+        ReleaseError: On a conflict other than the changelog, or a failed check.
+    """
+    if _SHA.fullmatch(main_sha) is None:
+        raise ReleaseError(f"Bad commit: {main_sha!r}")
+    if _APP_SLUG.fullmatch(app_slug) is None:
+        raise ReleaseError(f"Bad app slug: {app_slug!r}")
+    develop = f"refs/remotes/origin/{_DEVELOP}"
+    if _git(work_dir, "rev-parse", "--verify", "--quiet", develop, check=False).returncode != 0:
+        sys.stdout.write("no develop branch: nothing to merge back\n")
+        return
+    ancestor = _git(work_dir, "merge-base", "--is-ancestor", main_sha, develop, check=False)
+    if ancestor.returncode == 0:
+        sys.stdout.write("develop already has main: nothing to merge back\n")
+        return
+    if ancestor.returncode != 1:
+        raise subprocess.CalledProcessError(
+            ancestor.returncode, ancestor.args, ancestor.stdout, ancestor.stderr
+        )
+    branch = f"{_MERGE_BACK_PREFIX}{main_sha[:12]}"
+    owner = repo.split("/", 1)[0]
+    for pr in gh.api_list(f"/repos/{repo}/pulls?base={_DEVELOP}&state=open&head={owner}:{branch}"):
+        if pr["head"]["ref"] == branch:
+            _finish_merge_back(gh, repo, int(pr["number"]), pr["head"]["sha"], branch)
+            return
+    remote_branch = _git(
+        work_dir, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False
+    )
+    if remote_branch.returncode == 0:
+        sha = remote_branch.stdout.strip()
+    else:
+        _merge_main_locally(work_dir, branch, main_sha, _bot_identity(gh, app_slug))
+        sha = _git(work_dir, "rev-parse", "HEAD").stdout.strip()
+        _git(
+            work_dir,
+            "-c",
+            "credential.helper=",
+            "-c",
+            f"credential.helper={_CREDENTIAL_HELPER}",
+            "push",
+            "origin",
+            f"HEAD:refs/heads/{branch}",
+        )
+    opened = gh.api(
+        "POST",
+        f"/repos/{repo}/pulls",
+        {
+            "title": f"Merge {_MAIN} into {_DEVELOP} ({main_sha[:12]})",
+            "head": branch,
+            "base": _DEVELOP,
+            "body": f"Brings {_MAIN} at {main_sha} into {_DEVELOP}, after a security release.",
+        },
+    )
+    _finish_merge_back(gh, repo, int(opened["number"]), sha, branch)
+
+
+def notify_failure(gh: Gh, repo: str, run_url: str) -> None:
+    """Open an issue about a failed run, or add to the open one.
+
+    Runs with ``GITHUB_TOKEN`` rather than the App's token, so it works when the
+    App's token is what failed. The issue goes to the repo owner when that is a user.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        run_url: The failed run's web address.
+
+    Raises:
+        ReleaseError: If the address is not a web address.
+    """
+    if not run_url.startswith("https://") or any(char.isspace() for char in run_url):
+        raise ReleaseError(f"Bad run address: {run_url!r}")
+    text = f"The security auto-merge run failed: {run_url}"
+    for issue in gh.api_list(f"/repos/{repo}/issues?state=open"):
+        if issue.get("title") == _FAILURE_TITLE and "pull_request" not in issue:
+            gh.api("POST", f"/repos/{repo}/issues/{issue['number']}/comments", {"body": text})
+            return
+    owner = gh.api("GET", f"/repos/{repo}")["owner"]
+    body: dict[str, Any] = {"title": _FAILURE_TITLE, "body": text}
+    if owner.get("type") == "User":
+        body["assignees"] = [owner["login"]]
+    else:
+        body["assignees"] = []
+    try:
+        gh.api("POST", f"/repos/{repo}/issues", body)
+    except GhError as error:
+        if error.status != 422 or not body["assignees"]:
+            raise
+        body["assignees"] = []
+        gh.api("POST", f"/repos/{repo}/issues", body)
+
+
 def write_outputs(values: Mapping[str, str], path: str | None) -> None:
     """Write ``key=value`` lines for a workflow's ``$GITHUB_OUTPUT``.
 
@@ -1676,6 +2344,80 @@ def _run_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_publish(args: argparse.Namespace) -> int:
+    """Run the ``publish`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+    """
+    plan_dir = Path(args.plan_dir)
+    plan = Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
+    publish(find_gh(), args.repo, plan, plan_dir, Path(args.pr_dir), args.app_slug)
+    sys.stdout.write(f"{plan.action} done for #{plan.pr}\n")
+    return 0
+
+
+def _run_refresh(args: argparse.Namespace) -> int:
+    """Run the ``refresh`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+
+    Raises:
+        ValueError: If ``--prs`` holds something other than numbers.
+    """
+    numbers = [int(word) for word in args.prs.split()]
+    if numbers:
+        refresh(find_gh(), args.repo, numbers)
+    return 0
+
+
+def _run_tag(args: argparse.Namespace) -> int:
+    """Run the ``tag`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+    """
+    tag_release(find_gh(), args.repo, Path(args.main_dir), args.version, args.sha)
+    sys.stdout.write(f"tagged v{args.version}\n")
+    return 0
+
+
+def _run_merge_back(args: argparse.Namespace) -> int:
+    """Run the ``merge-back`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+    """
+    merge_back(find_gh(), args.repo, Path(args.work_dir), args.main_sha, args.app_slug)
+    return 0
+
+
+def _run_notify(args: argparse.Namespace) -> int:
+    """Run the ``notify`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+    """
+    notify_failure(find_gh(), args.repo, args.run_url)
+    return 0
+
+
 def _truth(text: str) -> bool:
     """Read ``true`` or ``false`` from the command line.
 
@@ -1718,10 +2460,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     for option in ("--main-clean", "--autorelease", "--container"):
         plan.add_argument(option, required=True, type=_truth, metavar="true|false")
     plan.set_defaults(run=_run_prepare)
+    pub = commands.add_parser("publish", help="carry out the plan on its pull request")
+    for option in ("--repo", "--plan-dir", "--pr-dir", "--app-slug"):
+        pub.add_argument(option, required=True)
+    pub.set_defaults(run=_run_publish)
+    stale = commands.add_parser("refresh", help="merge main into stale Dependabot pull requests")
+    stale.add_argument("--repo", required=True, help="OWNER/NAME")
+    stale.add_argument("--prs", default="", help="space-separated pull request numbers")
+    stale.set_defaults(run=_run_refresh)
+    tagging = commands.add_parser("tag", help="tag a release commit on main")
+    for option in ("--repo", "--main-dir", "--version", "--sha"):
+        tagging.add_argument(option, required=True)
+    tagging.set_defaults(run=_run_tag)
+    back = commands.add_parser("merge-back", help="merge main into develop")
+    for option in ("--repo", "--work-dir", "--main-sha", "--app-slug"):
+        back.add_argument(option, required=True)
+    back.set_defaults(run=_run_merge_back)
+    notice = commands.add_parser("notify", help="report a failed run")
+    for option in ("--repo", "--run-url"):
+        notice.add_argument(option, required=True)
+    notice.set_defaults(run=_run_notify)
     args = parser.parse_args(argv)
     try:
         return int(args.run(args))
     except GhError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+    except ReleaseError as error:
         sys.stderr.write(f"ERROR: {error}\n")
     except ValueError as error:
         sys.stderr.write(f"ERROR: {error}\n")

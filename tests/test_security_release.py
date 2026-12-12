@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import dataclasses
 import importlib.util
 import json
 import shutil
@@ -467,29 +468,49 @@ def merged_dependabot_pr(number: int = 7) -> dict[str, Any]:
 
 
 class FakeGh:
-    """Answers the calls the script makes from a table of paths."""
+    """Answers the calls the script makes from a table of paths.
+
+    A route is keyed by ``"METHOD path"`` or by the path alone. Its value is the
+    reply, an exception to raise, or a function of the request body.
+    """
 
     def __init__(self) -> None:
         self.routes: dict[str, Any] = {}
         self.files: dict[str, str] = {}
         self.calls: list[str] = []
+        self.bodies: list[tuple[str, str, Mapping[str, Any] | None]] = []
+        self.graphql_replies: list[Any] = []
+        self.graphql_calls: list[tuple[str, dict[str, Any]]] = []
 
     def api(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
         self.calls.append(f"{method} {path}")
+        self.bodies.append((method, path, body))
         if "/compare/" in path and path not in self.routes:
             return {"behind_by": 0}
-        return self.routes[path]
+        reply = self.routes[f"{method} {path}" if f"{method} {path}" in self.routes else path]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply(body) if callable(reply) else reply
+
+    def body_of(self, method: str, path: str) -> Mapping[str, Any] | None:
+        """Return the body of the last call of that method and path."""
+        return [body for m, p, body in self.bodies if (m, p) == (method, path)][-1]
 
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
         self.calls.append(f"LIST {path}")
-        return list(self.routes[path])
+        reply = self.routes[path]
+        return list(reply() if callable(reply) else reply)
 
     def raw(self, path: str) -> str:
         self.calls.append(f"RAW {path}")
         return self.files[path]
 
     def graphql(self, query: str, variables: Mapping[str, Any]) -> Any:
-        raise AssertionError("select does not use graphql")
+        if not self.graphql_replies:
+            raise AssertionError("no graphql reply is queued")
+        self.calls.append("GRAPHQL")
+        self.graphql_calls.append((query, dict(variables)))
+        return self.graphql_replies.pop(0)
 
 
 def a_pr(number: int = 7, **changes: Any) -> dict[str, Any]:
@@ -1048,3 +1069,446 @@ def test_gh_failure_carries_the_http_status(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(sr.GhError) as raised:
         sr.Gh("gh").api("GET", "/x")
     assert raised.value.status == 404
+
+
+# --- publish, tag, merge back, notices ------------------------------------------------------
+
+MAIN_SHA = "b" * 40
+DEP_OID = "c" * 40
+APP_OID = "d" * 40
+PR_PATH = f"/repos/{REPO}/pulls/7"
+MAIN_REF = f"/repos/{REPO}/git/ref/heads/main"
+RUNS = f"/repos/{REPO}/commits/{HEAD_SHA}/check-runs?check_name=CI%20summary"
+COMMENTS = f"/repos/{REPO}/issues/7/comments"
+MERGES = f"/repos/{REPO}/merges"
+
+
+def a_plan(**changes: Any) -> Any:
+    plan = sr.Plan(
+        pr=7,
+        head_sha=HEAD_SHA,
+        main_sha=MAIN_SHA,
+        head_ref="dependabot/uv/foo",
+        action="merge",
+        release=False,
+        version=None,
+        reason="why",
+    )
+    return dataclasses.replace(plan, **changes)
+
+
+def a_commit_node(
+    oid: str, login: str = "dependabot[bot]", *, signed: bool = True, valid: bool = True
+) -> dict[str, Any]:
+    signature = {"isValid": valid, "wasSignedByGitHub": signed}
+    return {"commit": {"oid": oid, "author": {"user": {"login": login}}, "signature": signature}}
+
+
+def commits_reply(
+    *nodes: dict[str, Any], total: int | None = None, after: str | None = None
+) -> Any:
+    commits = {
+        "totalCount": len(nodes) if total is None else total,
+        "pageInfo": {"hasNextPage": after is not None, "endCursor": after},
+        "nodes": list(nodes),
+    }
+    return {"data": {"repository": {"pullRequest": {"commits": commits}}}}
+
+
+def a_run(conclusion: str | None = "success", status: str = "completed") -> dict[str, Any]:
+    return {"name": "CI summary", "status": status, "conclusion": conclusion}
+
+
+def serve_publish(gh: FakeGh, plan: Any, *commits: dict[str, Any], main_at: str = MAIN_SHA) -> None:
+    """Teach the fake a pull request at the plan's head that passes every check."""
+    head = {"sha": plan.head_sha, "ref": plan.head_ref}
+    gh.routes[f"/repos/{REPO}/pulls/{plan.pr}"] = {"state": "open", "head": head}
+    gh.routes[MAIN_REF] = {"object": {"sha": main_at}}
+    gh.routes[f"/repos/{REPO}/commits/{plan.head_sha}/check-runs?check_name=CI%20summary"] = [
+        a_run()
+    ]
+    gh.routes[COMMENTS] = []
+    gh.routes[f"POST {COMMENTS}"] = {}
+    for oid in (DEP_OID, APP_OID):
+        gh.routes[f"/repos/{REPO}/commits/{oid}"] = {"files": [{"filename": "uv.lock"}]}
+    gh.graphql_replies.append(commits_reply(*(commits or (a_commit_node(DEP_OID),))))
+
+
+class Clock:
+    """A fake clock whose sleep moves it forward."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.mark.unit
+def test_wait_for_check_passes_when_every_summary_run_passed() -> None:
+    gh = FakeGh()
+    gh.routes[RUNS] = [a_run(), a_run()]
+    clock = Clock()
+    sr.wait_for_check(gh, REPO, HEAD_SHA, clock=clock.time, sleep=clock.sleep)
+    assert clock.slept == []
+
+
+@pytest.mark.unit
+def test_wait_for_check_fails_on_a_failed_run() -> None:
+    gh = FakeGh()
+    gh.routes[RUNS] = [a_run(), a_run("failure")]
+    clock = Clock()
+    with pytest.raises(sr.ReleaseError, match="failure"):
+        sr.wait_for_check(gh, REPO, HEAD_SHA, clock=clock.time, sleep=clock.sleep)
+
+
+@pytest.mark.unit
+def test_wait_for_check_waits_for_a_run_to_appear_then_times_out() -> None:
+    gh = FakeGh()
+    gh.routes[RUNS] = []
+    clock = Clock()
+
+    def appear(seconds: float) -> None:
+        clock.sleep(seconds)
+        if len(clock.slept) == 2:
+            gh.routes[RUNS] = [a_run(None, "in_progress")]
+        if len(clock.slept) == 3:
+            gh.routes[RUNS] = [a_run()]
+
+    sr.wait_for_check(gh, REPO, HEAD_SHA, interval=10, clock=clock.time, sleep=appear)
+    assert clock.slept == [10, 10, 10]
+    gh.routes[RUNS] = []
+    clock2 = Clock()
+    with pytest.raises(sr.ReleaseError, match="Timed out"):
+        sr.wait_for_check(
+            gh, REPO, HEAD_SHA, timeout=25, interval=10, clock=clock2.time, sleep=clock2.sleep
+        )
+    assert clock2.slept == [10, 10, 10]
+
+
+@pytest.mark.unit
+def test_verify_commits_accepts_dependabot_and_app_commits_signed_by_github() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan(), a_commit_node(DEP_OID), a_commit_node(APP_OID, "my-app[bot]"))
+    sr.verify_commits(gh, REPO, 7, "my-app")
+    query, variables = gh.graphql_calls[0]
+    assert "wasSignedByGitHub" in query
+    assert variables["number"] == 7
+    assert (variables["owner"], variables["name"]) == ("o", "r")
+    assert f"GET /repos/{REPO}/commits/{DEP_OID}" in gh.calls
+    assert f"GET /repos/{REPO}/commits/{APP_OID}" not in gh.calls
+
+
+@pytest.mark.unit
+def test_verify_commits_follows_pages() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    gh.graphql_replies[:] = [
+        commits_reply(a_commit_node(DEP_OID), total=2, after="cur"),
+        commits_reply(a_commit_node(APP_OID, "my-app[bot]"), total=2),
+    ]
+    sr.verify_commits(gh, REPO, 7, "my-app")
+    assert [variables["after"] for _, variables in gh.graphql_calls] == [None, "cur"]
+
+
+@pytest.mark.unit
+def test_verify_commits_refuses_a_human_commit() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan(), a_commit_node(DEP_OID), a_commit_node(APP_OID, "someone"))
+    with pytest.raises(sr.ReleaseError, match=APP_OID):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("signed", "valid"), [(False, True), (True, False)])
+def test_verify_commits_refuses_an_unsigned_commit_claiming_dependabot(
+    signed: bool, valid: bool
+) -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan(), a_commit_node(DEP_OID, signed=signed, valid=valid))
+    with pytest.raises(sr.ReleaseError, match=DEP_OID):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+def test_verify_commits_refuses_a_commit_with_no_signature() -> None:
+    gh = FakeGh()
+    node = a_commit_node(DEP_OID)
+    node["commit"]["signature"] = None
+    serve_publish(gh, a_plan(), node)
+    with pytest.raises(sr.ReleaseError, match=DEP_OID):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+def test_verify_commits_refuses_a_dependabot_commit_outside_the_two_files() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    gh.routes[f"/repos/{REPO}/commits/{DEP_OID}"] = {"files": [{"filename": "run.sh"}]}
+    with pytest.raises(sr.ReleaseError, match=r"run\.sh"):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("total", [250, 3])
+def test_verify_commits_refuses_a_cut_short_or_miscounted_list(total: int) -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    gh.graphql_replies[:] = [commits_reply(a_commit_node(DEP_OID), total=total)]
+    with pytest.raises(sr.ReleaseError, match="commits"):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+def test_comment_once_skips_a_second_comment() -> None:
+    gh = FakeGh()
+    gh.routes[COMMENTS] = []
+    gh.routes[f"POST {COMMENTS}"] = {}
+    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.") is True
+    body = gh.body_of("POST", COMMENTS)
+    assert body is not None
+    assert body["body"].endswith("<!-- security-merge:wait -->")
+    gh.routes[COMMENTS] = [{"body": body["body"]}]
+    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.") is False
+    assert gh.calls.count(f"POST {COMMENTS}") == 1
+
+
+@pytest.mark.unit
+def test_publish_merge_main_uses_the_merges_api(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan(action="merge_main")
+    serve_publish(gh, plan)
+    gh.routes[f"POST {MERGES}"] = {"sha": "x"}
+    sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert gh.body_of("POST", MERGES) == {
+        "base": "dependabot/uv/foo",
+        "head": "main",
+        "commit_message": "Merge main into dependabot/uv/foo",
+    }
+
+
+@pytest.mark.unit
+def test_publish_merge_main_conflict_comments_and_raises(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan(action="merge_main")
+    serve_publish(gh, plan)
+    gh.routes[f"POST {MERGES}"] = sr.GhError("conflict (HTTP 409)", 409)
+    with pytest.raises(sr.ReleaseError, match="conflict"):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    body = gh.body_of("POST", COMMENTS)
+    assert body is not None
+    assert "<!-- security-merge:conflict -->" in body["body"]
+
+
+@pytest.mark.unit
+def test_publish_refuses_a_pull_request_that_moved_on(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    gh.routes[PR_PATH]["head"]["sha"] = "e" * 40
+    with pytest.raises(sr.ReleaseError, match="head"):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert "GRAPHQL" not in gh.calls
+
+
+@pytest.mark.unit
+def test_publish_wait_comments_once(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan(action="wait", reason="main is ahead")
+    serve_publish(gh, plan)
+    sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    body = gh.body_of("POST", COMMENTS)
+    assert body is not None
+    assert "main is ahead" in body["body"]
+    assert "<!-- security-merge:wait -->" in body["body"]
+
+
+def _release_script(root: Path, name: str, text: str) -> None:
+    """Write ``scripts/release/<name>.py`` under a directory."""
+    path = root / "scripts" / "release" / f"{name}.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+_MARKER_SCRIPT = (
+    "import argparse, os, pathlib\n"
+    "parser = argparse.ArgumentParser()\n"
+    "parser.add_argument('--version', required=True)\n"
+    "args = parser.parse_args()\n"
+    "token = os.environ.get('GH_TOKEN', 'none') + os.environ.get('GITHUB_TOKEN', 'none')\n"
+    "pathlib.Path('pre_tag.ran').write_text(args.version + token)\n"
+)
+
+
+@pytest.mark.unit
+def test_publish_merge_waits_verifies_runs_pre_tag_then_squashes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "secret-a")
+    monkeypatch.setenv("GITHUB_TOKEN", "secret-b")
+    _release_script(tmp_path, "pre_tag", _MARKER_SCRIPT)
+    gh = FakeGh()
+    plan = a_plan(release=True, version="1.2.4")
+    serve_publish(gh, plan)
+    put = f"/repos/{REPO}/pulls/7/merge"
+
+    def merged(body: Mapping[str, Any] | None) -> dict[str, bool]:
+        assert (tmp_path / "pre_tag.ran").exists()
+        return {"merged": True}
+
+    gh.routes[f"PUT {put}"] = merged
+    sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert gh.body_of("PUT", put) == {
+        "merge_method": "squash",
+        "sha": HEAD_SHA,
+        "commit_title": "Release v1.2.4 (#7)",
+    }
+    runs = f"LIST {RUNS}"
+    assert gh.calls.index(runs) < gh.calls.index("GRAPHQL") < gh.calls.index(f"PUT {put}")
+    assert (tmp_path / "pre_tag.ran").read_text(encoding="utf-8") == "1.2.4nonenone"
+
+
+@pytest.mark.unit
+def test_publish_merge_without_release_keeps_the_default_title(tmp_path: Path) -> None:
+    _release_script(tmp_path, "pre_tag", "raise SystemExit('must not run')\n")
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    put = f"/repos/{REPO}/pulls/7/merge"
+    gh.routes[f"PUT {put}"] = {"merged": True}
+    sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert gh.body_of("PUT", put) == {"merge_method": "squash", "sha": HEAD_SHA}
+    assert f"GET {MAIN_REF}" not in gh.calls
+
+
+@pytest.mark.unit
+def test_publish_release_merge_refuses_when_main_moved(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan(release=True, version="1.2.4")
+    serve_publish(gh, plan, main_at="f" * 40)
+    with pytest.raises(sr.ReleaseError, match="main moved"):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert not any(call.startswith("PUT") for call in gh.calls)
+
+
+@pytest.mark.unit
+def test_publish_stops_before_the_release_script_when_verification_fails(tmp_path: Path) -> None:
+    _release_script(tmp_path, "pre_tag", _MARKER_SCRIPT)
+    gh = FakeGh()
+    plan = a_plan(release=True, version="1.2.4")
+    serve_publish(gh, plan, a_commit_node(DEP_OID, "someone"))
+    with pytest.raises(sr.ReleaseError, match=DEP_OID):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert not (tmp_path / "pre_tag.ran").exists()
+
+
+@pytest.mark.unit
+def test_run_release_script_reports_a_failing_script(tmp_path: Path) -> None:
+    _release_script(tmp_path, "post_tag", "raise SystemExit(3)\n")
+    with pytest.raises(sr.ReleaseError, match="post_tag"):
+        sr.run_release_script(tmp_path, "post_tag", "1.2.4")
+    sr.run_release_script(tmp_path, "build", "1.2.4")
+
+
+# --- refresh stale pull requests ---
+
+
+def serve_stale(gh: FakeGh, number: int, **changes: Any) -> None:
+    pr: dict[str, Any] = {
+        "state": "open",
+        "user": BOT,
+        "base": {"ref": "main"},
+        "head": {"ref": f"dependabot/uv/p{number}", "repo": {"full_name": REPO}},
+    }
+    for key, value in changes.items():
+        pr[key] = {**pr[key], **value} if isinstance(value, dict) else value
+    gh.routes[f"/repos/{REPO}/pulls/{number}"] = pr
+    gh.routes[f"/repos/{REPO}/issues/{number}/comments"] = []
+    gh.routes[f"POST /repos/{REPO}/issues/{number}/comments"] = {}
+
+
+@pytest.mark.unit
+def test_refresh_merges_main_into_each_branch() -> None:
+    gh = FakeGh()
+    serve_stale(gh, 5)
+    serve_stale(gh, 6)
+    gh.routes[f"POST {MERGES}"] = None
+    sr.refresh(gh, REPO, [5, 6])
+    bases = [body["base"] for method, path, body in gh.bodies if path == MERGES and body]
+    assert bases == ["dependabot/uv/p5", "dependabot/uv/p6"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "closed"},
+        {"user": {"login": "someone"}},
+        {"base": {"ref": "develop"}},
+        {"head": {"repo": {"full_name": "fork/r"}}},
+    ],
+)
+def test_refresh_skips_what_it_must_not_touch(change: dict[str, Any]) -> None:
+    gh = FakeGh()
+    serve_stale(gh, 5, **change)
+    sr.refresh(gh, REPO, [5])
+    assert f"POST {MERGES}" not in gh.calls
+
+
+@pytest.mark.unit
+def test_refresh_carries_on_after_a_conflict_then_raises() -> None:
+    gh = FakeGh()
+    serve_stale(gh, 5)
+    serve_stale(gh, 6)
+
+    def merge(body: Mapping[str, Any] | None) -> None:
+        if body and body["base"].endswith("p5"):
+            raise sr.GhError("conflict (HTTP 409)", 409)
+
+    gh.routes[f"POST {MERGES}"] = merge
+    with pytest.raises(sr.ReleaseError, match="#5"):
+        sr.refresh(gh, REPO, [5, 6])
+    assert gh.calls.count(f"POST {MERGES}") == 2
+    comment = gh.body_of("POST", f"/repos/{REPO}/issues/5/comments")
+    assert comment is not None
+    assert "security-merge:conflict" in comment["body"]
+
+
+# --- failure notice ---
+
+ISSUES = f"/repos/{REPO}/issues?state=open"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("kind", "assignees"), [("User", ["o"]), ("Organization", [])])
+def test_notify_failure_opens_an_issue(kind: str, assignees: list[str]) -> None:
+    gh = FakeGh()
+    gh.routes[ISSUES] = [{"number": 3, "title": "Other", "pull_request": {}}]
+    gh.routes[f"/repos/{REPO}"] = {"owner": {"login": "o", "type": kind}}
+    gh.routes[f"POST /repos/{REPO}/issues"] = {"number": 4}
+    sr.notify_failure(gh, REPO, "https://github.com/o/r/actions/runs/9")
+    body = gh.body_of("POST", f"/repos/{REPO}/issues")
+    assert body is not None
+    assert body["title"] == "Security auto-merge failed"
+    assert body["assignees"] == assignees
+    assert "https://github.com/o/r/actions/runs/9" in body["body"]
+
+
+@pytest.mark.unit
+def test_notify_failure_comments_on_the_open_issue() -> None:
+    gh = FakeGh()
+    gh.routes[ISSUES] = [
+        {"number": 3, "title": "Security auto-merge failed"},
+        {"number": 5, "title": "Security auto-merge failed", "pull_request": {}},
+    ]
+    gh.routes[f"POST /repos/{REPO}/issues/3/comments"] = {}
+    sr.notify_failure(gh, REPO, "https://github.com/o/r/actions/runs/10")
+    body = gh.body_of("POST", f"/repos/{REPO}/issues/3/comments")
+    assert body is not None
+    assert "https://github.com/o/r/actions/runs/10" in body["body"]
+    assert f"POST /repos/{REPO}/issues" not in gh.calls

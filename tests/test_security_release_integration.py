@@ -8,6 +8,7 @@ which reads a hand-written lockfile without resolving anything.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import shutil
@@ -678,3 +679,395 @@ def test_image_export_does_not_build(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     monkeypatch.setattr(sr, "_run_uv", fake)
     sr._image_packages(tmp_path)
     assert "--no-build" in seen[0]
+
+
+# --- publish, tag and merge back, against throwaway repos ---------------------------------------
+
+REPO_NAME = "o/r"
+APP = "my-app"
+MAIN_SHA = "b" * 40
+DEP_OID = "c" * 40
+HEAD_SHA = "a" * 40
+
+
+class RecordingGh:
+    """A stand-in for ``Gh`` that records what the script sends.
+
+    A route is keyed by ``"METHOD path"``; a value that is a function is called with the body.
+    """
+
+    def __init__(self) -> None:
+        self.routes: dict[str, Any] = {}
+        self.calls: list[str] = []
+        self.bodies: list[tuple[str, str, Any]] = []
+        self.graphql_calls: list[dict[str, Any]] = []
+        self.lists: dict[str, list[Any]] = {}
+
+    def api(self, method: str, path: str, body: Any = None) -> Any:
+        self.calls.append(f"{method} {path}")
+        self.bodies.append((method, path, body))
+        reply = self.routes[f"{method} {path}"]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply(body) if callable(reply) else reply
+
+    def body_of(self, method: str, path: str) -> Any:
+        return [body for m, p, body in self.bodies if (m, p) == (method, path)][-1]
+
+    def api_list(self, path: str, key: str | None = None) -> list[Any]:
+        self.calls.append(f"LIST {path}")
+        if "/check-runs" in path:
+            return [{"name": "CI summary", "status": "completed", "conclusion": "success"}]
+        return list(self.lists.get(path, []))
+
+    def graphql(self, query: str, variables: Any) -> Any:
+        self.calls.append("GRAPHQL")
+        if "createCommitOnBranch" in query:
+            self.graphql_calls.append(dict(variables))
+            return {"data": {"createCommitOnBranch": {"commit": {"oid": "9" * 40}}}}
+        commit = {
+            "commit": {
+                "oid": DEP_OID,
+                "author": {"user": {"login": "dependabot[bot]"}},
+                "signature": {"isValid": True, "wasSignedByGitHub": True},
+            }
+        }
+        commits = {
+            "totalCount": 1,
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [commit],
+        }
+        return {"data": {"repository": {"pullRequest": {"commits": commits}}}}
+
+
+def release_world(root: Path, *, build: str) -> tuple[Path, Path, str]:
+    """Make a pull request checkout with a build script, and a plan directory.
+
+    Returns:
+        The checkout, the plan directory and the checkout's head commit.
+    """
+    pr_dir, plan_dir = root / "pr", root / "plan"
+    pr_dir.mkdir()
+    plan_dir.mkdir()
+    sh(pr_dir, "init", "-q", "-b", "dependabot/uv/foo")
+    script = pr_dir / "scripts" / "release" / "build.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(build, encoding="utf-8")
+    head = commit(
+        pr_dir,
+        "bump",
+        pyproject_toml=PYPROJECT,
+        uv_lock=_lock(foo="2.0.1"),
+        CHANGELOG_md=CHANGELOG,
+    )
+    new_files = {
+        "pyproject.toml": PYPROJECT.replace("1.2.3", "1.2.4"),
+        "uv.lock": _lock(foo="2.0.1", version="1.2.4"),
+        "CHANGELOG.md": CHANGELOG.replace("## [Unreleased]", "## [Unreleased]\n\n## [1.2.4] - x"),
+    }
+    for name, text in new_files.items():
+        (plan_dir / name).write_text(text, encoding="utf-8", newline="\n")
+    plan = sr.Plan(
+        pr=7,
+        head_sha=head,
+        main_sha=MAIN_SHA,
+        head_ref="dependabot/uv/foo",
+        action="commit_release",
+        release=True,
+        version="1.2.4",
+        reason="r",
+    )
+    (plan_dir / "plan.json").write_text(plan.to_json(), encoding="utf-8")
+    return pr_dir, plan_dir, head
+
+
+def serve_release(gh: RecordingGh, head: str) -> None:
+    gh.routes[f"GET /repos/{REPO_NAME}/pulls/7"] = {
+        "state": "open",
+        "head": {"sha": head, "ref": "dependabot/uv/foo"},
+    }
+    gh.routes[f"GET /repos/{REPO_NAME}/git/ref/heads/main"] = {"object": {"sha": MAIN_SHA}}
+    gh.routes[f"GET /repos/{REPO_NAME}/commits/{DEP_OID}"] = {"files": [{"filename": "uv.lock"}]}
+
+
+def run_publish(gh: RecordingGh, pr_dir: Path, plan_dir: Path) -> None:
+    plan = sr.Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
+    sr.publish(gh, REPO_NAME, plan, plan_dir, pr_dir, APP)
+
+
+@pytest.mark.integration
+def test_publish_commit_release_sends_one_commit_with_build_output(tmp_path: Path) -> None:
+    build = "import pathlib\npathlib.Path('dist.txt').write_bytes(b'built\\n')\n"
+    pr_dir, plan_dir, head = release_world(tmp_path, build=build)
+    gh = RecordingGh()
+    serve_release(gh, head)
+    run_publish(gh, pr_dir, plan_dir)
+    (sent,) = gh.graphql_calls
+    given = sent["input"]
+    assert given["expectedHeadOid"] == head
+    assert given["message"]["headline"] == "Release v1.2.4 (#7)"
+    assert given["branch"] == {
+        "repositoryNameWithOwner": REPO_NAME,
+        "branchName": "dependabot/uv/foo",
+    }
+    additions = {item["path"]: item["contents"] for item in given["fileChanges"]["additions"]}
+    assert set(additions) == {"pyproject.toml", "uv.lock", "CHANGELOG.md", "dist.txt"}
+    assert base64.b64decode(additions["dist.txt"]) == b"built\n"
+    assert base64.b64decode(additions["uv.lock"]) == (plan_dir / "uv.lock").read_bytes()
+    assert not given["fileChanges"].get("deletions")
+    assert not any(call.startswith(("PUT", "POST")) for call in gh.calls)
+
+
+@pytest.mark.integration
+def test_publish_commit_release_refuses_build_changes_under_github(tmp_path: Path) -> None:
+    build = (
+        "import pathlib\n"
+        "p = pathlib.Path('.github/workflows/x.yml')\n"
+        "p.parent.mkdir(parents=True)\n"
+        "p.write_text('on: push\\n')\n"
+    )
+    pr_dir, plan_dir, head = release_world(tmp_path, build=build)
+    gh = RecordingGh()
+    serve_release(gh, head)
+    with pytest.raises(sr.ReleaseError, match=r"\.github"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert gh.graphql_calls == []
+
+
+@pytest.mark.integration
+def test_publish_refuses_a_plan_for_another_head(tmp_path: Path) -> None:
+    pr_dir, plan_dir, _head = release_world(tmp_path, build="")
+    gh = RecordingGh()
+    serve_release(gh, "e" * 40)
+    with pytest.raises(sr.ReleaseError, match="head"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert gh.graphql_calls == []
+
+
+@pytest.mark.integration
+def test_publish_commit_release_refuses_when_main_moved(tmp_path: Path) -> None:
+    pr_dir, plan_dir, head = release_world(tmp_path, build="")
+    gh = RecordingGh()
+    serve_release(gh, head)
+    gh.routes[f"GET /repos/{REPO_NAME}/git/ref/heads/main"] = {"object": {"sha": "f" * 40}}
+    with pytest.raises(sr.ReleaseError, match="main moved"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert gh.graphql_calls == []
+
+
+@pytest.mark.integration
+def test_publish_commit_release_refuses_a_symlinked_plan_file(tmp_path: Path) -> None:
+    pr_dir, plan_dir, head = release_world(tmp_path, build="")
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("x", encoding="utf-8")
+    (plan_dir / "uv.lock").unlink()
+    try:
+        (plan_dir / "uv.lock").symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are not available here")
+    gh = RecordingGh()
+    serve_release(gh, head)
+    with pytest.raises(sr.ReleaseError, match=r"uv\.lock"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert gh.graphql_calls == []
+
+
+@pytest.mark.integration
+def test_tag_release_creates_an_annotated_tag_then_runs_post_tag(tmp_path: Path) -> None:
+    script = tmp_path / "scripts" / "release" / "post_tag.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import pathlib, sys\npathlib.Path('post_tag.ran').write_text(sys.argv[2])\n",
+        encoding="utf-8",
+    )
+    sha, tag_sha = "d" * 40, "e" * 40
+    gh = RecordingGh()
+    gh.routes[f"POST /repos/{REPO_NAME}/git/tags"] = {"sha": tag_sha}
+
+    def made(body: Any) -> dict[str, str]:
+        assert not (tmp_path / "post_tag.ran").exists()
+        return {}
+
+    gh.routes[f"POST /repos/{REPO_NAME}/git/refs"] = made
+    sr.tag_release(gh, REPO_NAME, tmp_path, "1.2.4", sha)
+    assert gh.body_of("POST", f"/repos/{REPO_NAME}/git/tags") == {
+        "tag": "v1.2.4",
+        "message": "Release 1.2.4",
+        "object": sha,
+        "type": "commit",
+    }
+    assert gh.body_of("POST", f"/repos/{REPO_NAME}/git/refs") == {
+        "ref": "refs/tags/v1.2.4",
+        "sha": tag_sha,
+    }
+    assert (tmp_path / "post_tag.ran").read_text(encoding="utf-8") == "1.2.4"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("version", ["1.2", "v1.2.4", "1.2.4; rm"])
+def test_tag_release_refuses_a_bad_version(tmp_path: Path, version: str) -> None:
+    with pytest.raises(sr.ReleaseError, match="version"):
+        sr.tag_release(RecordingGh(), REPO_NAME, tmp_path, version, "d" * 40)
+
+
+# --- merge back ---
+
+
+class World:
+    """A bare ``origin`` with ``main`` and ``develop``, and a clone of it."""
+
+    def __init__(self, root: Path) -> None:
+        self.origin = root / "origin.git"
+        self.seed = root / "seed"
+        self.work = root / "work"
+        self.origin.mkdir()
+        sh(self.origin, "init", "-q", "--bare", "-b", "main")
+        self.seed.mkdir()
+        sh(self.seed, "init", "-q", "-b", "main")
+        sh(self.seed, "remote", "add", "origin", str(self.origin))
+        commit(self.seed, "first", CHANGELOG_md=CHANGELOG, a_txt="one\n")
+        sh(self.seed, "push", "-q", "origin", "main")
+
+    def add_develop(self, **files: str) -> None:
+        sh(self.seed, "switch", "-q", "-c", "develop")
+        commit(self.seed, "develop work", **files)
+        sh(self.seed, "push", "-q", "origin", "develop")
+        sh(self.seed, "switch", "-q", "main")
+
+    def release_main(self, **files: str) -> str:
+        section = sr.release_section("1.2.4", date(2026, 12, 12), [], [], {})
+        changelog = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", REPO_NAME)
+        commit(self.seed, "Release v1.2.4", CHANGELOG_md=changelog, **files)
+        sh(self.seed, "push", "-q", "origin", "main")
+        return sh(self.seed, "rev-parse", "HEAD").strip()
+
+    def clone(self) -> Path:
+        sh(self.origin.parent, "clone", "-q", str(self.origin), str(self.work))
+        return self.work
+
+
+def serve_merge_back(gh: RecordingGh, branch: str) -> None:
+    gh.routes[f"GET /users/{APP}%5Bbot%5D"] = {"id": 42}
+    gh.routes[f"POST /repos/{REPO_NAME}/pulls"] = {"number": 12}
+    gh.routes[f"PUT /repos/{REPO_NAME}/pulls/12/merge"] = {"merged": True}
+    gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = None
+
+
+def open_prs_path(branch: str) -> str:
+    return f"/repos/{REPO_NAME}/pulls?base=develop&state=open&head=o:{branch}"
+
+
+@pytest.mark.integration
+def test_merge_back_without_develop_is_a_notice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = World(tmp_path)
+    main_sha = world.release_main()
+    work = world.clone()
+    sr.merge_back(RecordingGh(), REPO_NAME, work, main_sha, APP)
+    assert "no develop branch" in capsys.readouterr().out
+
+
+@pytest.mark.integration
+def test_merge_back_resolves_a_changelog_only_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(tmp_path)
+    world.add_develop(
+        CHANGELOG_md=CHANGELOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n- Mine.\n")
+    )
+    main_sha = world.release_main()
+    work = world.clone()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    for name in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(name)
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    # The branch was deleted through the API, so read what was pushed from the call record.
+    pushed = gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")["sha"]
+    parents = sh(world.origin, "rev-list", "--parents", "-n", "1", pushed).split()
+    assert parents[1:] == [sh(world.origin, "rev-parse", "develop").strip(), main_sha]
+    changelog = sh(world.origin, "show", f"{pushed}:CHANGELOG.md")
+    assert "- Mine." in changelog
+    assert changelog.index("- Mine.") < changelog.index("## [1.2.4]")
+    assert "<<<<<<<" not in changelog
+    assert sh(world.origin, "log", "-1", "--format=%an <%ae>", pushed).strip() == (
+        f"{APP}[bot] <42+{APP}[bot]@users.noreply.github.com>"
+    )
+    assert (
+        subprocess.run(  # noqa: S603
+            [GIT, "-C", str(work), "config", "--get", "user.name"], capture_output=True, check=False
+        ).returncode
+        != 0
+    )
+
+
+@pytest.mark.integration
+def test_merge_back_opens_waits_and_merges_with_a_merge_commit(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    work = world.clone()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    opened = gh.body_of("POST", f"/repos/{REPO_NAME}/pulls")
+    assert (opened["head"], opened["base"]) == (branch, "develop")
+    merge = gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")
+    assert merge["merge_method"] == "merge"
+    assert len(merge["sha"]) == 40
+    runs = next(c for c in gh.calls if "/check-runs" in c)
+    assert merge["sha"] in runs
+    assert gh.calls[-1] == f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"
+
+
+@pytest.mark.integration
+def test_merge_back_other_conflict_raises_and_pushes_nothing(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="develop\n")
+    main_sha = world.release_main(a_txt="main\n")
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, "x")
+    with pytest.raises(sr.ReleaseError, match=r"a\.txt"):
+        sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    heads = sh(world.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    assert heads.split() == ["develop", "main"]
+    assert sh(work, "status", "--porcelain") == ""
+    assert not any(call.startswith(("POST", "PUT")) for call in gh.calls)
+
+
+@pytest.mark.integration
+def test_merge_back_waits_for_an_open_pull_request_instead_of_making_another(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    work = world.clone()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    existing = {"number": 12, "head": {"sha": "e" * 40, "ref": branch}}
+    gh.lists[open_prs_path(branch)] = [existing]
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    assert f"POST /repos/{REPO_NAME}/pulls" not in gh.calls
+    assert gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")["sha"] == "e" * 40
+
+
+@pytest.mark.integration
+def test_merge_back_does_nothing_when_develop_has_main(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    main_sha = world.release_main()
+    sh(world.seed, "push", "-q", "origin", "main:develop")
+    work = world.clone()
+    gh = RecordingGh()
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    assert gh.calls == []
