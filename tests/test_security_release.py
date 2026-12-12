@@ -1128,6 +1128,9 @@ def a_run(conclusion: str | None = "success", status: str = "completed") -> dict
 
 # The commits the stubbed ``git rev-list`` reports; serve_publish sets them.
 RANGE: set[str] = {DEP_OID}
+# The heads the stubbed checkout check was asked about; a non-empty CHECKOUT_BAD makes it refuse.
+CHECKOUTS: list[str] = []
+CHECKOUT_BAD: list[bool] = []
 
 
 @pytest.fixture(autouse=True)
@@ -1139,7 +1142,15 @@ def _stub_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
     RANGE.clear()
     RANGE.add(DEP_OID)
     monkeypatch.setattr(sr, "_range_oids", lambda pr_dir, main_sha, head_sha: set(RANGE))
-    monkeypatch.setattr(sr, "_require_checkout", lambda pr_dir, head_sha: None)
+
+    def require_checkout(pr_dir: Path, head_sha: str) -> None:
+        CHECKOUTS.append(head_sha)
+        if CHECKOUT_BAD:
+            raise sr.ReleaseError("not at the head")
+
+    CHECKOUTS.clear()
+    CHECKOUT_BAD.clear()
+    monkeypatch.setattr(sr, "_require_checkout", require_checkout)
 
 
 def verify(gh: FakeGh) -> None:
@@ -1792,3 +1803,17 @@ def test_why_not_refuses_a_rename_from_outside_the_two_files(main_repo: Path) ->
     reason = sr.why_not(gh, REPO, pr, main_repo, "my-proj")
     assert reason is not None
     assert "run.sh" in reason
+
+
+@pytest.mark.unit
+def test_publish_release_merge_checks_the_checkout_before_pre_tag(tmp_path: Path) -> None:
+    _release_script(tmp_path, "pre_tag", _MARKER_SCRIPT)
+    gh = FakeGh()
+    plan = a_plan(release=True, version="1.2.4")
+    serve_publish(gh, plan)
+    CHECKOUT_BAD.append(True)
+    with pytest.raises(sr.ReleaseError, match="not at the head"):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert CHECKOUTS == [HEAD_SHA]
+    assert not (tmp_path / "pre_tag.ran").exists()
+    assert not any(call.startswith("PUT") for call in gh.calls)

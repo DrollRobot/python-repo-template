@@ -2272,7 +2272,9 @@ def _merge_main_locally(work_dir: Path, branch: str, main_sha: str, identity: li
 def _finish_merge_back(gh: Gh, repo: str, number: int, sha: str, branch: str) -> None:
     """Wait for a merge-back pull request, merge it with a merge commit, and delete its branch.
 
-    GitHub refuses the merge unless the branch is still at ``sha``. A branch that is
+    The pull request is looked at again just before the merge: it must still be open,
+    into ``develop``, from ``branch`` in this repo, at ``sha``. GitHub also refuses the
+    merge unless the branch is still at ``sha``. A branch that is
     already gone (repos can delete head branches on merge) counts as deleted.
 
     Args:
@@ -2283,9 +2285,23 @@ def _finish_merge_back(gh: Gh, repo: str, number: int, sha: str, branch: str) ->
         branch: The branch.
 
     Raises:
+        ReleaseError: If the pull request is no longer what was built.
         GhError: If the merge fails, or the branch cannot be deleted for another reason.
     """
     wait_for_check(gh, repo, sha)
+    pr = gh.api("GET", f"/repos/{repo}/pulls/{number}")
+    head = pr.get("head") or {}
+    if not (
+        pr.get("state") == "open"
+        and (pr.get("base") or {}).get("ref") == _DEVELOP
+        and head.get("ref") == branch
+        and (head.get("repo") or {}).get("full_name") == repo
+        and head.get("sha") == sha
+    ):
+        raise ReleaseError(
+            f"#{number} is no longer the open pull request from {branch} into {_DEVELOP} "
+            f"at {sha}, so it is not merged"
+        )
     gh.api("PUT", f"/repos/{repo}/pulls/{number}/merge", {"merge_method": "merge", "sha": sha})
     try:
         gh.api("DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
@@ -2340,7 +2356,7 @@ def merge_back(gh: Gh, repo: str, work_dir: Path, main_sha: str, app_slug: str) 
     push = ["push"]
     if seen.returncode == 0:
         push.append(f"--force-with-lease=refs/heads/{branch}:{seen.stdout.strip()}")
-    _git(
+    pushed = _git(
         work_dir,
         "-c",
         "credential.helper=",
@@ -2349,11 +2365,21 @@ def merge_back(gh: Gh, repo: str, work_dir: Path, main_sha: str, app_slug: str) 
         *push,
         "origin",
         f"HEAD:refs/heads/{branch}",
+        check=False,
     )
+    if pushed.returncode != 0:
+        raise ReleaseError(
+            f"The push to {branch} was refused (it may have moved since the fetch): "
+            f"{pushed.stderr.strip()}"
+        )
     owner = repo.split("/", 1)[0]
     number: int | None = None
     for pr in gh.api_list(f"/repos/{repo}/pulls?base={_DEVELOP}&state=open&head={owner}:{branch}"):
-        if pr["head"]["ref"] == branch and (pr["head"].get("repo") or {}).get("full_name") == repo:
+        if (
+            pr["head"]["ref"] == branch
+            and (pr["head"].get("repo") or {}).get("full_name") == repo
+            and (pr.get("base") or {}).get("ref") == _DEVELOP
+        ):
             number = int(pr["number"])
             break
     if number is None:

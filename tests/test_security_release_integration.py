@@ -704,6 +704,8 @@ class RecordingGh:
         self.graphql_calls: list[dict[str, Any]] = []
         self.lists: dict[str, list[Any]] = {}
         self.commit_oid = DEP_OID
+        self.pr_base = "develop"
+        self.after_checks: Callable[[], None] | None = None
 
     def api(self, method: str, path: str, body: Any = None) -> Any:
         self.calls.append(f"{method} {path}")
@@ -719,6 +721,8 @@ class RecordingGh:
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
         self.calls.append(f"LIST {path}")
         if "/check-runs" in path:
+            if self.after_checks is not None:
+                self.after_checks()
             run = {"name": "CI summary", "status": "completed", "conclusion": "success"}
             return [{**run, "app": {"slug": "github-actions"}}]
         if path.endswith("/pulls/7/commits"):
@@ -971,7 +975,16 @@ class World:
         return self.work
 
 
-def serve_merge_back(gh: RecordingGh, branch: str) -> None:
+def serve_merge_back(gh: RecordingGh, branch: str, origin: Path | None = None) -> None:
+    """Teach the fake the merge-back calls; pull request 12 is read from ``origin``'s branch."""
+
+    def pull_request(body: Any) -> dict[str, Any]:
+        assert origin is not None
+        head = {"sha": sh(origin, "rev-parse", branch).strip(), "ref": branch}
+        head["repo"] = {"full_name": REPO_NAME}  # type: ignore[assignment]
+        return {"state": "open", "base": {"ref": gh.pr_base}, "head": head}
+
+    gh.routes[f"GET /repos/{REPO_NAME}/pulls/12"] = pull_request
     gh.routes[f"GET /users/{APP}%5Bbot%5D"] = {"id": 42}
     gh.routes[f"POST /repos/{REPO_NAME}/pulls"] = {"number": 12}
     gh.routes[f"PUT /repos/{REPO_NAME}/pulls/12/merge"] = {"merged": True}
@@ -1005,7 +1018,7 @@ def test_merge_back_resolves_a_changelog_only_conflict(
     work = world.clone()
     branch = f"security-merge-back/{main_sha[:12]}"
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
+    serve_merge_back(gh, branch, world.origin)
     for name in (
         "GIT_AUTHOR_NAME",
         "GIT_AUTHOR_EMAIL",
@@ -1041,7 +1054,7 @@ def test_merge_back_opens_waits_and_merges_with_a_merge_commit(tmp_path: Path) -
     work = world.clone()
     branch = f"security-merge-back/{main_sha[:12]}"
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
+    serve_merge_back(gh, branch, world.origin)
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
     opened = gh.body_of("POST", f"/repos/{REPO_NAME}/pulls")
     assert (opened["head"], opened["base"]) == (branch, "develop")
@@ -1100,8 +1113,9 @@ def test_merge_back_never_merges_the_head_of_an_open_pull_request_it_did_not_bui
     foreign = world.push_foreign(branch)
     work = world.clone()
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
-    open_pr = {"number": 12, "head": {"sha": foreign, "ref": branch, "repo": {"full_name": "o/r"}}}
+    serve_merge_back(gh, branch, world.origin)
+    head = {"sha": foreign, "ref": branch, "repo": {"full_name": "o/r"}}
+    open_pr = {"number": 12, "base": {"ref": "develop"}, "head": head}
     gh.lists[open_prs_path(branch)] = [open_pr]
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
     built = sh(world.origin, "rev-parse", branch).strip()
@@ -1122,7 +1136,7 @@ def test_merge_back_replaces_an_existing_branch_it_did_not_build(tmp_path: Path)
     foreign = world.push_foreign(branch)
     work = world.clone()
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
+    serve_merge_back(gh, branch, world.origin)
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
     built = sh(world.origin, "rev-parse", branch).strip()
     merge = gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")
@@ -1140,7 +1154,7 @@ def test_merge_back_ignores_an_open_pull_request_from_a_fork(tmp_path: Path) -> 
     branch = f"security-merge-back/{main_sha[:12]}"
     work = world.clone()
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
+    serve_merge_back(gh, branch, world.origin)
     fork_pr = {"number": 99, "head": {"sha": "e" * 40, "ref": branch, "repo": {"full_name": "x/r"}}}
     gh.lists[open_prs_path(branch)] = [fork_pr]
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
@@ -1159,7 +1173,7 @@ def test_merge_back_accepts_a_branch_that_github_already_deleted(
     branch = f"security-merge-back/{main_sha[:12]}"
     work = world.clone()
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
+    serve_merge_back(gh, branch, world.origin)
     gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = sr.GhError("gone", status)
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
 
@@ -1172,7 +1186,7 @@ def test_merge_back_raises_on_another_delete_failure(tmp_path: Path) -> None:
     branch = f"security-merge-back/{main_sha[:12]}"
     work = world.clone()
     gh = RecordingGh()
-    serve_merge_back(gh, branch)
+    serve_merge_back(gh, branch, world.origin)
     gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = sr.GhError("boom", 500)
     with pytest.raises(sr.GhError):
         sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
@@ -1247,3 +1261,89 @@ def test_publish_commit_release_refuses_a_deletion_under_github(tmp_path: Path) 
     with pytest.raises(sr.ReleaseError, match=r"\.github"):
         run_publish(gh, pr_dir, plan_dir)
     assert gh.graphql_calls == []
+
+
+@pytest.mark.integration
+def test_merge_back_does_not_reuse_a_pull_request_whose_base_is_not_develop(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch, world.origin)
+    head = {"sha": "e" * 40, "ref": branch, "repo": {"full_name": REPO_NAME}}
+    gh.lists[open_prs_path(branch)] = [{"number": 99, "base": {"ref": "main"}, "head": head}]
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    assert f"POST /repos/{REPO_NAME}/pulls" in gh.calls
+    assert f"PUT /repos/{REPO_NAME}/pulls/99/merge" not in gh.calls
+
+
+@pytest.mark.integration
+def test_merge_back_does_not_merge_when_the_base_changes_during_the_wait(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch, world.origin)
+
+    def switch_base() -> None:
+        gh.pr_base = "main"
+
+    gh.after_checks = switch_base
+    with pytest.raises(sr.ReleaseError, match="12"):
+        sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    assert f"PUT /repos/{REPO_NAME}/pulls/12/merge" not in gh.calls
+    assert not any(call.startswith("DELETE") for call in gh.calls)
+
+
+@pytest.mark.integration
+def test_merge_back_refuses_to_overwrite_a_branch_that_moved_after_the_fetch(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    world.push_foreign(branch)
+    work = world.clone()
+    sh(world.seed, "switch", "-q", "foreign")
+    moved = commit(world.seed, "pushed after the fetch", late_txt="x\n")
+    sh(world.seed, "push", "-q", "origin", f"foreign:refs/heads/{branch}")
+    sh(world.seed, "switch", "-q", "main")
+    gh = RecordingGh()
+    serve_merge_back(gh, branch, world.origin)
+    with pytest.raises(sr.ReleaseError, match="push"):
+        sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    assert sh(world.origin, "rev-parse", branch).strip() == moved
+    assert not any(call.startswith(("POST", "PUT")) for call in gh.calls)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("field", ["base", "head"])
+def test_publish_commit_release_looks_at_the_pull_request_again_before_it_commits(
+    tmp_path: Path, field: str
+) -> None:
+    pr_dir, plan_dir, head = release_world(tmp_path, build="")
+    gh = RecordingGh()
+    serve_release(gh, head, pr_dir)
+    first = gh.routes[f"GET /repos/{REPO_NAME}/pulls/7"]
+    looks: list[int] = []
+
+    def changing(body: Any) -> dict[str, Any]:
+        looks.append(1)
+        if len(looks) < 2:
+            return dict(first)
+        if field == "base":
+            return {**first, "base": {"ref": "develop"}}
+        return {**first, "head": {**first["head"], "sha": "e" * 40}}
+
+    gh.routes[f"GET /repos/{REPO_NAME}/pulls/7"] = changing
+    with pytest.raises(sr.ReleaseError):
+        run_publish(gh, pr_dir, plan_dir)
+    assert gh.graphql_calls == []
+    assert len(looks) == 2
