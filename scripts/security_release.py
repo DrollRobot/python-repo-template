@@ -2,8 +2,10 @@
 
 A GitHub Actions workflow runs this script on the runner's system Python, so it
 must parse and run on Python 3.11 and later, and it uses only the standard
-library. It never calls ``uv``, ``pip`` or anything that installs or builds
-dependencies.
+library. It never calls ``pip`` or anything that installs or builds
+dependencies. Only ``prepare`` calls ``uv``, and only ``uv audit`` and
+``uv export`` on a lockfile (both with ``--frozen``), so nothing is resolved,
+installed or built.
 
 Most of it is pure logic: lockfile differences, version numbers and changelog
 edits. The ``select`` command talks to GitHub through the ``gh`` program, which
@@ -22,9 +24,10 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import date
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +54,23 @@ _TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
 _VERSION_LINE = re.compile(r'^(?P<head>version\s*=\s*)"[^"]*"(?P<tail>.*)$', re.DOTALL)
 _EXTRA_PREFIX = "extra:"
+RELEASE_FILES = ("pyproject.toml", "uv.lock", "CHANGELOG.md")
+_PLAN_ACTIONS = frozenset({"merge_main", "commit_release", "merge", "wait"})
+_PLAN_VERSION = re.compile(r"\d+\.\d+\.\d+")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9._-]+")
+_TAG_PATTERN = "v[0-9]*.[0-9]*.[0-9]*"
+# What a container image installs; these mirror the Dockerfile's
+# ``uv sync --no-dev --no-editable``.
+_EXPORT_FLAGS = (
+    "--frozen",
+    "--offline",
+    "--no-dev",
+    "--no-editable",
+    "--no-emit-project",
+    "--no-hashes",
+    "--no-header",
+)
 
 
 @dataclass(frozen=True)
@@ -1090,6 +1110,489 @@ def select(
     )
 
 
+@dataclass(frozen=True)
+class Plan:
+    """What the publish step must do for one pull request.
+
+    Attributes:
+        pr: The pull request's number.
+        head_sha: The pull request's last commit, which the plan was made for.
+        head_ref: The pull request's branch name.
+        action: ``merge_main`` (merge ``main`` into the branch), ``commit_release``
+            (push the release commit), ``merge`` or ``wait``.
+        release: Whether the merge is a release.
+        version: The version to release, or None when there is no release.
+        reason: A one-line explanation.
+    """
+
+    pr: int
+    head_sha: str
+    head_ref: str
+    action: str
+    release: bool
+    version: str | None
+    reason: str
+
+    def to_json(self) -> str:
+        """Write the plan as JSON.
+
+        Returns:
+            The JSON text.
+        """
+        return json.dumps(asdict(self), indent=2, sort_keys=True) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> Plan:
+        """Read a plan, checking every field, since the reader acts on it with a token.
+
+        Args:
+            text: JSON written by ``to_json``.
+
+        Returns:
+            The plan.
+
+        Raises:
+            ValueError: If the text is not a plan, or a field has an unacceptable value.
+        """
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("A plan must be a JSON object")
+        pr = data.get("pr")
+        if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1:
+            raise ValueError(f"Bad pull request number: {pr!r}")
+        head_sha = data.get("head_sha")
+        if not isinstance(head_sha, str) or _SHA.fullmatch(head_sha) is None:
+            raise ValueError(f"Bad head_sha: {head_sha!r}")
+        head_ref = data.get("head_ref")
+        if (
+            not isinstance(head_ref, str)
+            or not head_ref
+            or any(char.isspace() for char in head_ref)
+            or ".." in head_ref
+        ):
+            raise ValueError(f"Bad head_ref: {head_ref!r}")
+        action = data.get("action")
+        if action not in _PLAN_ACTIONS:
+            raise ValueError(f"Unknown action: {action!r}")
+        release = data.get("release")
+        if not isinstance(release, bool):
+            raise ValueError(f"Bad release flag: {release!r}")
+        version = data.get("version")
+        if version is None:
+            if release:
+                raise ValueError("A release needs a version")
+        elif not isinstance(version, str) or _PLAN_VERSION.fullmatch(version) is None:
+            raise ValueError(f"Bad version: {version!r}")
+        reason = data.get("reason")
+        if not isinstance(reason, str):
+            raise ValueError(f"Bad reason: {reason!r}")
+        return cls(
+            pr=pr,
+            head_sha=head_sha,
+            head_ref=head_ref,
+            action=action,
+            release=release,
+            version=version,
+            reason=reason,
+        )
+
+
+def _run_uv(project_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run ``uv`` in a project directory.
+
+    Args:
+        project_dir: The directory to run in.
+        *args: Arguments after ``uv``.
+
+    Returns:
+        The finished process, with text output.
+    """
+    return subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [shutil.which("uv") or "uv", *args],
+        cwd=project_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def uv_audit(project_dir: Path) -> str:
+    """Run ``uv audit`` on a project's lockfile.
+
+    Exit code 0 (nothing found) and 1 (something found) are both normal.
+
+    Args:
+        project_dir: A checkout holding ``uv.lock``.
+
+    Returns:
+        The JSON that ``uv audit`` printed.
+
+    Raises:
+        RuntimeError: If ``uv audit`` fails in any other way.
+    """
+    proc = _run_uv(project_dir, "audit", "--frozen", "--output-format", "json")
+    if proc.returncode not in {0, 1}:
+        raise RuntimeError(f"uv audit failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def _image_packages(project_dir: Path) -> str:
+    """List what a container image built from a checkout would install.
+
+    The flags mirror the Dockerfile's ``uv sync --no-dev --no-editable``.
+
+    Args:
+        project_dir: A checkout holding ``uv.lock``.
+
+    Returns:
+        The output of ``uv export``.
+
+    Raises:
+        RuntimeError: If ``uv export`` fails.
+    """
+    proc = _run_uv(project_dir, "export", *_EXPORT_FLAGS)
+    if proc.returncode != 0:
+        raise RuntimeError(f"uv export failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def _requirement_name(requirement: str) -> str:
+    """Read the package name that starts a requirement.
+
+    Args:
+        requirement: A string such as ``Foo_Bar>=1; python_version > "3.9"``.
+
+    Returns:
+        The name, normalized.
+    """
+    match = _REQUIREMENT_NAME.match(requirement.strip())
+    return normalize_name(match.group(0) if match else requirement.strip())
+
+
+def changed_requirements(old_pyproject: str, new_pyproject: str) -> list[tuple[str, str, str]]:
+    """List the requirements that differ between two ``pyproject.toml`` files.
+
+    Requirements are paired by package name within each group.
+
+    Args:
+        old_pyproject: Contents of the old file.
+        new_pyproject: Contents of the new file.
+
+    Returns:
+        ``(group, old, new)`` for each change, with ``""`` for an added or removed
+        requirement. Groups are as in ``project_requirements``.
+    """
+    old = project_requirements(old_pyproject)
+    new = project_requirements(new_pyproject)
+    changes: list[tuple[str, str, str]] = []
+    for group in [*old, *(name for name in new if name not in old)]:
+        olds: dict[str, list[str]] = {}
+        news: dict[str, list[str]] = {}
+        for store, requirements in ((olds, old.get(group, ())), (news, new.get(group, ()))):
+            for requirement in requirements:
+                store.setdefault(_requirement_name(requirement), []).append(requirement)
+        for name in sorted(olds.keys() | news.keys()):
+            before, after = olds.get(name, []), news.get(name, [])
+            if before == after:
+                continue
+            for was, now in zip_longest(before, after, fillvalue=""):
+                changes.append((group, was, now))
+    return changes
+
+
+def needs_release(main_dir: Path, pr_dir: Path, *, container: bool) -> bool:
+    """Say whether a pull request's update reaches the people or jobs that use the package.
+
+    Args:
+        main_dir: A checkout of ``main``.
+        pr_dir: A checkout of the pull request's head.
+        container: Whether the project ships a container image.
+
+    Returns:
+        With a container, True if the packages in the image differ. Otherwise True
+        if a requirement in ``[project]`` differs.
+    """
+    if container:
+        return _image_packages(main_dir) != _image_packages(pr_dir)
+    return bool(
+        changed_requirements(
+            (main_dir / "pyproject.toml").read_text(encoding="utf-8"),
+            (pr_dir / "pyproject.toml").read_text(encoding="utf-8"),
+        )
+    )
+
+
+def _earlier_date(changelog: str, version: str) -> date | None:
+    """Find the date of a security section a changelog already holds for a version.
+
+    Args:
+        changelog: Contents of ``CHANGELOG.md``.
+        version: The version.
+
+    Returns:
+        The section's date, or None when there is no such section.
+    """
+    pattern = rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}}) - {_RELEASE_TITLE}$"
+    match = re.search(pattern, changelog, re.MULTILINE)
+    return date.fromisoformat(match.group(1)) if match else None
+
+
+def _desired_files(
+    main_dir: Path,
+    pr_dir: Path,
+    *,
+    project: str,
+    version: str,
+    previous: str,
+    repo: str,
+    today: date,
+    run_audit: Callable[[Path], str],
+) -> dict[str, str]:
+    """Build the three files the release commit must hold.
+
+    Args:
+        main_dir: A checkout of ``main``.
+        pr_dir: A checkout of the pull request's head, which holds ``main``.
+        project: The project's name as ``uv.lock`` writes it.
+        version: The version to release.
+        previous: The last released version.
+        repo: ``owner/name``.
+        today: The date to use, unless the head's changelog already has this
+            version's section.
+        run_audit: Runs ``uv audit`` in a directory and returns its output.
+
+    Returns:
+        File name -> contents, for each of ``RELEASE_FILES``.
+
+    Raises:
+        ValueError: If a fixed vulnerability's package has no new version.
+    """
+    main_lock = (main_dir / "uv.lock").read_text(encoding="utf-8")
+    head_lock = (pr_dir / "uv.lock").read_text(encoding="utf-8")
+    head_pyproject = (pr_dir / "pyproject.toml").read_text(encoding="utf-8")
+    main_changelog = (main_dir / "CHANGELOG.md").read_text(encoding="utf-8")
+    head_changelog = (pr_dir / "CHANGELOG.md").read_text(encoding="utf-8")
+    fixed = parse_audit(run_audit(main_dir)) - parse_audit(run_audit(pr_dir))
+    versions = {
+        normalize_name(change.name): change.new
+        for change in lock_changes(main_lock, head_lock, skip=project)
+        if change.new is not None
+    }
+    new_versions: dict[str, str] = {}
+    for advisory in fixed:
+        found = versions.get(normalize_name(advisory.package))
+        if found is None:
+            raise ValueError(
+                f"{advisory.id} is fixed in {advisory.package}, but the lockfile shows no "
+                "new version for it"
+            )
+        new_versions[advisory.package] = found
+    changed = changed_requirements(
+        (main_dir / "pyproject.toml").read_text(encoding="utf-8"), head_pyproject
+    )
+    day = _earlier_date(head_changelog, version) or today
+    section = release_section(version, day, fixed, changed, new_versions)
+    return {
+        "pyproject.toml": set_project_version(head_pyproject, version),
+        "uv.lock": set_lock_version(head_lock, project, version),
+        "CHANGELOG.md": add_release(main_changelog, section, version, previous, repo),
+    }
+
+
+def _plan_for(
+    pr: int,
+    head_sha: str,
+    head_ref: str,
+    action: str,
+    reason: str,
+    *,
+    version: str | None = None,
+) -> Plan:
+    """Make a plan; it is a release exactly when it has a version.
+
+    Args:
+        pr: The pull request's number.
+        head_sha: Its last commit.
+        head_ref: Its branch name.
+        action: What to do.
+        reason: One line saying why.
+        version: The version to release, if any.
+
+    Returns:
+        The plan.
+    """
+    return Plan(
+        pr=pr,
+        head_sha=head_sha,
+        head_ref=head_ref,
+        action=action,
+        release=version is not None,
+        version=version,
+        reason=" ".join(reason.split()),
+    )
+
+
+def prepare(
+    main_dir: Path,
+    pr_dir: Path,
+    out_dir: Path,
+    *,
+    pr: int,
+    head_sha: str,
+    head_ref: str,
+    main_clean: bool,
+    autorelease: bool,
+    container: bool,
+    repo: str,
+    today: date,
+    run_audit: Callable[[Path], str] | None = None,
+) -> Plan:
+    """Decide what to do for a pull request, and write the plan.
+
+    ``plan.json`` goes into ``out_dir``. When the plan is ``commit_release``, so do
+    the three ``RELEASE_FILES`` the release commit must hold.
+
+    Args:
+        main_dir: A checkout of ``main`` with its tags.
+        pr_dir: A checkout of the pull request's head, with ``main``'s history.
+        out_dir: Where to write the results.
+        pr: The pull request's number.
+        head_sha: Its last commit.
+        head_ref: Its branch name.
+        main_clean: Whether every commit on ``main`` since the last tag came from
+            a Dependabot pull request.
+        autorelease: Whether the project releases security fixes.
+        container: Whether the project ships a container image.
+        repo: ``owner/name``.
+        today: The release date for a new release section.
+        run_audit: Runs ``uv audit`` in a directory and returns its output; the
+            real ``uv audit`` when None.
+
+    Returns:
+        The plan.
+
+    Raises:
+        RuntimeError: If ``uv`` fails.
+        ValueError: If a file cannot be read as expected.
+        subprocess.CalledProcessError: If git fails unexpectedly.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    plan = _decide(
+        main_dir,
+        pr_dir,
+        out_dir,
+        pr=pr,
+        head_sha=head_sha,
+        head_ref=head_ref,
+        main_clean=main_clean,
+        autorelease=autorelease,
+        container=container,
+        repo=repo,
+        today=today,
+        run_audit=run_audit or uv_audit,
+    )
+    (out_dir / "plan.json").write_text(plan.to_json(), encoding="utf-8", newline="\n")
+    return plan
+
+
+def _decide(
+    main_dir: Path,
+    pr_dir: Path,
+    out_dir: Path,
+    *,
+    pr: int,
+    head_sha: str,
+    head_ref: str,
+    main_clean: bool,
+    autorelease: bool,
+    container: bool,
+    repo: str,
+    today: date,
+    run_audit: Callable[[Path], str],
+) -> Plan:
+    """Work out the plan for ``prepare``, writing the release files when it needs them.
+
+    Args:
+        main_dir: A checkout of ``main`` with its tags.
+        pr_dir: A checkout of the pull request's head.
+        out_dir: Where the release files go.
+        pr: The pull request's number.
+        head_sha: Its last commit.
+        head_ref: Its branch name.
+        main_clean: Whether ``main`` holds only Dependabot commits since the last tag.
+        autorelease: Whether the project releases security fixes.
+        container: Whether the project ships a container image.
+        repo: ``owner/name``.
+        today: The release date for a new release section.
+        run_audit: Runs ``uv audit``.
+
+    Returns:
+        The plan.
+
+    Raises:
+        subprocess.CalledProcessError: If git fails unexpectedly.
+    """
+    main_sha = _git(main_dir, "rev-parse", "HEAD").stdout.strip()
+    ancestor = _git(pr_dir, "merge-base", "--is-ancestor", main_sha, head_sha, check=False)
+    if ancestor.returncode == 1:
+        return _plan_for(pr, head_sha, head_ref, "merge_main", "the branch lacks the latest main")
+    if ancestor.returncode != 0:
+        raise subprocess.CalledProcessError(
+            ancestor.returncode, ancestor.args, ancestor.stdout, ancestor.stderr
+        )
+    if not autorelease:
+        return _plan_for(pr, head_sha, head_ref, "merge", "releases are off for this project")
+    if not needs_release(main_dir, pr_dir, container=container):
+        return _plan_for(pr, head_sha, head_ref, "merge", "the update does not reach users")
+    described = _git(
+        main_dir, "describe", "--tags", "--abbrev=0", "--match", _TAG_PATTERN, check=False
+    )
+    if described.returncode != 0:
+        return _plan_for(
+            pr, head_sha, head_ref, "wait", "there is no release tag on main, so it cannot release"
+        )
+    tag = described.stdout.strip()
+    version = next_patch(tag)
+    last = tag[1:]
+    on_main = _project_version(main_dir, "HEAD")
+    if on_main != last:
+        return _plan_for(
+            pr,
+            head_sha,
+            head_ref,
+            "wait",
+            f"main is at version {on_main} but the last tag is {tag}; release by hand first",
+        )
+    if not main_clean:
+        return _plan_for(
+            pr,
+            head_sha,
+            head_ref,
+            "wait",
+            "main holds commits since the last release that did not come from Dependabot; "
+            "release by hand first",
+        )
+    files = _desired_files(
+        main_dir,
+        pr_dir,
+        project=_project_name(main_dir),
+        version=version,
+        previous=last,
+        repo=repo,
+        today=today,
+        run_audit=run_audit,
+    )
+    if all((pr_dir / name).read_bytes() == files[name].encode("utf-8") for name in RELEASE_FILES):
+        return _plan_for(
+            pr, head_sha, head_ref, "merge", "the release commit is in", version=version
+        )
+    for name in RELEASE_FILES:
+        (out_dir / name).write_text(files[name], encoding="utf-8", newline="\n")
+    return _plan_for(
+        pr, head_sha, head_ref, "commit_release", "the release commit is needed", version=version
+    )
+
+
 def write_outputs(values: Mapping[str, str], path: str | None) -> None:
     """Write ``key=value`` lines for a workflow's ``$GITHUB_OUTPUT``.
 
@@ -1143,6 +1646,52 @@ def _run_select(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_prepare(args: argparse.Namespace) -> int:
+    """Run the ``prepare`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+    """
+    plan = prepare(
+        Path(args.main_dir),
+        Path(args.pr_dir),
+        Path(args.out_dir),
+        pr=args.pr,
+        head_sha=args.head_sha,
+        head_ref=args.head_ref,
+        main_clean=args.main_clean,
+        autorelease=args.autorelease,
+        container=args.container,
+        repo=args.repo,
+        today=datetime.now(UTC).date(),
+        run_audit=uv_audit,
+    )
+    outputs = {"action": plan.action, "release": "true" if plan.release else "false"}
+    write_outputs(outputs, os.environ.get("GITHUB_OUTPUT"))
+    sys.stdout.write(f"{plan.action}: {plan.reason}\n")
+    return 0
+
+
+def _truth(text: str) -> bool:
+    """Read ``true`` or ``false`` from the command line.
+
+    Args:
+        text: The argument.
+
+    Returns:
+        The boolean.
+
+    Raises:
+        argparse.ArgumentTypeError: If the text is neither.
+    """
+    if text not in {"true", "false"}:
+        raise argparse.ArgumentTypeError(f"expected true or false, got {text!r}")
+    return text == "true"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line.
 
@@ -1160,12 +1709,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     pick.add_argument("--repo", required=True, help="OWNER/NAME")
     pick.add_argument("--git-dir", required=True)
     pick.set_defaults(run=_run_select)
+    plan = commands.add_parser("prepare", help="decide the release and write the plan")
+    for option in ("--main-dir", "--pr-dir", "--out-dir", "--head-sha", "--head-ref"):
+        plan.add_argument(option, required=True)
+    plan.add_argument("--pr", required=True, type=int)
+    plan.add_argument("--repo", required=True, help="OWNER/NAME")
+    for option in ("--main-clean", "--autorelease", "--container"):
+        plan.add_argument(option, required=True, type=_truth, metavar="true|false")
+    plan.set_defaults(run=_run_prepare)
     args = parser.parse_args(argv)
     try:
         return int(args.run(args))
     except GhError as error:
         sys.stderr.write(f"ERROR: {error}\n")
     except ValueError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+    except RuntimeError as error:
         sys.stderr.write(f"ERROR: {error}\n")
     except subprocess.CalledProcessError as error:
         sys.stderr.write(f"ERROR: git failed: {(error.stderr or '').strip()}\n")

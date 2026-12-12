@@ -250,7 +250,11 @@ merge = [
 [features.security_automerge]
 description = "merge Dependabot security fixes on their own once CI passes"
 default = false
-managed = ["scripts/security_release.py", "tests/test_security_release.py"]
+managed = [
+    "scripts/security_release.py",
+    "tests/test_security_release.py",
+    "tests/test_security_release_integration.py",
+]
 
 [features.security_autorelease]
 description = "cut a patch release with each security fix that reaches users"

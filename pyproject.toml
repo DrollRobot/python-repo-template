@@ -211,13 +211,7 @@ ignore_names = [
     # Used only by tests until the script's command line uses them.
     "graphql",
     "CHECK_NAME",
-    "project_requirements",
-    "set_project_version",
-    "set_lock_version",
-    "next_patch",
-    "parse_audit",
-    "release_section",
-    "add_release",
+    "from_json",
     "merge_changelogs",
     # </template-only>
 ]
