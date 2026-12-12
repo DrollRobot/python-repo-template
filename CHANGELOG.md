@@ -12,6 +12,12 @@ changes (see the [README](README.md)).
 
 - `ascii_only`: a pre-commit hook runs the non-ASCII check on every commit.
 
+### Changed
+
+- `AGENTS.TESTING.md` has agents skip `slow` tests before each commit, and run
+  only the `live` tests that cover their change. The full suite runs before a
+  push or a release.
+
 ## [2.1.0] - 2026-12-12 - Releases, multi-job containers and optional secrets
 
 ### Added
