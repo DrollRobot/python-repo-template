@@ -14,7 +14,7 @@
 # A `<template-only python="3.15|all-supported">` block reaches only projects
 # whose python value is one of those listed; any [tokens] key works.
 
-manifest_format = 5
+manifest_format = 6
 
 exclude = [
   "template.toml",

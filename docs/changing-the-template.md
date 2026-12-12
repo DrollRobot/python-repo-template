@@ -30,6 +30,22 @@ block only in projects whose `python` value is `3.15` or `all-supported`. Use
 it for a setting that only one Python version needs. When the template moves
 to a new Python release, check each such block.
 
+## Running commands in projects
+
+`[new].bootstrap` lists commands `new` runs once in a new project. A feature
+can also list commands that run after every `new` and `update` while it is on
+(needs `manifest_format = 6`):
+
+```toml
+[features.example]
+after_sync = [{ run = ["uv", "run", "scripts/example.py"] }]
+```
+
+They run in manifest order, after the bootstrap. A command that fails is
+reported and the rest still run; the exit code does not change. With
+`--no-bootstrap`, or when `update` leaves conflicts, they are printed to run by
+hand instead.
+
 ## Linking to a project's repo
 
 A project's repository may be owned by an organization rather than its GitHub

@@ -100,7 +100,7 @@ CHILD_CONFIG_PATHS = (CHILD_CONFIG_NAME, f"{LOCAL_DIR}/{CHILD_CONFIG_NAME}")
 #      and next_steps
 #   4  token formats that name other value keys, format = "{github_user}/{}"
 #   5  value markers, <template-only python="3.15|all-supported">: kept by a child's value
-MANIFEST_FORMAT = 5
+MANIFEST_FORMAT = 6
 STRATEGIES = ("managed", "merge", "seed")
 RULE_KINDS = (*STRATEGIES, "exclude")
 CHILD_STRATEGIES = (*STRATEGIES, "ignore")
@@ -761,6 +761,8 @@ class Feature:
             requires this one and conflicts with the others; the first takes
             this one's default, the rest default to off. Asked about as one
             choice among them, or none (this feature off).
+        after_sync: Commands run in the project after ``new`` and ``update``
+            while this feature is on (manifest format 6).
     """
 
     name: str
@@ -769,6 +771,7 @@ class Feature:
     requires: tuple[str, ...]
     conflicts: tuple[str, ...] = ()
     options: tuple[str, ...] = ()
+    after_sync: tuple[BootstrapStep, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1066,7 +1069,15 @@ def parse_manifest(text: str, root: Path, *, where: str) -> Manifest:
 
     features: dict[str, Feature] = {}
     with_default: set[str] = set()
-    feature_keys = ("description", "default", "requires", "conflicts", "options", *STRATEGIES)
+    feature_keys = (
+        "description",
+        "default",
+        "requires",
+        "conflicts",
+        "options",
+        "after_sync",
+        *STRATEGIES,
+    )
     for name, value in _table(raw.get("features", {}), f"{w}: [features]").items():
         fw = f"{w}: [features.{name}]"
         if not _IDENT_RE.match(name):
@@ -1080,12 +1091,17 @@ def parse_manifest(text: str, root: Path, *, where: str) -> Manifest:
         for key in ("conflicts", "options"):
             if key in tbl and fmt < 3:
                 raise ConfigError(f"{fw}: {key} needs manifest_format = 3")
+        if "after_sync" in tbl and fmt < 6:
+            raise ConfigError(f"{fw}: after_sync needs manifest_format = 6")
         if "default" in tbl:
             with_default.add(name)
         requires = tuple(_str_list(tbl.get("requires", []), f"{fw}.requires"))
         conflicts = tuple(_str_list(tbl.get("conflicts", []), f"{fw}.conflicts"))
         options = tuple(_str_list(tbl.get("options", []), f"{fw}.options"))
-        features[name] = Feature(name, description, default, requires, conflicts, options)
+        after_sync = _parse_steps(tbl.get("after_sync", []), f"{fw}.after_sync", allow_stdout=False)
+        features[name] = Feature(
+            name, description, default, requires, conflicts, options, after_sync
+        )
         for kind in STRATEGIES:
             for pat in _str_list(tbl.get(kind, []), f"{fw}.{kind}"):
                 rules.append(Rule(pat, kind, name, glob_to_regex(pat)))
@@ -1120,14 +1136,32 @@ def _parse_new(
     """Parse the ``[new]`` table: ``bootstrap`` steps and ``next_steps`` lines."""
     nw = f"{where}: [new]"
     _reject_unknown(new, ("bootstrap", "next_steps"), nw)
-    raw_steps = new.get("bootstrap", [])
+    steps = _parse_steps(new.get("bootstrap", []), f"{nw}.bootstrap", allow_stdout=True)
+    next_steps = tuple(_str_list(new.get("next_steps", []), f"{nw}.next_steps"))
+    return steps, next_steps
+
+
+def _parse_steps(raw_steps: object, where: str, *, allow_stdout: bool) -> tuple[BootstrapStep, ...]:
+    """Parse a list of ``{ run = [...] }`` tables into steps.
+
+    Args:
+        raw_steps: The TOML value.
+        where: Label for error messages, such as ``t: [new].bootstrap``.
+        allow_stdout: Whether a step may name a ``stdout`` file.
+
+    Returns:
+        The steps, in order.
+
+    Raises:
+        ConfigError: If the value is not a list of valid step tables.
+    """
     if not isinstance(raw_steps, list):
-        raise ConfigError(f"{nw}.bootstrap: expected a list of tables")
+        raise ConfigError(f"{where}: expected a list of tables")
     steps: list[BootstrapStep] = []
     for i, raw in enumerate(raw_steps):
-        sw = f"{nw}.bootstrap[{i}]"
+        sw = f"{where}[{i}]"
         step = _table(raw, sw)
-        _reject_unknown(step, ("run", "stdout"), sw)
+        _reject_unknown(step, ("run", "stdout") if allow_stdout else ("run",), sw)
         run = _str_list(step.get("run"), f"{sw}.run")
         if not run:
             raise ConfigError(f"{sw}.run: expected a command and its arguments")
@@ -1142,8 +1176,7 @@ def _parse_new(
         if not stdout_ok:
             raise ConfigError(f"{sw}.stdout: expected a file path relative to the project")
         steps.append(BootstrapStep(tuple(run), stdout))
-    next_steps = tuple(_str_list(new.get("next_steps", []), f"{nw}.next_steps"))
-    return tuple(steps), next_steps
+    return tuple(steps)
 
 
 def _expand_options(
@@ -2388,11 +2421,18 @@ def cmd_update(args: argparse.Namespace, root: Path) -> int:
     conflicts = [r for r in plan.results if r.status == "conflict"]
     pin_note = f"; pin {plan.pin[:7]} -> {plan.head[:7]}" if plan.head != plan.pin else ""
     print(f"applied {applied} change(s){pin_note}")
+    enabled = effective_features(manifest, cfg.features)[0]
     if conflicts:
         print(
             "resolve the conflict markers, then commit:", ", ".join(r.child_path for r in conflicts)
         )
+        lines = after_sync_lines(manifest, enabled)
+        if lines:
+            print("resolve the conflict markers, commit, then run:")
+            for line in lines:
+                print(f"  {line}")
         return EXIT_DRIFT
+    run_after_sync(child_root, manifest, enabled)
     return EXIT_OK
 
 
@@ -2809,6 +2849,12 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
         git(target, "add", "-A")
         if pending:
             code = EXIT_DRIFT
+    after_sync = after_sync_lines(manifest, enabled)
+    if after_sync and (args.no_bootstrap or pending):
+        pending = [*pending, *after_sync]
+    elif after_sync:
+        pending = run_after_sync(target, manifest, enabled)  # a failure never changes the code
+        git(target, "add", "-A")
     steps = [*pending, *manifest.next_steps]
     if not steps:
         print("everything is staged and nothing is committed: review `git status`, then commit")
@@ -2861,6 +2907,57 @@ def run_bootstrap(target: Path, steps: Iterable[BootstrapStep]) -> list[str]:
             print(f"error: `{step}` failed (exit {returncode})", file=sys.stderr)
             return [str(s) for s in todo[i:]]
     return []
+
+
+def after_sync_lines(manifest: Manifest, enabled: frozenset[str]) -> list[str]:
+    """The enabled features' ``after_sync`` steps, in manifest order, as shell lines."""
+    return [
+        str(step)
+        for name, f in manifest.features.items()
+        if name in enabled
+        for step in f.after_sync
+    ]
+
+
+def run_after_sync(target: Path, manifest: Manifest, enabled: frozenset[str]) -> list[str]:
+    """Run the enabled features' ``after_sync`` steps in a project.
+
+    Steps run in manifest order. A step that fails or is not found is reported
+    on stderr and the rest still run: the project is already written, so a
+    failure here never changes the exit code. ``VIRTUAL_ENV`` is dropped from
+    the commands' environment, as in :func:`run_bootstrap`.
+
+    Args:
+        target: The project's root.
+        manifest: The template's manifest.
+        enabled: The features that are on.
+
+    Returns:
+        The failed steps as shell lines; empty when all ran.
+    """
+    steps = [s for name, f in manifest.features.items() if name in enabled for s in f.after_sync]
+    if not steps:
+        return []
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    failed: list[str] = []
+    print("after sync:")
+    for step in steps:
+        print(f"  $ {step}", flush=True)
+        exe = shutil.which(step.run[0])
+        if exe is None:
+            reason = "command not found on PATH"
+        else:
+            returncode = subprocess.run(  # noqa: S603  (manifest argv, no shell)
+                [exe, *step.run[1:]], cwd=target, env=env, check=False
+            ).returncode
+            reason = f"exit {returncode}" if returncode != 0 else ""
+        if reason:
+            print(
+                f"ERROR: `{step}` failed ({reason}); fix the cause, then run it again by hand",
+                file=sys.stderr,
+            )
+            failed.append(str(step))
+    return failed
 
 
 # ---------------------------------------------------------------------------

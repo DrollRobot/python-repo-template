@@ -829,7 +829,7 @@ def test_unknown_key(fx: Fixture) -> None:
 @pytest.mark.parametrize(
     ("value", "message"),
     [
-        ("6", "manifest_format = 6, but this tool reads formats up to 5"),
+        ("7", "manifest_format = 7, but this tool reads formats up to 6"),
         ("0", "positive integer"),
         ("true", "positive integer"),
         ('"2"', "positive integer"),
@@ -842,13 +842,13 @@ def test_bad_format(fx: Fixture, value: str, message: str) -> None:
 
 @pytest.mark.integration
 def test_newer_format_is_refused_before_its_keys(fx: Fixture) -> None:
-    # A format-6 manifest with a key this tool has never heard of: the number is what's reported.
+    # A format-7 manifest with a key this tool has never heard of: the number is what's reported.
     fx.set_manifest(
-        MANIFEST.replace("manifest_format = 2", "manifest_format = 6") + "\n[future]\nx = 1\n"
+        MANIFEST.replace("manifest_format = 2", "manifest_format = 7") + "\n[future]\nx = 1\n"
     )
     code, _out, err = fx.validate()
     assert code == 2, err
-    assert "reads formats up to 5" in err
+    assert "reads formats up to 6" in err
     assert "unknown key" not in err
 
 
@@ -2565,6 +2565,121 @@ def test_no_bootstrap_prints_the_commands_instead(tmp_path: Path) -> None:
     assert not fx.exists("a.txt")
     assert "bootstrap:" not in out
     assert "open('a.txt', 'w')" in out[out.index("Next, in the project:") :]
+
+
+FORMAT_6 = "manifest_format = 6\n"
+
+
+def after_sync_feature(name: str, steps: list[str], *, default: bool = True) -> str:
+    """A [features.<name>] table whose after_sync is ``steps``."""
+    entries = ", ".join(steps)
+    return f"\n[features.{name}]\ndefault = {str(default).lower()}\nafter_sync = [{entries}]\n"
+
+
+def after_sync_fixture(tmp_path: Path, *features: str) -> Fixture:
+    """A format-6 template with ``features`` (tables) and a merge file."""
+    manifest = (
+        f'{FORMAT_6}exclude = ["template.toml"]\n\n[tokens]\n'
+        '"Octocat" = { key = "github_user", required = true }\n\n'
+        '[base]\nmerge = ["NOTES.md"]\n'
+    )
+    return Fixture(tmp_path, manifest + "".join(features), {"NOTES.md": "one\n"})
+
+
+def append_to_template_manifest(fx: Fixture, text: str) -> None:
+    """Append ``text`` (the end of the last feature table) to the manifest and commit."""
+    fx.set_manifest((fx.template / "template.toml").read_text("utf-8") + text)
+
+
+@pytest.mark.unit
+def test_parse_after_sync() -> None:
+    text = FORMAT_6 + '[features.f]\nafter_sync = [{ run = ["uv", "run", "x.py"] }]\n'
+    m = ts.parse_manifest(text, Path("."), where="t")
+    assert m.features["f"].after_sync == (ts.BootstrapStep(("uv", "run", "x.py")),)
+
+
+@pytest.mark.unit
+def test_after_sync_needs_format_6() -> None:
+    text = 'manifest_format = 5\n[features.f]\nafter_sync = [{ run = ["x"] }]\n'
+    with pytest.raises(ts.ConfigError, match="after_sync needs manifest_format = 6"):
+        ts.parse_manifest(text, Path("."), where="t")
+
+
+@pytest.mark.unit
+def test_after_sync_rejects_stdout() -> None:
+    text = FORMAT_6 + '[features.f]\nafter_sync = [{ run = ["x"], stdout = "o" }]\n'
+    with pytest.raises(ts.ConfigError, match=r"unknown key\(s\) stdout"):
+        ts.parse_manifest(text, Path("."), where="t")
+
+
+@pytest.mark.integration
+def test_new_runs_after_sync_for_enabled_features_only(tmp_path: Path) -> None:
+    fx = after_sync_fixture(
+        tmp_path,
+        after_sync_feature("on_f", [py("open('on.txt', 'w').write('1')")]),
+        after_sync_feature("off_f", [py("open('off.txt', 'w').write('1')")], default=False),
+    )
+    code, out, err = new3(fx)
+    assert code == 0, err
+    assert fx.exists("on.txt")
+    assert not fx.exists("off.txt")
+    assert "after sync:" in out
+    assert "on.txt" in sh(fx.child, "diff", "--cached", "--name-only").split()
+
+
+@pytest.mark.integration
+def test_new_runs_after_sync_after_the_bootstrap(tmp_path: Path) -> None:
+    fx = after_sync_fixture(tmp_path, after_sync_feature("f", [py("pass")]))
+    manifest = (fx.template / "template.toml").read_text("utf-8")
+    fx.set_manifest(manifest + f"\n[new]\nbootstrap = [{py('pass')}]\n")
+    code, out, err = new3(fx)
+    assert code == 0, err
+    assert out.index("bootstrap:") < out.index("after sync:")
+
+
+@pytest.mark.integration
+def test_no_bootstrap_lists_after_sync_in_next_steps(tmp_path: Path) -> None:
+    fx = after_sync_fixture(tmp_path, after_sync_feature("f", [py("open('x.py', 'w')")]))
+    code, out, err = new3(fx, "--no-bootstrap")
+    assert code == 0, err
+    assert "after sync:" not in out
+    assert "x.py" in out.split("Next, in the project:")[1]
+    assert not fx.exists("x.py")
+
+
+@pytest.mark.integration
+def test_update_runs_after_sync_and_a_failure_does_not_fail_the_update(tmp_path: Path) -> None:
+    fx = after_sync_fixture(tmp_path, "\n[features.f]\n")
+    assert new3(fx)[0] == 0
+    fx.child_commit("initial")
+    steps = [
+        '{ run = ["no-such-command-for-template-sync"] }',
+        py("raise SystemExit(3)"),
+        py("open('ran.txt', 'w')"),
+    ]
+    append_to_template_manifest(fx, f"after_sync = [{', '.join(steps)}]\n")
+    code, _out, err = fx.update()
+    assert code == ts.EXIT_OK, err
+    assert "ERROR:" in err
+    assert "exit 3" in err
+    assert "not found on PATH" in err
+    assert fx.exists("ran.txt")  # later steps still run
+
+
+@pytest.mark.integration
+def test_update_with_conflicts_lists_after_sync_instead_of_running(tmp_path: Path) -> None:
+    fx = after_sync_fixture(tmp_path, "\n[features.f]\n")
+    assert new3(fx)[0] == 0
+    fx.child_commit("initial")
+    fx.edit_child("NOTES.md", "mine\n")
+    step = py("open('ran.txt', 'w')")
+    append_to_template_manifest(fx, f"after_sync = [{step}]\n")
+    fx.edit_template("NOTES.md", "theirs\n")
+    code, out, err = fx.update()
+    assert code == ts.EXIT_DRIFT, err
+    assert not fx.exists("ran.txt")
+    assert "then run:" in out
+    assert "ran.txt" in out.split("then run:")[1]
 
 
 # ---------------------------------------------------------------------------
