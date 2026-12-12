@@ -9,6 +9,7 @@ which reads a hand-written lockfile without resolving anything.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import importlib.util
 import json
 import shutil
@@ -702,6 +703,7 @@ class RecordingGh:
         self.bodies: list[tuple[str, str, Any]] = []
         self.graphql_calls: list[dict[str, Any]] = []
         self.lists: dict[str, list[Any]] = {}
+        self.commit_oid = DEP_OID
 
     def api(self, method: str, path: str, body: Any = None) -> Any:
         self.calls.append(f"{method} {path}")
@@ -717,9 +719,10 @@ class RecordingGh:
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
         self.calls.append(f"LIST {path}")
         if "/check-runs" in path:
-            return [{"name": "CI summary", "status": "completed", "conclusion": "success"}]
+            run = {"name": "CI summary", "status": "completed", "conclusion": "success"}
+            return [{**run, "app": {"slug": "github-actions"}}]
         if path.endswith("/pulls/7/commits"):
-            return [{"sha": DEP_OID, "author": {"login": "dependabot[bot]"}}]
+            return [{"sha": self.commit_oid, "author": {"login": "dependabot[bot]"}}]
         return list(self.lists.get(path, []))
 
     def graphql(self, query: str, variables: Any) -> Any:
@@ -729,7 +732,7 @@ class RecordingGh:
             return {"data": {"createCommitOnBranch": {"commit": {"oid": "9" * 40}}}}
         commit = {
             "commit": {
-                "oid": DEP_OID,
+                "oid": self.commit_oid,
                 "signature": {"isValid": True, "wasSignedByGitHub": True},
             }
         }
@@ -744,23 +747,31 @@ class RecordingGh:
 def release_world(root: Path, *, build: str) -> tuple[Path, Path, str]:
     """Make a pull request checkout with a build script, and a plan directory.
 
+    ``main`` holds the base commit, and the branch has one Dependabot-like commit on it.
+
     Returns:
         The checkout, the plan directory and the checkout's head commit.
     """
     pr_dir, plan_dir = root / "pr", root / "plan"
     pr_dir.mkdir()
     plan_dir.mkdir()
-    sh(pr_dir, "init", "-q", "-b", "dependabot/uv/foo")
+    sh(pr_dir, "init", "-q", "-b", "main")
     script = pr_dir / "scripts" / "release" / "build.py"
     script.parent.mkdir(parents=True)
     script.write_text(build, encoding="utf-8")
-    head = commit(
+    workflow = pr_dir / ".github" / "wf.yml"
+    workflow.parent.mkdir()
+    workflow.write_text("on: push\n", encoding="utf-8")
+    base = commit(
         pr_dir,
-        "bump",
+        "base",
         pyproject_toml=PYPROJECT,
-        uv_lock=_lock(foo="2.0.1"),
+        uv_lock=_lock(),
         CHANGELOG_md=CHANGELOG,
+        old_txt="old\n",
     )
+    sh(pr_dir, "switch", "-q", "-c", "dependabot/uv/foo")
+    head = commit(pr_dir, "bump", uv_lock=_lock(foo="2.0.1"))
     new_files = {
         "pyproject.toml": PYPROJECT.replace("1.2.3", "1.2.4"),
         "uv.lock": _lock(foo="2.0.1", version="1.2.4"),
@@ -771,7 +782,7 @@ def release_world(root: Path, *, build: str) -> tuple[Path, Path, str]:
     plan = sr.Plan(
         pr=7,
         head_sha=head,
-        main_sha=MAIN_SHA,
+        main_sha=base,
         head_ref="dependabot/uv/foo",
         action="commit_release",
         release=True,
@@ -782,13 +793,18 @@ def release_world(root: Path, *, build: str) -> tuple[Path, Path, str]:
     return pr_dir, plan_dir, head
 
 
-def serve_release(gh: RecordingGh, head: str) -> None:
+def serve_release(gh: RecordingGh, head: str, pr_dir: Path | None = None) -> None:
+    """Teach the fake a pull request at ``head`` whose main is the checkout's base commit."""
+    gh.commit_oid = head
+    base = sh(pr_dir, "rev-parse", "main").strip() if pr_dir else MAIN_SHA
     gh.routes[f"GET /repos/{REPO_NAME}/pulls/7"] = {
         "state": "open",
-        "head": {"sha": head, "ref": "dependabot/uv/foo"},
+        "user": {"login": "dependabot[bot]"},
+        "base": {"ref": "main"},
+        "head": {"sha": head, "ref": "dependabot/uv/foo", "repo": {"full_name": REPO_NAME}},
     }
-    gh.routes[f"GET /repos/{REPO_NAME}/git/ref/heads/main"] = {"object": {"sha": MAIN_SHA}}
-    gh.routes[f"GET /repos/{REPO_NAME}/commits/{DEP_OID}"] = {"files": [{"filename": "uv.lock"}]}
+    gh.routes[f"GET /repos/{REPO_NAME}/git/ref/heads/main"] = {"object": {"sha": base}}
+    gh.routes[f"GET /repos/{REPO_NAME}/commits/{head}"] = {"files": [{"filename": "uv.lock"}]}
 
 
 def run_publish(gh: RecordingGh, pr_dir: Path, plan_dir: Path) -> None:
@@ -801,7 +817,7 @@ def test_publish_commit_release_sends_one_commit_with_build_output(tmp_path: Pat
     build = "import pathlib\npathlib.Path('dist.txt').write_bytes(b'built\\n')\n"
     pr_dir, plan_dir, head = release_world(tmp_path, build=build)
     gh = RecordingGh()
-    serve_release(gh, head)
+    serve_release(gh, head, pr_dir)
     run_publish(gh, pr_dir, plan_dir)
     (sent,) = gh.graphql_calls
     given = sent["input"]
@@ -829,7 +845,7 @@ def test_publish_commit_release_refuses_build_changes_under_github(tmp_path: Pat
     )
     pr_dir, plan_dir, head = release_world(tmp_path, build=build)
     gh = RecordingGh()
-    serve_release(gh, head)
+    serve_release(gh, head, pr_dir)
     with pytest.raises(sr.ReleaseError, match=r"\.github"):
         run_publish(gh, pr_dir, plan_dir)
     assert gh.graphql_calls == []
@@ -839,7 +855,7 @@ def test_publish_commit_release_refuses_build_changes_under_github(tmp_path: Pat
 def test_publish_refuses_a_plan_for_another_head(tmp_path: Path) -> None:
     pr_dir, plan_dir, _head = release_world(tmp_path, build="")
     gh = RecordingGh()
-    serve_release(gh, "e" * 40)
+    serve_release(gh, "e" * 40, pr_dir)
     with pytest.raises(sr.ReleaseError, match="head"):
         run_publish(gh, pr_dir, plan_dir)
     assert gh.graphql_calls == []
@@ -849,7 +865,7 @@ def test_publish_refuses_a_plan_for_another_head(tmp_path: Path) -> None:
 def test_publish_commit_release_refuses_when_main_moved(tmp_path: Path) -> None:
     pr_dir, plan_dir, head = release_world(tmp_path, build="")
     gh = RecordingGh()
-    serve_release(gh, head)
+    serve_release(gh, head, pr_dir)
     gh.routes[f"GET /repos/{REPO_NAME}/git/ref/heads/main"] = {"object": {"sha": "f" * 40}}
     with pytest.raises(sr.ReleaseError, match="main moved"):
         run_publish(gh, pr_dir, plan_dir)
@@ -867,7 +883,7 @@ def test_publish_commit_release_refuses_a_symlinked_plan_file(tmp_path: Path) ->
     except OSError:
         pytest.skip("symlinks are not available here")
     gh = RecordingGh()
-    serve_release(gh, head)
+    serve_release(gh, head, pr_dir)
     with pytest.raises(sr.ReleaseError, match=r"uv\.lock"):
         run_publish(gh, pr_dir, plan_dir)
     assert gh.graphql_calls == []
@@ -941,6 +957,14 @@ class World:
         commit(self.seed, "Release v1.2.4", CHANGELOG_md=changelog, **files)
         sh(self.seed, "push", "-q", "origin", "main")
         return sh(self.seed, "rev-parse", "HEAD").strip()
+
+    def push_foreign(self, branch: str) -> str:
+        """Push a branch of that name that holds a commit nobody here checked."""
+        sh(self.seed, "switch", "-q", "-c", "foreign", "develop")
+        foreign = commit(self.seed, "evil", evil_txt="x\n")
+        sh(self.seed, "push", "-q", "origin", f"foreign:refs/heads/{branch}")
+        sh(self.seed, "switch", "-q", "main")
+        return foreign
 
     def clone(self) -> Path:
         sh(self.origin.parent, "clone", "-q", str(self.origin), str(self.work))
@@ -1046,24 +1070,6 @@ def test_merge_back_other_conflict_raises_and_pushes_nothing(tmp_path: Path) -> 
 
 
 @pytest.mark.integration
-def test_merge_back_waits_for_an_open_pull_request_instead_of_making_another(
-    tmp_path: Path,
-) -> None:
-    world = World(tmp_path)
-    world.add_develop(a_txt="one\ntwo\n")
-    main_sha = world.release_main()
-    work = world.clone()
-    branch = f"security-merge-back/{main_sha[:12]}"
-    gh = RecordingGh()
-    serve_merge_back(gh, branch)
-    existing = {"number": 12, "head": {"sha": "e" * 40, "ref": branch}}
-    gh.lists[open_prs_path(branch)] = [existing]
-    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
-    assert f"POST /repos/{REPO_NAME}/pulls" not in gh.calls
-    assert gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")["sha"] == "e" * 40
-
-
-@pytest.mark.integration
 def test_merge_back_does_nothing_when_develop_has_main(tmp_path: Path) -> None:
     world = World(tmp_path)
     main_sha = world.release_main()
@@ -1072,3 +1078,172 @@ def test_merge_back_does_nothing_when_develop_has_main(tmp_path: Path) -> None:
     gh = RecordingGh()
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
     assert gh.calls == []
+
+
+def _is_ancestor(git_dir: Path, older: str, newer: str) -> bool:
+    proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [GIT, "-C", str(git_dir), "merge-base", "--is-ancestor", older, newer],
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+@pytest.mark.integration
+def test_merge_back_never_merges_the_head_of_an_open_pull_request_it_did_not_build(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    foreign = world.push_foreign(branch)
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    open_pr = {"number": 12, "head": {"sha": foreign, "ref": branch, "repo": {"full_name": "o/r"}}}
+    gh.lists[open_prs_path(branch)] = [open_pr]
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    built = sh(world.origin, "rev-parse", branch).strip()
+    merge = gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")
+    assert merge["sha"] == built != foreign
+    assert not _is_ancestor(world.origin, foreign, built)
+    assert _is_ancestor(world.origin, main_sha, built)
+    assert f"POST /repos/{REPO_NAME}/pulls" not in gh.calls
+    assert not any(foreign in call for call in gh.calls)
+
+
+@pytest.mark.integration
+def test_merge_back_replaces_an_existing_branch_it_did_not_build(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    foreign = world.push_foreign(branch)
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    built = sh(world.origin, "rev-parse", branch).strip()
+    merge = gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")
+    assert merge["sha"] == built != foreign
+    assert not _is_ancestor(world.origin, foreign, built)
+    assert f"POST /repos/{REPO_NAME}/pulls" in gh.calls
+    assert not any(foreign in call for call in gh.calls)
+
+
+@pytest.mark.integration
+def test_merge_back_ignores_an_open_pull_request_from_a_fork(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    fork_pr = {"number": 99, "head": {"sha": "e" * 40, "ref": branch, "repo": {"full_name": "x/r"}}}
+    gh.lists[open_prs_path(branch)] = [fork_pr]
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+    assert f"POST /repos/{REPO_NAME}/pulls" in gh.calls
+    assert f"PUT /repos/{REPO_NAME}/pulls/99/merge" not in gh.calls
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", [404, 422])
+def test_merge_back_accepts_a_branch_that_github_already_deleted(
+    tmp_path: Path, status: int
+) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = sr.GhError("gone", status)
+    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+
+
+@pytest.mark.integration
+def test_merge_back_raises_on_another_delete_failure(tmp_path: Path) -> None:
+    world = World(tmp_path)
+    world.add_develop(a_txt="one\ntwo\n")
+    main_sha = world.release_main()
+    branch = f"security-merge-back/{main_sha[:12]}"
+    work = world.clone()
+    gh = RecordingGh()
+    serve_merge_back(gh, branch)
+    gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = sr.GhError("boom", 500)
+    with pytest.raises(sr.GhError):
+        sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+
+
+# --- publish: what the checkout must hold ---
+
+
+@pytest.mark.integration
+def test_range_oids_lists_the_commits_the_plan_covers(tmp_path: Path) -> None:
+    pr_dir, plan_dir, head = release_world(tmp_path, build="")
+    plan = sr.Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
+    assert sr._range_oids(pr_dir, plan.main_sha, head) == {head}
+    with pytest.raises(sr.ReleaseError):
+        sr._range_oids(pr_dir, "f" * 40, head)
+
+
+@pytest.mark.integration
+def test_publish_refuses_a_checkout_that_is_not_at_the_plan_head(tmp_path: Path) -> None:
+    build = "import pathlib\npathlib.Path('ran.txt').write_text('x')\n"
+    pr_dir, plan_dir, head = release_world(tmp_path, build=build)
+    commit(pr_dir, "later", later_txt="x\n")
+    gh = RecordingGh()
+    serve_release(gh, head, pr_dir)
+    with pytest.raises(sr.ReleaseError, match="checkout"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert not (pr_dir / "ran.txt").exists()
+    assert gh.graphql_calls == []
+
+
+@pytest.mark.integration
+def test_publish_refuses_a_release_file_that_is_a_symlink_in_the_checkout(tmp_path: Path) -> None:
+    pr_dir, plan_dir, _head = release_world(tmp_path, build="")
+    target = tmp_path / "outside.txt"
+    target.write_text("keep", encoding="utf-8")
+    (pr_dir / "uv.lock").unlink()
+    try:
+        (pr_dir / "uv.lock").symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are not available here")
+    sh(pr_dir, "add", "-A")
+    sh(pr_dir, "commit", "-q", "--amend", "--no-edit")
+    new_head = sh(pr_dir, "rev-parse", "HEAD").strip()
+    plan = sr.Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
+    (plan_dir / "plan.json").write_text(
+        dataclasses.replace(plan, head_sha=new_head).to_json(), encoding="utf-8"
+    )
+    gh = RecordingGh()
+    serve_release(gh, new_head, pr_dir)
+    with pytest.raises(sr.ReleaseError, match=r"uv\.lock"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.integration
+def test_publish_commit_release_sends_a_deletion_the_build_made(tmp_path: Path) -> None:
+    build = "import os\nos.remove('old.txt')\n"
+    pr_dir, plan_dir, head = release_world(tmp_path, build=build)
+    gh = RecordingGh()
+    serve_release(gh, head, pr_dir)
+    run_publish(gh, pr_dir, plan_dir)
+    (sent,) = gh.graphql_calls
+    assert sent["input"]["fileChanges"]["deletions"] == [{"path": "old.txt"}]
+
+
+@pytest.mark.integration
+def test_publish_commit_release_refuses_a_deletion_under_github(tmp_path: Path) -> None:
+    build = "import os\nos.remove('.github/wf.yml')\n"
+    pr_dir, plan_dir, head = release_world(tmp_path, build=build)
+    gh = RecordingGh()
+    serve_release(gh, head, pr_dir)
+    with pytest.raises(sr.ReleaseError, match=r"\.github"):
+        run_publish(gh, pr_dir, plan_dir)
+    assert gh.graphql_calls == []

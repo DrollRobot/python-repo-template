@@ -872,7 +872,7 @@ def _dependabot_files(gh: Gh, repo: str, number: int, expected: int) -> set[str]
         listed = detail.get("files", [])
         if len(listed) >= _COMMIT_FILE_LIMIT:
             return None
-        files.update(item["filename"] for item in listed)
+        files.update(_touched_names(listed))
     return files
 
 
@@ -1596,6 +1596,9 @@ def _decide(
     return plan("commit_release", "the release commit is needed", version)
 
 
+# Only a check run that GitHub Actions wrote counts; another app could post one of that name.
+_CHECK_APP = "github-actions"
+_FAILURE_AUTHOR = "github-actions[bot]"
 _RELEASE_SCRIPTS = frozenset({"build", "pre_tag", "post_tag"})
 _APP_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
 _FAILURE_TITLE = "Security auto-merge failed"
@@ -1632,6 +1635,10 @@ class ReleaseError(Exception):
     """A release step refused to go on, or found something wrong."""
 
 
+class MainMoved(ReleaseError):
+    """``main`` is not where the plan was made, so the push run takes over."""
+
+
 def wait_for_check(
     gh: Gh,
     repo: str,
@@ -1655,6 +1662,8 @@ def wait_for_check(
         clock: Tells the time in seconds; replaced in tests.
         sleep: Waits for some seconds; replaced in tests.
 
+    Only check runs written by GitHub Actions count.
+
     Raises:
         ReleaseError: If a run of the check ended without success, or the time
             ran out before at least one run had finished well.
@@ -1662,7 +1671,11 @@ def wait_for_check(
     path = f"/repos/{repo}/commits/{sha}/check-runs?check_name={quote(name)}"
     deadline = clock() + timeout
     while True:
-        runs = [run for run in gh.api_list(path, key="check_runs") if run.get("name") == name]
+        runs = [
+            run
+            for run in gh.api_list(path, key="check_runs")
+            if run.get("name") == name and (run.get("app") or {}).get("slug") == _CHECK_APP
+        ]
         for run in runs:
             if run.get("status") == "completed" and run.get("conclusion") != "success":
                 raise ReleaseError(
@@ -1715,19 +1728,76 @@ def _pull_request_commits(gh: Gh, repo: str, pr: int) -> list[Mapping[str, Any]]
     return nodes
 
 
-def verify_commits(gh: Gh, repo: str, pr: int, app_slug: str) -> None:
+def _touched_names(files: Iterable[Mapping[str, Any]]) -> set[str]:
+    """List the paths a commit's files touch, counting where a rename came from.
+
+    Args:
+        files: The ``files`` of a commit, as GitHub's API shows them.
+
+    Returns:
+        The file names, and the previous names of renamed files.
+    """
+    names = {item["filename"] for item in files}
+    names.update(item["previous_filename"] for item in files if item.get("previous_filename"))
+    return names
+
+
+def _range_oids(pr_dir: Path, main_sha: str, head_sha: str) -> set[str]:
+    """List the commits a pull request holds that ``main`` lacks, from the checkout's history.
+
+    Args:
+        pr_dir: A checkout of the pull request's head, with ``main``'s history.
+        main_sha: The commit ``main`` was at when the plan was made.
+        head_sha: The pull request's head.
+
+    Returns:
+        The commits.
+
+    Raises:
+        ReleaseError: If git cannot list them.
+    """
+    proc = _git(pr_dir, "rev-list", f"{main_sha}..{head_sha}", check=False)
+    if proc.returncode != 0:
+        raise ReleaseError(f"git could not list {main_sha}..{head_sha}: {proc.stderr.strip()}")
+    return set(proc.stdout.split())
+
+
+def _require_checkout(pr_dir: Path, head_sha: str) -> None:
+    """Check that a checkout is at the commit the plan was made for.
+
+    Args:
+        pr_dir: The checkout.
+        head_sha: The commit it must be at.
+
+    Raises:
+        ReleaseError: If it is somewhere else.
+    """
+    proc = _git(pr_dir, "rev-parse", "HEAD", check=False)
+    if proc.returncode != 0 or proc.stdout.strip() != head_sha:
+        raise ReleaseError(f"The checkout of the pull request is not at {head_sha}")
+
+
+def verify_commits(
+    gh: Gh, repo: str, pr: int, app_slug: str, pr_dir: Path, main_sha: str, head_sha: str
+) -> None:
     """Check that only Dependabot and this App wrote the pull request's commits.
 
     Every commit must be by ``dependabot[bot]`` or ``{app_slug}[bot]`` and be signed
     by GitHub with a valid signature. Dependabot's commits may change only
-    ``ALLOWED_DEPENDABOT_FILES``. The App's commits, which include merges of
-    ``main``, are not checked for files.
+    ``ALLOWED_DEPENDABOT_FILES``, and may not rename a file from elsewhere. The
+    App's commits, which include merges of ``main``, are not checked for files.
+    The commits GitHub lists twice (REST and GraphQL) must be the ones the
+    checkout holds between ``main_sha`` and ``head_sha``, so a change of the pull
+    request's base cannot hide a commit.
 
     Args:
         gh: GitHub.
         repo: ``owner/name``.
         pr: The pull request.
         app_slug: The GitHub App's slug.
+        pr_dir: A checkout of the pull request's head, with ``main``'s history.
+        main_sha: The commit ``main`` was at when the plan was made.
+        head_sha: The pull request's head.
 
     Raises:
         ReleaseError: Naming the first commit that fails.
@@ -1737,8 +1807,16 @@ def verify_commits(gh: Gh, repo: str, pr: int, app_slug: str) -> None:
     # GraphQL shows no user for a bot account, so the author comes from the REST list.
     listed_commits = gh.api_list(f"/repos/{repo}/pulls/{pr}/commits")
     authors = {item["sha"]: (item.get("author") or {}).get("login") for item in listed_commits}
-    if len(listed_commits) != len(signatures) or authors.keys() != signatures.keys():
-        raise ReleaseError(f"The two lists of commits on #{pr} differ, so they cannot be checked")
+    expected = _range_oids(pr_dir, main_sha, head_sha)
+    if (
+        len(listed_commits) != len(signatures)
+        or authors.keys() != signatures.keys()
+        or signatures.keys() != expected
+    ):
+        raise ReleaseError(
+            f"The lists of commits on #{pr} differ from the commits between main and the head, "
+            "so they cannot be checked"
+        )
     dependabot: list[str] = []
     for oid, commit in signatures.items():
         login = authors[oid]
@@ -1753,7 +1831,7 @@ def verify_commits(gh: Gh, repo: str, pr: int, app_slug: str) -> None:
         listed = gh.api("GET", f"/repos/{repo}/commits/{oid}").get("files", [])
         if len(listed) >= _COMMIT_FILE_LIMIT:
             raise ReleaseError(f"GitHub's list of files in commit {oid} is cut short")
-        outside = sorted({item["filename"] for item in listed} - ALLOWED_DEPENDABOT_FILES)
+        outside = sorted(_touched_names(listed) - ALLOWED_DEPENDABOT_FILES)
         if outside:
             raise ReleaseError(f"Dependabot's commit {oid} changes files it may not: {outside}")
 
@@ -1791,8 +1869,10 @@ def run_release_script(repo_dir: Path, name: str, version: str) -> None:
         raise ReleaseError(f"scripts/release/{name}.py failed with exit code {proc.returncode}")
 
 
-def comment_once(gh: Gh, repo: str, pr: int, key: str, text: str) -> bool:
+def comment_once(gh: Gh, repo: str, pr: int, key: str, text: str, *, author: str) -> bool:
     """Comment on a pull request, unless the same kind of comment is already there.
+
+    Only comments written by ``author`` count, since anyone can post a marker.
 
     Args:
         gh: GitHub.
@@ -1800,14 +1880,18 @@ def comment_once(gh: Gh, repo: str, pr: int, key: str, text: str) -> bool:
         pr: The pull request.
         key: Names the kind of comment; it goes into a hidden marker.
         text: The comment.
+        author: The login that writes these comments, such as ``my-app[bot]``.
 
     Returns:
         True if a comment was added.
     """
     marker = _COMMENT_MARKER.format(key=key)
     path = f"/repos/{repo}/issues/{pr}/comments"
-    if any(marker in (comment.get("body") or "") for comment in gh.api_list(path)):
-        return False
+    for comment in gh.api_list(path):
+        if (comment.get("user") or {}).get("login") == author and marker in (
+            comment.get("body") or ""
+        ):
+            return False
     gh.api("POST", path, {"body": f"{text}\n\n{marker}"})
     return True
 
@@ -1836,13 +1920,14 @@ def _merge_main(gh: Gh, repo: str, head_ref: str) -> bool:
     return True
 
 
-def _conflict_comment(gh: Gh, repo: str, pr: int) -> None:
+def _conflict_comment(gh: Gh, repo: str, pr: int, author: str) -> None:
     """Tell a pull request that ``main`` cannot be merged into it.
 
     Args:
         gh: GitHub.
         repo: ``owner/name``.
         pr: The pull request.
+        author: The login that writes the comment.
     """
     comment_once(
         gh,
@@ -1851,6 +1936,7 @@ def _conflict_comment(gh: Gh, repo: str, pr: int) -> None:
         "conflict",
         f"Merging {_MAIN} into this branch conflicts, so it needs you. "
         f"Bring {_MAIN} in by hand, or close this pull request.",
+        author=author,
     )
 
 
@@ -1863,11 +1949,11 @@ def _require_main_unmoved(gh: Gh, repo: str, main_sha: str) -> None:
         main_sha: The commit ``main`` was at.
 
     Raises:
-        ReleaseError: If ``main`` has moved.
+        MainMoved: If ``main`` has moved.
     """
     current = gh.api("GET", f"/repos/{repo}/git/ref/heads/{_MAIN}")["object"]["sha"]
     if current != main_sha:
-        raise ReleaseError(
+        raise MainMoved(
             f"{_MAIN} moved to {current} since the plan was made at {main_sha}; "
             "the run that the push to main starts will redo the release"
         )
@@ -1881,13 +1967,17 @@ def _copy_plan_files(plan_dir: Path, pr_dir: Path) -> None:
         pr_dir: A checkout of the pull request's head.
 
     Raises:
-        ReleaseError: If a file is missing, or is not a regular file.
+        ReleaseError: If a file is missing or is not a regular file, or the
+            checkout holds a link where a release file goes.
     """
     for name in RELEASE_FILES:
         source = plan_dir / name
         if source.is_symlink() or not source.is_file():
             raise ReleaseError(f"{name} in the plan is missing or is not a regular file")
-        shutil.copyfile(source, pr_dir / name)
+        if (pr_dir / name).is_symlink():
+            raise ReleaseError(f"{name} in the pull request checkout is a link")
+    for name in RELEASE_FILES:
+        shutil.copyfile(plan_dir / name, pr_dir / name)
 
 
 def _changed_paths(pr_dir: Path) -> tuple[list[str], list[str]]:
@@ -1926,6 +2016,36 @@ def _changed_paths(pr_dir: Path) -> tuple[list[str], list[str]]:
     return added, deleted
 
 
+def _require_pull_request(gh: Gh, repo: str, plan: Plan) -> None:
+    """Check that the pull request is still the one the plan was made for.
+
+    It must be open, by Dependabot, into ``main``, from a branch in this repo, and
+    at the plan's head.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        plan: The plan.
+
+    Raises:
+        ReleaseError: If anything differs.
+    """
+    pr = gh.api("GET", f"/repos/{repo}/pulls/{plan.pr}")
+    head = pr.get("head") or {}
+    if not (
+        pr.get("state") == "open"
+        and (pr.get("user") or {}).get("login") == DEPENDABOT
+        and (pr.get("base") or {}).get("ref") == _MAIN
+        and (head.get("repo") or {}).get("full_name") == repo
+        and head.get("sha") == plan.head_sha
+        and head.get("ref") == plan.head_ref
+    ):
+        raise ReleaseError(
+            f"#{plan.pr} is not the open Dependabot pull request into {_MAIN} at the "
+            "head the plan was made for"
+        )
+
+
 def _commit_release(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path) -> None:
     """Build the release commit and send it to the pull request's branch.
 
@@ -1941,6 +2061,7 @@ def _commit_release(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path)
     """
     if plan.version is None:
         raise ReleaseError("A release commit needs a version")
+    _require_checkout(pr_dir, plan.head_sha)
     _copy_plan_files(plan_dir, pr_dir)
     run_release_script(pr_dir, "build", plan.version)
     added, deleted = _changed_paths(pr_dir)
@@ -1957,6 +2078,7 @@ def _commit_release(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path)
     }
     if deleted:
         changes["deletions"] = [{"path": path} for path in deleted]
+    _require_pull_request(gh, repo, plan)
     reply = gh.graphql(
         _CREATE_COMMIT,
         {
@@ -1988,76 +2110,78 @@ def publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_slu
         app_slug: The GitHub App's slug.
 
     Raises:
-        ReleaseError: If the plan is for another head, ``main`` moved, a commit
-            fails the check, a merge conflicts, or a release script fails.
+        MainMoved: If ``main`` moved since the plan was made.
+        ReleaseError: If the pull request is not the one the plan was made for, a
+            commit fails the check, a merge conflicts, or a release script fails.
     """
-    pr = gh.api("GET", f"/repos/{repo}/pulls/{plan.pr}")
-    head = pr.get("head") or {}
-    if (
-        pr.get("state") != "open"
-        or head.get("sha") != plan.head_sha
-        or head.get("ref") != plan.head_ref
-    ):
-        raise ReleaseError(f"The head of #{plan.pr} is not the one the plan was made for")
+    _require_pull_request(gh, repo, plan)
+    author = f"{app_slug}[bot]"
     if plan.action == "wait":
-        comment_once(gh, repo, plan.pr, "wait", f"This pull request waits for you: {plan.reason}")
+        reason = f"This pull request waits for you: {plan.reason}"
+        comment_once(gh, repo, plan.pr, "wait", reason, author=author)
         return
     if plan.action == "merge_main":
         if not _merge_main(gh, repo, plan.head_ref):
-            _conflict_comment(gh, repo, plan.pr)
+            _conflict_comment(gh, repo, plan.pr, author)
             raise ReleaseError(f"Merging {_MAIN} into #{plan.pr} conflicts")
         return
     if plan.release:
         _require_main_unmoved(gh, repo, plan.main_sha)
     if plan.action == "commit_release":
-        verify_commits(gh, repo, plan.pr, app_slug)
+        verify_commits(gh, repo, plan.pr, app_slug, pr_dir, plan.main_sha, plan.head_sha)
         _commit_release(gh, repo, plan, plan_dir, pr_dir)
         return
     wait_for_check(gh, repo, plan.head_sha)
-    verify_commits(gh, repo, plan.pr, app_slug)
+    verify_commits(gh, repo, plan.pr, app_slug, pr_dir, plan.main_sha, plan.head_sha)
     body: dict[str, Any] = {"merge_method": "squash", "sha": plan.head_sha}
     if plan.release:
         if plan.version is None:
             raise ReleaseError("A release needs a version")
-        _require_main_unmoved(gh, repo, plan.main_sha)
+        _require_checkout(pr_dir, plan.head_sha)
         run_release_script(pr_dir, "pre_tag", plan.version)
         body["commit_title"] = f"Release v{plan.version} (#{plan.pr})"
+    _require_main_unmoved(gh, repo, plan.main_sha)
+    _require_pull_request(gh, repo, plan)
     gh.api("PUT", f"/repos/{repo}/pulls/{plan.pr}/merge", body)
 
 
-def refresh(gh: Gh, repo: str, prs: Sequence[int]) -> None:
+def refresh(gh: Gh, repo: str, prs: Sequence[int], app_slug: str) -> None:
     """Merge ``main`` into Dependabot pull requests that lack its latest commit.
 
     A pull request that is not an open Dependabot pull request into ``main``
-    from this repo is skipped. A conflict gets a comment and the others carry on.
+    from this repo is skipped. A conflict gets a comment. Every pull request is
+    tried, and the failures are reported together.
 
     Args:
         gh: GitHub.
         repo: ``owner/name``.
         prs: The pull requests' numbers.
+        app_slug: The GitHub App's slug, whose comments count as its own.
 
     Raises:
-        ReleaseError: Naming every pull request whose merge conflicted.
+        ReleaseError: Naming every pull request that failed, with the reason.
     """
-    conflicted: list[int] = []
+    author = f"{app_slug}[bot]"
+    failures: list[str] = []
     for number in prs:
-        pr = gh.api("GET", f"/repos/{repo}/pulls/{number}")
-        head = pr.get("head") or {}
-        if (
-            pr.get("state") != "open"
-            or (pr.get("user") or {}).get("login") != DEPENDABOT
-            or (pr.get("base") or {}).get("ref") != _MAIN
-            or (head.get("repo") or {}).get("full_name") != repo
-        ):
-            sys.stdout.write(f"#{number} skipped: not an open Dependabot pull request into main\n")
-            continue
-        if not _merge_main(gh, repo, head["ref"]):
-            _conflict_comment(gh, repo, number)
-            conflicted.append(number)
-    if conflicted:
-        raise ReleaseError(
-            f"Merging {_MAIN} conflicted in: {', '.join(f'#{number}' for number in conflicted)}"
-        )
+        try:
+            pr = gh.api("GET", f"/repos/{repo}/pulls/{number}")
+            head = pr.get("head") or {}
+            if (
+                pr.get("state") != "open"
+                or (pr.get("user") or {}).get("login") != DEPENDABOT
+                or (pr.get("base") or {}).get("ref") != _MAIN
+                or (head.get("repo") or {}).get("full_name") != repo
+            ):
+                sys.stdout.write(f"#{number} skipped: not an open Dependabot pull request\n")
+                continue
+            if not _merge_main(gh, repo, head["ref"]):
+                _conflict_comment(gh, repo, number, author)
+                failures.append(f"#{number} (merging {_MAIN} conflicts)")
+        except GhError as error:
+            failures.append(f"#{number} ({error})")
+    if failures:
+        raise ReleaseError(f"Could not bring {_MAIN} into: {'; '.join(failures)}")
 
 
 def tag_release(gh: Gh, repo: str, main_dir: Path, version: str, sha: str) -> None:
@@ -2148,20 +2272,35 @@ def _merge_main_locally(work_dir: Path, branch: str, main_sha: str, identity: li
 def _finish_merge_back(gh: Gh, repo: str, number: int, sha: str, branch: str) -> None:
     """Wait for a merge-back pull request, merge it with a merge commit, and delete its branch.
 
+    GitHub refuses the merge unless the branch is still at ``sha``. A branch that is
+    already gone (repos can delete head branches on merge) counts as deleted.
+
     Args:
         gh: GitHub.
         repo: ``owner/name``.
         number: The pull request.
-        sha: The branch's last commit.
+        sha: The branch's last commit, which this script built.
         branch: The branch.
+
+    Raises:
+        GhError: If the merge fails, or the branch cannot be deleted for another reason.
     """
     wait_for_check(gh, repo, sha)
     gh.api("PUT", f"/repos/{repo}/pulls/{number}/merge", {"merge_method": "merge", "sha": sha})
-    gh.api("DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
+    try:
+        gh.api("DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
+    except GhError as error:
+        if error.status not in {404, 422}:
+            raise
 
 
 def merge_back(gh: Gh, repo: str, work_dir: Path, main_sha: str, app_slug: str) -> None:
     """Bring ``main`` into ``develop`` through a pull request.
+
+    The merge is always built here, never taken from a branch or pull request that
+    already exists: anyone with push access can write to that branch. It is pushed
+    to ``security-merge-back/<sha12>`` (replacing what was there, only if the branch
+    still is what the clone saw), and the pull request is merged at that exact commit.
 
     The only ``git push`` this script makes is here. It reads the token from
     ``GH_TOKEN`` through a one-command credential helper.
@@ -2193,47 +2332,52 @@ def merge_back(gh: Gh, repo: str, work_dir: Path, main_sha: str, app_slug: str) 
             ancestor.returncode, ancestor.args, ancestor.stdout, ancestor.stderr
         )
     branch = f"{_MERGE_BACK_PREFIX}{main_sha[:12]}"
-    owner = repo.split("/", 1)[0]
-    for pr in gh.api_list(f"/repos/{repo}/pulls?base={_DEVELOP}&state=open&head={owner}:{branch}"):
-        if pr["head"]["ref"] == branch:
-            _finish_merge_back(gh, repo, int(pr["number"]), pr["head"]["sha"], branch)
-            return
-    remote_branch = _git(
+    _merge_main_locally(work_dir, branch, main_sha, _bot_identity(gh, app_slug))
+    sha = _git(work_dir, "rev-parse", "HEAD").stdout.strip()
+    seen = _git(
         work_dir, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False
     )
-    if remote_branch.returncode == 0:
-        sha = remote_branch.stdout.strip()
-    else:
-        _merge_main_locally(work_dir, branch, main_sha, _bot_identity(gh, app_slug))
-        sha = _git(work_dir, "rev-parse", "HEAD").stdout.strip()
-        _git(
-            work_dir,
-            "-c",
-            "credential.helper=",
-            "-c",
-            f"credential.helper={_CREDENTIAL_HELPER}",
-            "push",
-            "origin",
-            f"HEAD:refs/heads/{branch}",
-        )
-    opened = gh.api(
-        "POST",
-        f"/repos/{repo}/pulls",
-        {
-            "title": f"Merge {_MAIN} into {_DEVELOP} ({main_sha[:12]})",
-            "head": branch,
-            "base": _DEVELOP,
-            "body": f"Brings {_MAIN} at {main_sha} into {_DEVELOP}, after a security release.",
-        },
+    push = ["push"]
+    if seen.returncode == 0:
+        push.append(f"--force-with-lease=refs/heads/{branch}:{seen.stdout.strip()}")
+    _git(
+        work_dir,
+        "-c",
+        "credential.helper=",
+        "-c",
+        f"credential.helper={_CREDENTIAL_HELPER}",
+        *push,
+        "origin",
+        f"HEAD:refs/heads/{branch}",
     )
-    _finish_merge_back(gh, repo, int(opened["number"]), sha, branch)
+    owner = repo.split("/", 1)[0]
+    number: int | None = None
+    for pr in gh.api_list(f"/repos/{repo}/pulls?base={_DEVELOP}&state=open&head={owner}:{branch}"):
+        if pr["head"]["ref"] == branch and (pr["head"].get("repo") or {}).get("full_name") == repo:
+            number = int(pr["number"])
+            break
+    if number is None:
+        opened = gh.api(
+            "POST",
+            f"/repos/{repo}/pulls",
+            {
+                "title": f"Merge {_MAIN} into {_DEVELOP} ({main_sha[:12]})",
+                "head": branch,
+                "base": _DEVELOP,
+                "body": f"Brings {_MAIN} at {main_sha} into {_DEVELOP}, after a security release.",
+            },
+        )
+        number = int(opened["number"])
+    _finish_merge_back(gh, repo, number, sha, branch)
 
 
 def notify_failure(gh: Gh, repo: str, run_url: str) -> None:
     """Open an issue about a failed run, or add to the open one.
 
     Runs with ``GITHUB_TOKEN`` rather than the App's token, so it works when the
-    App's token is what failed. The issue goes to the repo owner when that is a user.
+    App's token is what failed. Only an issue that ``github-actions[bot]`` opened
+    is reused, since anyone can open one with the same title. The issue goes to the
+    repo owner when that is a user.
 
     Args:
         gh: GitHub.
@@ -2247,15 +2391,16 @@ def notify_failure(gh: Gh, repo: str, run_url: str) -> None:
         raise ReleaseError(f"Bad run address: {run_url!r}")
     text = f"The security auto-merge run failed: {run_url}"
     for issue in gh.api_list(f"/repos/{repo}/issues?state=open"):
-        if issue.get("title") == _FAILURE_TITLE and "pull_request" not in issue:
+        if (
+            issue.get("title") == _FAILURE_TITLE
+            and "pull_request" not in issue
+            and (issue.get("user") or {}).get("login") == _FAILURE_AUTHOR
+        ):
             gh.api("POST", f"/repos/{repo}/issues/{issue['number']}/comments", {"body": text})
             return
     owner = gh.api("GET", f"/repos/{repo}")["owner"]
     body: dict[str, Any] = {"title": _FAILURE_TITLE, "body": text}
-    if owner.get("type") == "User":
-        body["assignees"] = [owner["login"]]
-    else:
-        body["assignees"] = []
+    body["assignees"] = [owner["login"]] if owner.get("type") == "User" else []
     try:
         gh.api("POST", f"/repos/{repo}/issues", body)
     except GhError as error:
@@ -2359,7 +2504,11 @@ def _run_publish(args: argparse.Namespace) -> int:
     """
     plan_dir = Path(args.plan_dir)
     plan = Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
-    publish(find_gh(), args.repo, plan, plan_dir, Path(args.pr_dir), args.app_slug)
+    try:
+        publish(find_gh(), args.repo, plan, plan_dir, Path(args.pr_dir), args.app_slug)
+    except MainMoved as moved:
+        sys.stdout.write(f"{moved}\n")
+        return 0
     sys.stdout.write(f"{plan.action} done for #{plan.pr}\n")
     return 0
 
@@ -2378,7 +2527,7 @@ def _run_refresh(args: argparse.Namespace) -> int:
     """
     numbers = [int(word) for word in args.prs.split()]
     if numbers:
-        refresh(find_gh(), args.repo, numbers)
+        refresh(find_gh(), args.repo, numbers, args.app_slug)
     return 0
 
 
@@ -2470,6 +2619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pub.set_defaults(run=_run_publish)
     stale = commands.add_parser("refresh", help="merge main into stale Dependabot pull requests")
     stale.add_argument("--repo", required=True, help="OWNER/NAME")
+    stale.add_argument("--app-slug", required=True)
     stale.add_argument("--prs", default="", help="space-separated pull request numbers")
     stale.set_defaults(run=_run_refresh)
     tagging = commands.add_parser("tag", help="tag a release commit on main")

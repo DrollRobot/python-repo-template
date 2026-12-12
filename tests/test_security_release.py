@@ -1122,13 +1122,40 @@ def commits_reply(
 
 
 def a_run(conclusion: str | None = "success", status: str = "completed") -> dict[str, Any]:
-    return {"name": "CI summary", "status": status, "conclusion": conclusion}
+    app = {"slug": "github-actions"}
+    return {"name": "CI summary", "status": status, "conclusion": conclusion, "app": app}
+
+
+# The commits the stubbed ``git rev-list`` reports; serve_publish sets them.
+RANGE: set[str] = {DEP_OID}
+
+
+@pytest.fixture(autouse=True)
+def _stub_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for the two git reads of a pull request checkout.
+
+    The tests of the real reads are in the integration module.
+    """
+    RANGE.clear()
+    RANGE.add(DEP_OID)
+    monkeypatch.setattr(sr, "_range_oids", lambda pr_dir, main_sha, head_sha: set(RANGE))
+    monkeypatch.setattr(sr, "_require_checkout", lambda pr_dir, head_sha: None)
+
+
+def verify(gh: FakeGh) -> None:
+    """Run verify_commits for pull request 7 with a plan-shaped range."""
+    sr.verify_commits(gh, REPO, 7, "my-app", Path("."), MAIN_SHA, HEAD_SHA)
 
 
 def serve_publish(gh: FakeGh, plan: Any, *commits: dict[str, Any], main_at: str = MAIN_SHA) -> None:
     """Teach the fake a pull request at the plan's head that passes every check."""
-    head = {"sha": plan.head_sha, "ref": plan.head_ref}
-    gh.routes[f"/repos/{REPO}/pulls/{plan.pr}"] = {"state": "open", "head": head}
+    head = {"sha": plan.head_sha, "ref": plan.head_ref, "repo": {"full_name": REPO}}
+    gh.routes[f"/repos/{REPO}/pulls/{plan.pr}"] = {
+        "state": "open",
+        "user": BOT,
+        "base": {"ref": "main"},
+        "head": head,
+    }
     gh.routes[MAIN_REF] = {"object": {"sha": main_at}}
     gh.routes[f"/repos/{REPO}/commits/{plan.head_sha}/check-runs?check_name=CI%20summary"] = [
         a_run()
@@ -1139,6 +1166,8 @@ def serve_publish(gh: FakeGh, plan: Any, *commits: dict[str, Any], main_at: str 
         gh.routes[f"/repos/{REPO}/commits/{oid}"] = {"files": [{"filename": "uv.lock"}]}
     nodes = commits or (a_commit_node(DEP_OID),)
     gh.routes[f"/repos/{REPO}/pulls/{plan.pr}/commits"] = rest_commits(*nodes)
+    RANGE.clear()
+    RANGE.update(node["commit"]["oid"] for node in nodes)
     gh.graphql_replies.append(commits_reply(*nodes))
 
 
@@ -1203,7 +1232,7 @@ def test_wait_for_check_waits_for_a_run_to_appear_then_times_out() -> None:
 def test_verify_commits_accepts_dependabot_and_app_commits_signed_by_github() -> None:
     gh = FakeGh()
     serve_publish(gh, a_plan(), a_commit_node(DEP_OID), a_commit_node(APP_OID, "my-app[bot]"))
-    sr.verify_commits(gh, REPO, 7, "my-app")
+    verify(gh)
     query, variables = gh.graphql_calls[0]
     assert "wasSignedByGitHub" in query
     assert "author" not in query
@@ -1218,12 +1247,13 @@ def test_verify_commits_follows_pages() -> None:
     gh = FakeGh()
     serve_publish(gh, a_plan())
     first, second = a_commit_node(DEP_OID), a_commit_node(APP_OID, "my-app[bot]")
+    RANGE.add(APP_OID)
     gh.routes[f"/repos/{REPO}/pulls/7/commits"] = rest_commits(first, second)
     gh.graphql_replies[:] = [
         commits_reply(first, total=2, after="cur"),
         commits_reply(second, total=2),
     ]
-    sr.verify_commits(gh, REPO, 7, "my-app")
+    verify(gh)
     assert [variables["after"] for _, variables in gh.graphql_calls] == [None, "cur"]
 
 
@@ -1232,7 +1262,7 @@ def test_verify_commits_refuses_a_human_commit() -> None:
     gh = FakeGh()
     serve_publish(gh, a_plan(), a_commit_node(DEP_OID), a_commit_node(APP_OID, "someone"))
     with pytest.raises(sr.ReleaseError, match=APP_OID):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1243,7 +1273,7 @@ def test_verify_commits_refuses_an_unsigned_commit_claiming_dependabot(
     gh = FakeGh()
     serve_publish(gh, a_plan(), a_commit_node(DEP_OID, signed=signed, valid=valid))
     with pytest.raises(sr.ReleaseError, match=DEP_OID):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1252,7 +1282,7 @@ def test_verify_commits_refuses_a_commit_the_rest_list_shows_no_author_for() -> 
     serve_publish(gh, a_plan())
     gh.routes[f"/repos/{REPO}/pulls/7/commits"] = [{"sha": DEP_OID, "author": None}]
     with pytest.raises(sr.ReleaseError, match=DEP_OID):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1265,7 +1295,7 @@ def test_verify_commits_refuses_lists_that_differ(rest_oid: str | None) -> None:
         listed.append({"sha": APP_OID, "author": {"login": "dependabot[bot]"}})
     gh.routes[f"/repos/{REPO}/pulls/7/commits"] = listed
     with pytest.raises(sr.ReleaseError, match="differ"):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1275,7 +1305,7 @@ def test_verify_commits_refuses_a_commit_with_no_signature() -> None:
     node["commit"]["signature"] = None
     serve_publish(gh, a_plan(), node)
     with pytest.raises(sr.ReleaseError, match=DEP_OID):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1284,7 +1314,7 @@ def test_verify_commits_refuses_a_dependabot_commit_outside_the_two_files() -> N
     serve_publish(gh, a_plan())
     gh.routes[f"/repos/{REPO}/commits/{DEP_OID}"] = {"files": [{"filename": "run.sh"}]}
     with pytest.raises(sr.ReleaseError, match=r"run\.sh"):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1294,7 +1324,7 @@ def test_verify_commits_refuses_a_cut_short_or_miscounted_list(total: int) -> No
     serve_publish(gh, a_plan())
     gh.graphql_replies[:] = [commits_reply(a_commit_node(DEP_OID), total=total)]
     with pytest.raises(sr.ReleaseError, match="commits"):
-        sr.verify_commits(gh, REPO, 7, "my-app")
+        verify(gh)
 
 
 @pytest.mark.unit
@@ -1302,12 +1332,22 @@ def test_comment_once_skips_a_second_comment() -> None:
     gh = FakeGh()
     gh.routes[COMMENTS] = []
     gh.routes[f"POST {COMMENTS}"] = {}
-    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.") is True
+    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.", author="my-app[bot]") is True
     body = gh.body_of("POST", COMMENTS)
     assert body is not None
     assert body["body"].endswith("<!-- security-merge:wait -->")
-    gh.routes[COMMENTS] = [{"body": body["body"]}]
-    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.") is False
+    gh.routes[COMMENTS] = [{"body": body["body"], "user": {"login": "my-app[bot]"}}]
+    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.", author="my-app[bot]") is False
+    assert gh.calls.count(f"POST {COMMENTS}") == 1
+
+
+@pytest.mark.unit
+def test_comment_once_ignores_a_marker_posted_by_someone_else() -> None:
+    gh = FakeGh()
+    marker = "<!-- security-merge:wait -->"
+    gh.routes[COMMENTS] = [{"body": f"hi\n{marker}", "user": {"login": "someone"}}]
+    gh.routes[f"POST {COMMENTS}"] = {}
+    assert sr.comment_once(gh, REPO, 7, "wait", "Waiting.", author="my-app[bot]") is True
     assert gh.calls.count(f"POST {COMMENTS}") == 1
 
 
@@ -1416,7 +1456,7 @@ def test_publish_merge_without_release_keeps_the_default_title(tmp_path: Path) -
     gh.routes[f"PUT {put}"] = {"merged": True}
     sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
     assert gh.body_of("PUT", put) == {"merge_method": "squash", "sha": HEAD_SHA}
-    assert f"GET {MAIN_REF}" not in gh.calls
+    assert gh.calls.index(f"GET {MAIN_REF}") < gh.calls.index(f"PUT {put}")
 
 
 @pytest.mark.unit
@@ -1471,7 +1511,7 @@ def test_refresh_merges_main_into_each_branch() -> None:
     serve_stale(gh, 5)
     serve_stale(gh, 6)
     gh.routes[f"POST {MERGES}"] = None
-    sr.refresh(gh, REPO, [5, 6])
+    sr.refresh(gh, REPO, [5, 6], "my-app")
     bases = [body["base"] for method, path, body in gh.bodies if path == MERGES and body]
     assert bases == ["dependabot/uv/p5", "dependabot/uv/p6"]
 
@@ -1489,7 +1529,7 @@ def test_refresh_merges_main_into_each_branch() -> None:
 def test_refresh_skips_what_it_must_not_touch(change: dict[str, Any]) -> None:
     gh = FakeGh()
     serve_stale(gh, 5, **change)
-    sr.refresh(gh, REPO, [5])
+    sr.refresh(gh, REPO, [5], "my-app")
     assert f"POST {MERGES}" not in gh.calls
 
 
@@ -1505,7 +1545,7 @@ def test_refresh_carries_on_after_a_conflict_then_raises() -> None:
 
     gh.routes[f"POST {MERGES}"] = merge
     with pytest.raises(sr.ReleaseError, match="#5"):
-        sr.refresh(gh, REPO, [5, 6])
+        sr.refresh(gh, REPO, [5, 6], "my-app")
     assert gh.calls.count(f"POST {MERGES}") == 2
     comment = gh.body_of("POST", f"/repos/{REPO}/issues/5/comments")
     assert comment is not None
@@ -1535,9 +1575,10 @@ def test_notify_failure_opens_an_issue(kind: str, assignees: list[str]) -> None:
 @pytest.mark.unit
 def test_notify_failure_comments_on_the_open_issue() -> None:
     gh = FakeGh()
+    ours = {"login": "github-actions[bot]"}
     gh.routes[ISSUES] = [
-        {"number": 3, "title": "Security auto-merge failed"},
-        {"number": 5, "title": "Security auto-merge failed", "pull_request": {}},
+        {"number": 3, "title": "Security auto-merge failed", "user": ours},
+        {"number": 5, "title": "Security auto-merge failed", "user": ours, "pull_request": {}},
     ]
     gh.routes[f"POST /repos/{REPO}/issues/3/comments"] = {}
     sr.notify_failure(gh, REPO, "https://github.com/o/r/actions/runs/10")
@@ -1545,3 +1586,209 @@ def test_notify_failure_comments_on_the_open_issue() -> None:
     assert body is not None
     assert "https://github.com/o/r/actions/runs/10" in body["body"]
     assert f"POST /repos/{REPO}/issues" not in gh.calls
+
+
+# --- fix round: trust only what the workflow itself wrote or checked ---
+
+
+@pytest.mark.unit
+def test_wait_for_check_ignores_a_run_from_another_app() -> None:
+    gh = FakeGh()
+    forged = {**a_run(), "app": {"slug": "evil-app"}}
+    gh.routes[RUNS] = [forged]
+    clock = Clock()
+    with pytest.raises(sr.ReleaseError, match="Timed out"):
+        sr.wait_for_check(
+            gh, REPO, HEAD_SHA, timeout=20, interval=10, clock=clock.time, sleep=clock.sleep
+        )
+    gh.routes[RUNS] = [forged, a_run()]
+    sr.wait_for_check(gh, REPO, HEAD_SHA, clock=clock.time, sleep=clock.sleep)
+
+
+@pytest.mark.unit
+def test_verify_commits_refuses_when_the_range_differs_from_the_lists() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    RANGE.add(APP_OID)
+    with pytest.raises(sr.ReleaseError, match="differ"):
+        verify(gh)
+    RANGE.clear()
+    gh.graphql_replies.append(commits_reply(a_commit_node(DEP_OID)))
+    with pytest.raises(sr.ReleaseError, match="differ"):
+        verify(gh)
+
+
+@pytest.mark.unit
+def test_verify_commits_refuses_a_rename_from_a_forbidden_path() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    renamed = {"filename": "uv.lock", "previous_filename": "run.sh"}
+    gh.routes[f"/repos/{REPO}/commits/{DEP_OID}"] = {"files": [renamed]}
+    with pytest.raises(sr.ReleaseError, match=r"run\.sh"):
+        verify(gh)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": "closed"},
+        {"user": {"login": "someone"}},
+        {"base": {"ref": "develop"}},
+        {"head": {"repo": {"full_name": "fork/r"}}},
+    ],
+)
+def test_publish_refuses_a_pull_request_that_is_not_ours_to_merge(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    for key, value in change.items():
+        if isinstance(value, dict):
+            gh.routes[PR_PATH][key] = {**gh.routes[PR_PATH][key], **value}
+        else:
+            gh.routes[PR_PATH][key] = value
+    with pytest.raises(sr.ReleaseError):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert "GRAPHQL" not in gh.calls
+    assert not any(call.startswith("PUT") for call in gh.calls)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["base", "head"])
+def test_publish_looks_at_the_pull_request_again_before_the_merge(
+    tmp_path: Path, field: str
+) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    first: dict[str, Any] = gh.routes[PR_PATH]
+    seen = []
+
+    def changing(body: Mapping[str, Any] | None) -> dict[str, Any]:
+        seen.append(1)
+        if len(seen) < 2:
+            return first
+        if field == "base":
+            return {**first, "base": {"ref": "develop"}}
+        return {**first, "head": {**first["head"], "sha": "e" * 40}}
+
+    gh.routes[PR_PATH] = changing
+    with pytest.raises(sr.ReleaseError):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert not any(call.startswith("PUT") for call in gh.calls)
+
+
+@pytest.mark.unit
+def test_publish_merge_without_release_refuses_when_main_moved(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan, main_at="f" * 40)
+    with pytest.raises(sr.MainMoved):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert not any(call.startswith("PUT") for call in gh.calls)
+    assert issubclass(sr.MainMoved, sr.ReleaseError)
+
+
+@pytest.mark.unit
+def test_publish_release_merge_refuses_when_main_moves_during_pre_tag(tmp_path: Path) -> None:
+    _release_script(tmp_path, "pre_tag", _MARKER_SCRIPT)
+    gh = FakeGh()
+    plan = a_plan(release=True, version="1.2.4")
+    serve_publish(gh, plan)
+    looks = []
+
+    def main_ref(body: Mapping[str, Any] | None) -> dict[str, Any]:
+        looks.append(1)
+        return {"object": {"sha": MAIN_SHA if len(looks) < 2 else "f" * 40}}
+
+    gh.routes[MAIN_REF] = main_ref
+    with pytest.raises(sr.MainMoved):
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert (tmp_path / "pre_tag.ran").exists()
+    assert not any(call.startswith("PUT") for call in gh.calls)
+
+
+@pytest.mark.unit
+def test_publish_command_exits_zero_when_main_moved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "plan.json").write_text(a_plan().to_json(), encoding="utf-8")
+
+    def moved(*args: Any) -> None:
+        raise sr.MainMoved("main moved to x")
+
+    monkeypatch.setattr(sr, "find_gh", lambda: FakeGh())
+    monkeypatch.setattr(sr, "publish", moved)
+    argv = ["publish", "--repo", REPO, "--plan-dir", str(tmp_path), "--pr-dir", "x"]
+    assert sr.main([*argv, "--app-slug", "my-app"]) == 0
+    assert "main moved" in capsys.readouterr().out
+
+    def refused(*args: Any) -> None:
+        raise sr.ReleaseError("no")
+
+    monkeypatch.setattr(sr, "publish", refused)
+    assert sr.main([*argv, "--app-slug", "my-app"]) == 1
+
+
+@pytest.mark.unit
+def test_refresh_records_every_failure_and_names_each() -> None:
+    gh = FakeGh()
+    for number in (5, 6, 7):
+        serve_stale(gh, number)
+    gh.routes[f"/repos/{REPO}/pulls/5"] = sr.GhError("boom (HTTP 500)", 500)
+
+    def merge(body: Mapping[str, Any] | None) -> None:
+        if body and body["base"].endswith("p6"):
+            raise sr.GhError("conflict (HTTP 409)", 409)
+
+    gh.routes[f"POST {MERGES}"] = merge
+    with pytest.raises(sr.ReleaseError) as raised:
+        sr.refresh(gh, REPO, [5, 6, 7], "my-app")
+    assert "#5" in str(raised.value)
+    assert "boom" in str(raised.value)
+    assert "#6" in str(raised.value)
+    assert "#7" not in str(raised.value)
+    assert gh.calls.count(f"POST {MERGES}") == 2
+
+
+@pytest.mark.unit
+def test_refresh_comments_as_the_app_only() -> None:
+    gh = FakeGh()
+    serve_stale(gh, 5)
+    gh.routes[f"POST {MERGES}"] = sr.GhError("conflict (HTTP 409)", 409)
+    marker = "<!-- security-merge:conflict -->"
+    gh.routes[f"/repos/{REPO}/issues/5/comments"] = [{"body": marker, "user": {"login": "someone"}}]
+    with pytest.raises(sr.ReleaseError):
+        sr.refresh(gh, REPO, [5], "my-app")
+    assert f"POST /repos/{REPO}/issues/5/comments" in gh.calls
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "issue",
+    [
+        {"number": 3, "user": {"login": "someone"}},
+        {"number": 3, "user": {"login": "github-actions[bot]"}, "pull_request": {}},
+    ],
+)
+def test_notify_failure_does_not_reuse_an_issue_it_did_not_open(issue: dict[str, Any]) -> None:
+    gh = FakeGh()
+    gh.routes[ISSUES] = [{"title": "Security auto-merge failed", **issue}]
+    gh.routes[f"/repos/{REPO}"] = {"owner": {"login": "o", "type": "User"}}
+    gh.routes[f"POST /repos/{REPO}/issues"] = {"number": 4}
+    sr.notify_failure(gh, REPO, "https://github.com/o/r/actions/runs/9")
+    assert f"POST /repos/{REPO}/issues/3/comments" not in gh.calls
+    assert f"POST /repos/{REPO}/issues" in gh.calls
+
+
+@pytest.mark.unit
+def test_why_not_refuses_a_rename_from_outside_the_two_files(main_repo: Path) -> None:
+    gh, pr = FakeGh(), a_pr()
+    serve_pr(gh, pr)
+    renamed = {"filename": "uv.lock", "previous_filename": "run.sh"}
+    gh.routes[f"/repos/{REPO}/commits/{pr['head']['sha']}"] = {"files": [renamed]}
+    reason = sr.why_not(gh, REPO, pr, main_repo, "my-proj")
+    assert reason is not None
+    assert "run.sh" in reason
