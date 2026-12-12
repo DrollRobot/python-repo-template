@@ -11,6 +11,8 @@ changes (see the [README](README.md)).
 ### Added
 
 - `ascii_only`: a pre-commit hook runs the non-ASCII check on every commit.
+- pytest runs personal tests in `.local/tests`, kept out of git, along with
+  `tests/`.
 
 ### Changed
 

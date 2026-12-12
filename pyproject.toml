@@ -111,7 +111,7 @@ build-backend = "uv_build"
 package-data = { python_repo_template = ["py.typed"] }
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", ".local/tests"]  # .local/tests: personal tests kept out of git
 pythonpath = ["."]
 addopts = [
     "-n", "auto",  # run tests in parallel (pytest-xdist); pass -n 0 to run in series
