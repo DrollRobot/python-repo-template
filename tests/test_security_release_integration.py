@@ -203,6 +203,9 @@ class Repo:
     def head(self) -> str:
         return sh(self.pr, "rev-parse", "HEAD").strip()
 
+    def main_sha(self) -> str:
+        return sh(self.main, "rev-parse", "HEAD").strip()
+
     def release_on_main(self, version: str) -> None:
         """Make a release commit and tag on ``main``."""
         commit(
@@ -227,13 +230,16 @@ def run(
     container: bool = False,
     today: date = date(2026, 12, 12),
     audit: Callable[[Path], str] = fake_audit,
+    main_sha: str = "",
+    head_sha: str = "",
 ) -> Any:
     return sr.prepare(
         repo.main,
         repo.pr,
         repo.out,
         pr=7,
-        head_sha=repo.head(),
+        head_sha=head_sha or repo.head(),
+        main_sha=main_sha or repo.main_sha(),
         head_ref="dependabot/uv/foo-2",
         main_clean=main_clean,
         autorelease=autorelease,
@@ -411,6 +417,7 @@ def test_prepare_command_writes_the_plan_and_outputs(
             "--out-dir", str(repo.out),
             "--pr", "7",
             "--head-sha", repo.head(),
+            "--main-sha", repo.main_sha(),
             "--head-ref", "dependabot/uv/foo-2",
             "--main-clean", "true",
             "--autorelease", "true",
@@ -433,6 +440,7 @@ def _plan(**changes: object) -> dict[str, object]:
     fields: dict[str, object] = {
         "pr": 7,
         "head_sha": SHA,
+        "main_sha": "b" * 40,
         "head_ref": "dependabot/uv/foo-2",
         "action": "commit_release",
         "release": True,
@@ -465,6 +473,19 @@ def test_plan_round_trips_through_json() -> None:
         {"head_ref": "a b"},
         {"head_ref": "a/../b"},
         {"head_ref": ""},
+        {"head_ref": "-x"},
+        {"head_ref": "a:b"},
+        {"head_ref": "a\nb"},
+        {"head_ref": "a\x00b"},
+        {"version": "\N{ARABIC-INDIC DIGIT ONE}.2.3"},
+        {"main_sha": "abc"},
+        {"main_sha": "B" * 40},
+        {"main_sha": None},
+        {"release": False},
+        {"action": "merge", "release": False},
+        {"action": "wait"},
+        {"action": "merge_main"},
+        {"action": "commit_release", "release": False, "version": None},
     ],
 )
 def test_plan_from_json_rejects_bad_fields(changes: dict[str, object]) -> None:
@@ -505,3 +526,155 @@ y = ["added>=1"]
         ("", "gone>=1", ""),
         ("extra:y", "", "added>=1"),
     ]
+
+
+@pytest.mark.integration
+def test_prepare_records_both_commits_in_the_plan(repo: Repo) -> None:
+    repo.update_head(req="foo>=2")
+    plan = run(repo)
+    assert plan.main_sha == repo.main_sha()
+    assert plan.head_sha == repo.head()
+    saved = sr.Plan.from_json((repo.out / "plan.json").read_text(encoding="utf-8"))
+    assert saved == plan
+
+
+@pytest.mark.integration
+def test_prepare_refuses_when_main_is_not_at_the_selected_commit(repo: Repo) -> None:
+    repo.update_head(req="foo>=2")
+    with pytest.raises(ValueError, match="main checkout"):
+        run(repo, main_sha="c" * 40)
+
+
+@pytest.mark.integration
+def test_prepare_refuses_when_the_checkout_is_not_at_the_head_sha(repo: Repo) -> None:
+    repo.update_head(req="foo>=2")
+    with pytest.raises(ValueError, match="pull request checkout"):
+        run(repo, head_sha="c" * 40)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("autorelease", [True, False])
+def test_prepare_waits_when_the_head_carries_a_version_bump_without_a_release(
+    repo: Repo, autorelease: bool
+) -> None:
+    repo.update_head()
+    commit(repo.pr, "stray bump", pyproject_toml=PYPROJECT.replace("1.2.3", "1.2.4"))
+    plan = run(repo, autorelease=autorelease)
+    assert plan.action == "wait"
+    assert "version bump" in plan.reason
+    assert plan.release is False
+
+
+@pytest.mark.integration
+def test_last_tag_accepts_only_release_tags(repo: Repo) -> None:
+    commit(repo.main, "more", README_md="x\n")
+    sh(repo.main, "tag", "-a", "-m", "p", "v2-preview")
+    assert sr._last_tag(repo.main, "HEAD") == "v1.2.3"
+    commit(repo.main, "more again", README_md="y\n")
+    sh(repo.main, "tag", "-a", "-m", "rc", "v1.2.4-rc1")
+    assert sr._last_tag(repo.main, "HEAD") is None
+
+
+@pytest.mark.integration
+def test_prepare_lists_a_removed_package_as_removed(repo: Repo) -> None:
+    lock = _lock()
+    blocks = lock.split("[[package]]\n")
+    without_foo = blocks[0] + "".join(
+        "[[package]]\n" + b for b in blocks[1:] if not b.startswith('name = "foo"\n')
+    )
+    commit(
+        repo.pr,
+        "drop foo",
+        uv_lock=without_foo,
+        pyproject_toml=PYPROJECT.replace('"foo>=1"', '"bar>=1"'),
+    )
+    run(repo)
+    changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "- foo removed: fixes GHSA-aaaa-bbbb-cccc (bad thing)." in changelog
+
+
+@pytest.mark.integration
+def test_prepare_clears_files_left_in_the_out_dir(repo: Repo) -> None:
+    repo.update_head(req="foo>=2")
+    assert run(repo).action == "commit_release"
+    repo.update_head(foo="2.0.1", req="foo>=1")
+    plan = run(repo)
+    assert plan.action == "merge"
+    assert not (repo.out / "uv.lock").exists()
+    assert not (repo.out / "CHANGELOG.md").exists()
+    assert (repo.out / "plan.json").is_file()
+
+
+@pytest.mark.integration
+def test_prepare_container_merges_once_the_release_commit_is_in(repo: Repo) -> None:
+    repo.update_head()
+    assert run(repo, container=True).action == "commit_release"
+    files = {
+        name.replace(".", "_"): (repo.out / name).read_text(encoding="utf-8")
+        for name in sr.RELEASE_FILES
+    }
+    commit(repo.pr, "Release v1.2.4 (#7)", **files)
+    again = run(repo, container=True, today=date(2026, 12, 14))
+    assert again.action == "merge"
+    assert again.release is True
+    assert again.version == "1.2.4"
+
+
+@pytest.mark.integration
+def test_prepare_raises_when_the_ancestor_check_fails(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo.update_head(req="foo>=2")
+    real = sr._git
+
+    def fake(git_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if "merge-base" in args:
+            return subprocess.CompletedProcess(["git", *args], 128, "", "fatal")
+        done: subprocess.CompletedProcess[str] = real(git_dir, *args, check=check)
+        return done
+
+    monkeypatch.setattr(sr, "_git", fake)
+    with pytest.raises(subprocess.CalledProcessError):
+        run(repo)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("code", [0, 1])
+def test_uv_audit_treats_exit_0_and_1_as_normal(
+    code: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def fake(project_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        return subprocess.CompletedProcess(args, code, "{}", "")
+
+    monkeypatch.setattr(sr, "_run_uv", fake)
+    assert sr.uv_audit(tmp_path) == "{}"
+    assert "--frozen" in seen[0]
+    assert "--no-build" in seen[0]
+
+
+@pytest.mark.unit
+def test_uv_audit_raises_on_another_exit_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake(project_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 2, "", "boom")
+
+    monkeypatch.setattr(sr, "_run_uv", fake)
+    with pytest.raises(RuntimeError, match="boom"):
+        sr.uv_audit(tmp_path)
+
+
+@pytest.mark.unit
+def test_image_export_does_not_build(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def fake(project_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(sr, "_run_uv", fake)
+    sr._image_packages(tmp_path)
+    assert "--no-build" in seen[0]

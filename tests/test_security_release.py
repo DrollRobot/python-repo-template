@@ -233,7 +233,7 @@ def test_next_patch_adds_one() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("tag", ["1.2.3", "v1.2", "v1.2.3rc1", "release-1"])
+@pytest.mark.parametrize("tag", ["1.2.3", "v1.2", "v1.2.3rc1", "release-1", "v1.2.3\n"])
 def test_next_patch_rejects(tag: str) -> None:
     with pytest.raises(ValueError, match="release tag"):
         sr.next_patch(tag)
@@ -262,6 +262,12 @@ ADVISORIES = [
     sr.Advisory("GHSA-aaaa-bbbb-cccc", "foo", "bad thing"),
     sr.Advisory("PYSEC-2026-1", "bar", "worse thing"),
 ]
+
+
+@pytest.mark.unit
+def test_release_section_says_removed_for_a_package_the_update_dropped() -> None:
+    s = sr.release_section("1.2.4", date(2026, 12, 12), [ADVISORIES[0]], [], {"foo": ""})
+    assert "- foo removed: fixes GHSA-aaaa-bbbb-cccc (bad thing)." in s
 
 
 @pytest.mark.unit

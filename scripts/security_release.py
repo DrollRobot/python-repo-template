@@ -4,14 +4,16 @@ A GitHub Actions workflow runs this script on the runner's system Python, so it
 must parse and run on Python 3.11 and later, and it uses only the standard
 library. It never calls ``pip`` or anything that installs or builds
 dependencies. Only ``prepare`` calls ``uv``, and only ``uv audit`` and
-``uv export`` on a lockfile (both with ``--frozen``), so nothing is resolved,
-installed or built.
+``uv export`` on a lockfile (both with ``--frozen`` and ``--no-build``), so
+nothing is resolved, installed or built.
 
 Most of it is pure logic: lockfile differences, version numbers and changelog
 edits. The ``select`` command talks to GitHub through the ``gh`` program, which
-reads its token from ``GH_TOKEN``; this script never handles tokens. It reads
-the checked-out ``main`` with plain git commands, and a pull request's files
-through the GitHub API. It never checks out or runs a pull request's code.
+reads its token from ``GH_TOKEN``; this script never handles tokens. ``select``
+reads the checked-out ``main`` with plain git commands, and a pull request's
+files through the GitHub API. ``prepare`` reads the files of two checkouts it
+is given, ``main`` and the pull request's head, as text. This script never runs
+a pull request's code.
 """
 
 from __future__ import annotations
@@ -50,14 +52,15 @@ _SECTION_HEADING = re.compile(r"^## \[(?P<label>[^\]]+)\]")
 _UNRELEASED_HEADING = "## [Unreleased]"
 _NO_CHANGES_LINE = "No user-facing changes."
 _RELEASE_TITLE = "Security updates"
-_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+_TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
 _RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
 _VERSION_LINE = re.compile(r'^(?P<head>version\s*=\s*)"[^"]*"(?P<tail>.*)$', re.DOTALL)
 _EXTRA_PREFIX = "extra:"
 RELEASE_FILES = ("pyproject.toml", "uv.lock", "CHANGELOG.md")
 _PLAN_ACTIONS = frozenset({"merge_main", "commit_release", "merge", "wait"})
-_PLAN_VERSION = re.compile(r"\d+\.\d+\.\d+")
+_PLAN_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_HEAD_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9._-]+")
 _TAG_PATTERN = "v[0-9]*.[0-9]*.[0-9]*"
 # What a container image installs; these mirror the Dockerfile's
@@ -65,6 +68,7 @@ _TAG_PATTERN = "v[0-9]*.[0-9]*.[0-9]*"
 _EXPORT_FLAGS = (
     "--frozen",
     "--offline",
+    "--no-build",
     "--no-dev",
     "--no-editable",
     "--no-emit-project",
@@ -297,7 +301,7 @@ def next_patch(tag: str) -> str:
     Raises:
         ValueError: If the tag is not of the form ``vMAJOR.MINOR.PATCH``.
     """
-    match = _TAG.match(tag)
+    match = _TAG.fullmatch(tag)
     if match is None:
         raise ValueError(f"Not a release tag like v1.2.3: {tag!r}")
     major, minor, patch = (int(part) for part in match.groups())
@@ -371,7 +375,8 @@ def release_section(
         fixed: The vulnerabilities the update fixes.
         changed: Changed requirements, as ``(group, old, new)``. ``old`` or
             ``new`` is ``""`` for an added or removed requirement.
-        new_versions: Package -> the version it has after the update.
+        new_versions: Package -> the version it has after the update, or ``""``
+            when the update removed it.
 
     Returns:
         The section, ending with a newline.
@@ -383,6 +388,8 @@ def release_section(
         lines += ["### Security", ""]
         lines += [
             f"- {a.package} {new_versions[a.package]}: fixes {a.id} ({a.summary})."
+            if new_versions[a.package]
+            else f"- {a.package} removed: fixes {a.id} ({a.summary})."
             for a in advisories
         ]
         lines.append("")
@@ -979,10 +986,14 @@ def _last_tag(git_dir: Path, sha: str) -> str | None:
         sha: The commit.
 
     Returns:
-        The tag, or None when there is none.
+        The tag, or None when there is none or the newest one is not of the form
+        ``vMAJOR.MINOR.PATCH``.
     """
-    proc = _git(git_dir, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", sha, check=False)
-    return proc.stdout.strip() if proc.returncode == 0 else None
+    proc = _git(
+        git_dir, "describe", "--tags", "--abbrev=0", "--match", _TAG_PATTERN, sha, check=False
+    )
+    tag = proc.stdout.strip() if proc.returncode == 0 else ""
+    return tag if _TAG.fullmatch(tag) else None
 
 
 def _tag_version(git_dir: Path, main_sha: str) -> str | None:
@@ -1117,6 +1128,7 @@ class Plan:
     Attributes:
         pr: The pull request's number.
         head_sha: The pull request's last commit, which the plan was made for.
+        main_sha: The commit ``main`` was at when the plan was made.
         head_ref: The pull request's branch name.
         action: ``merge_main`` (merge ``main`` into the branch), ``commit_release``
             (push the release commit), ``merge`` or ``wait``.
@@ -1127,6 +1139,7 @@ class Plan:
 
     pr: int
     head_sha: str
+    main_sha: str
     head_ref: str
     action: str
     release: bool
@@ -1163,11 +1176,13 @@ class Plan:
         head_sha = data.get("head_sha")
         if not isinstance(head_sha, str) or _SHA.fullmatch(head_sha) is None:
             raise ValueError(f"Bad head_sha: {head_sha!r}")
+        main_sha = data.get("main_sha")
+        if not isinstance(main_sha, str) or _SHA.fullmatch(main_sha) is None:
+            raise ValueError(f"Bad main_sha: {main_sha!r}")
         head_ref = data.get("head_ref")
         if (
             not isinstance(head_ref, str)
-            or not head_ref
-            or any(char.isspace() for char in head_ref)
+            or _HEAD_REF.fullmatch(head_ref) is None
             or ".." in head_ref
         ):
             raise ValueError(f"Bad head_ref: {head_ref!r}")
@@ -1178,17 +1193,23 @@ class Plan:
         if not isinstance(release, bool):
             raise ValueError(f"Bad release flag: {release!r}")
         version = data.get("version")
-        if version is None:
-            if release:
-                raise ValueError("A release needs a version")
-        elif not isinstance(version, str) or _PLAN_VERSION.fullmatch(version) is None:
+        if version is not None and (
+            not isinstance(version, str) or _PLAN_VERSION.fullmatch(version) is None
+        ):
             raise ValueError(f"Bad version: {version!r}")
+        if release != (version is not None):
+            raise ValueError("Bad plan: a release has a version, and only a release does")
+        if action == "commit_release" and not release:
+            raise ValueError("Bad plan: commit_release needs a release")
+        if action in {"wait", "merge_main"} and release:
+            raise ValueError(f"Bad plan: {action} cannot be a release")
         reason = data.get("reason")
         if not isinstance(reason, str):
             raise ValueError(f"Bad reason: {reason!r}")
         return cls(
             pr=pr,
             head_sha=head_sha,
+            main_sha=main_sha,
             head_ref=head_ref,
             action=action,
             release=release,
@@ -1230,7 +1251,7 @@ def uv_audit(project_dir: Path) -> str:
     Raises:
         RuntimeError: If ``uv audit`` fails in any other way.
     """
-    proc = _run_uv(project_dir, "audit", "--frozen", "--output-format", "json")
+    proc = _run_uv(project_dir, "audit", "--frozen", "--no-build", "--output-format", "json")
     if proc.returncode not in {0, 1}:
         raise RuntimeError(f"uv audit failed ({proc.returncode}): {proc.stderr.strip()}")
     return proc.stdout
@@ -1365,7 +1386,8 @@ def _desired_files(
         File name -> contents, for each of ``RELEASE_FILES``.
 
     Raises:
-        ValueError: If a fixed vulnerability's package has no new version.
+        ValueError: If a fixed vulnerability's package is not among the lockfile's
+            changes. A package the update removed is listed as removed.
     """
     main_lock = (main_dir / "uv.lock").read_text(encoding="utf-8")
     head_lock = (pr_dir / "uv.lock").read_text(encoding="utf-8")
@@ -1374,9 +1396,8 @@ def _desired_files(
     head_changelog = (pr_dir / "CHANGELOG.md").read_text(encoding="utf-8")
     fixed = parse_audit(run_audit(main_dir)) - parse_audit(run_audit(pr_dir))
     versions = {
-        normalize_name(change.name): change.new
+        normalize_name(change.name): change.new or ""
         for change in lock_changes(main_lock, head_lock, skip=project)
-        if change.new is not None
     }
     new_versions: dict[str, str] = {}
     for advisory in fixed:
@@ -1384,7 +1405,7 @@ def _desired_files(
         if found is None:
             raise ValueError(
                 f"{advisory.id} is fixed in {advisory.package}, but the lockfile shows no "
-                "new version for it"
+                "change for it"
             )
         new_versions[advisory.package] = found
     changed = changed_requirements(
@@ -1399,39 +1420,6 @@ def _desired_files(
     }
 
 
-def _plan_for(
-    pr: int,
-    head_sha: str,
-    head_ref: str,
-    action: str,
-    reason: str,
-    *,
-    version: str | None = None,
-) -> Plan:
-    """Make a plan; it is a release exactly when it has a version.
-
-    Args:
-        pr: The pull request's number.
-        head_sha: Its last commit.
-        head_ref: Its branch name.
-        action: What to do.
-        reason: One line saying why.
-        version: The version to release, if any.
-
-    Returns:
-        The plan.
-    """
-    return Plan(
-        pr=pr,
-        head_sha=head_sha,
-        head_ref=head_ref,
-        action=action,
-        release=version is not None,
-        version=version,
-        reason=" ".join(reason.split()),
-    )
-
-
 def prepare(
     main_dir: Path,
     pr_dir: Path,
@@ -1439,6 +1427,7 @@ def prepare(
     *,
     pr: int,
     head_sha: str,
+    main_sha: str,
     head_ref: str,
     main_clean: bool,
     autorelease: bool,
@@ -1457,7 +1446,8 @@ def prepare(
         pr_dir: A checkout of the pull request's head, with ``main``'s history.
         out_dir: Where to write the results.
         pr: The pull request's number.
-        head_sha: Its last commit.
+        head_sha: Its last commit; ``pr_dir`` must be at it.
+        main_sha: The commit ``main_clean`` was worked out at; ``main_dir`` must be at it.
         head_ref: Its branch name.
         main_clean: Whether every commit on ``main`` since the last tag came from
             a Dependabot pull request.
@@ -1473,16 +1463,20 @@ def prepare(
 
     Raises:
         RuntimeError: If ``uv`` fails.
-        ValueError: If a file cannot be read as expected.
+        ValueError: If a checkout is not at the commit it was said to be at, or a
+            file cannot be read as expected.
         subprocess.CalledProcessError: If git fails unexpectedly.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in ("plan.json", *RELEASE_FILES):
+        (out_dir / stale).unlink(missing_ok=True)
     plan = _decide(
         main_dir,
         pr_dir,
         out_dir,
         pr=pr,
         head_sha=head_sha,
+        main_sha=main_sha,
         head_ref=head_ref,
         main_clean=main_clean,
         autorelease=autorelease,
@@ -1502,6 +1496,7 @@ def _decide(
     *,
     pr: int,
     head_sha: str,
+    main_sha: str,
     head_ref: str,
     main_clean: bool,
     autorelease: bool,
@@ -1518,6 +1513,7 @@ def _decide(
         out_dir: Where the release files go.
         pr: The pull request's number.
         head_sha: Its last commit.
+        main_sha: The commit ``main`` must be at.
         head_ref: Its branch name.
         main_clean: Whether ``main`` holds only Dependabot commits since the last tag.
         autorelease: Whether the project releases security fixes.
@@ -1530,44 +1526,52 @@ def _decide(
         The plan.
 
     Raises:
+        ValueError: If a checkout is not at the commit it was said to be at.
         subprocess.CalledProcessError: If git fails unexpectedly.
     """
-    main_sha = _git(main_dir, "rev-parse", "HEAD").stdout.strip()
+    if _git(main_dir, "rev-parse", "HEAD").stdout.strip() != main_sha:
+        raise ValueError(f"The main checkout is not at {main_sha}")
+    if _git(pr_dir, "rev-parse", "HEAD").stdout.strip() != head_sha:
+        raise ValueError(f"The pull request checkout is not at {head_sha}")
+
+    def plan(action: str, reason: str, version: str | None = None) -> Plan:
+        return Plan(
+            pr=pr,
+            head_sha=head_sha,
+            main_sha=main_sha,
+            head_ref=head_ref,
+            action=action,
+            release=version is not None,
+            version=version,
+            reason=" ".join(reason.split()),
+        )
+
     ancestor = _git(pr_dir, "merge-base", "--is-ancestor", main_sha, head_sha, check=False)
     if ancestor.returncode == 1:
-        return _plan_for(pr, head_sha, head_ref, "merge_main", "the branch lacks the latest main")
+        return plan("merge_main", "the branch lacks the latest main")
     if ancestor.returncode != 0:
         raise subprocess.CalledProcessError(
             ancestor.returncode, ancestor.args, ancestor.stdout, ancestor.stderr
         )
-    if not autorelease:
-        return _plan_for(pr, head_sha, head_ref, "merge", "releases are off for this project")
-    if not needs_release(main_dir, pr_dir, container=container):
-        return _plan_for(pr, head_sha, head_ref, "merge", "the update does not reach users")
-    described = _git(
-        main_dir, "describe", "--tags", "--abbrev=0", "--match", _TAG_PATTERN, check=False
-    )
-    if described.returncode != 0:
-        return _plan_for(
-            pr, head_sha, head_ref, "wait", "there is no release tag on main, so it cannot release"
-        )
-    tag = described.stdout.strip()
+    on_main = _project_version(main_dir, "HEAD")
+    bumped = _project_version(pr_dir, "HEAD") != on_main
+    if not autorelease or not needs_release(main_dir, pr_dir, container=container):
+        if bumped:
+            return plan("wait", "the pull request carries a version bump but needs no release")
+        if not autorelease:
+            return plan("merge", "releases are off for this project")
+        return plan("merge", "the update does not reach users")
+    tag = _last_tag(main_dir, main_sha)
+    if tag is None:
+        return plan("wait", "there is no release tag on main, so it cannot release")
     version = next_patch(tag)
     last = tag[1:]
-    on_main = _project_version(main_dir, "HEAD")
     if on_main != last:
-        return _plan_for(
-            pr,
-            head_sha,
-            head_ref,
-            "wait",
-            f"main is at version {on_main} but the last tag is {tag}; release by hand first",
+        return plan(
+            "wait", f"main is at version {on_main} but the last tag is {tag}; release by hand first"
         )
     if not main_clean:
-        return _plan_for(
-            pr,
-            head_sha,
-            head_ref,
+        return plan(
             "wait",
             "main holds commits since the last release that did not come from Dependabot; "
             "release by hand first",
@@ -1583,14 +1587,10 @@ def _decide(
         run_audit=run_audit,
     )
     if all((pr_dir / name).read_bytes() == files[name].encode("utf-8") for name in RELEASE_FILES):
-        return _plan_for(
-            pr, head_sha, head_ref, "merge", "the release commit is in", version=version
-        )
+        return plan("merge", "the release commit is in", version)
     for name in RELEASE_FILES:
         (out_dir / name).write_text(files[name], encoding="utf-8", newline="\n")
-    return _plan_for(
-        pr, head_sha, head_ref, "commit_release", "the release commit is needed", version=version
-    )
+    return plan("commit_release", "the release commit is needed", version)
 
 
 def write_outputs(values: Mapping[str, str], path: str | None) -> None:
@@ -1661,6 +1661,7 @@ def _run_prepare(args: argparse.Namespace) -> int:
         Path(args.out_dir),
         pr=args.pr,
         head_sha=args.head_sha,
+        main_sha=args.main_sha,
         head_ref=args.head_ref,
         main_clean=args.main_clean,
         autorelease=args.autorelease,
@@ -1710,7 +1711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pick.add_argument("--git-dir", required=True)
     pick.set_defaults(run=_run_select)
     plan = commands.add_parser("prepare", help="decide the release and write the plan")
-    for option in ("--main-dir", "--pr-dir", "--out-dir", "--head-sha", "--head-ref"):
+    for option in ("--main-dir", "--pr-dir", "--out-dir", "--head-sha", "--main-sha", "--head-ref"):
         plan.add_argument(option, required=True)
     plan.add_argument("--pr", required=True, type=int)
     plan.add_argument("--repo", required=True, help="OWNER/NAME")
