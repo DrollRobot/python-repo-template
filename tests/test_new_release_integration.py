@@ -460,3 +460,23 @@ def test_failed_post_tag_reports_the_release_is_out(repos: Repos, env: dict[str,
     assert "v0.1.1 is already released" in result.stderr
     assert "uv run scripts/release/post_tag.py --version 0.1.1" in result.stderr
     assert _git(env, repos.origin, "tag", "--list").splitlines() == ["v0.1.1"]
+
+
+SETTINGS_FAIL_SCRIPT = """\
+import sys
+
+print("ERROR: GitHub settings not applied: no token", file=sys.stderr)
+raise SystemExit(1)
+"""
+
+
+def test_release_continues_when_settings_fail(repos: Repos, env: dict[str, str]) -> None:
+    """A github_settings.py that exits 1 gives a warning, and the release still goes out."""
+    _add_release_scripts(env, repos.work, {"scripts/github_settings.py": SETTINGS_FAIL_SCRIPT})
+
+    result = _release(env, repos.work, "patch")
+
+    assert result.returncode == 0, _output(result)
+    assert "GitHub settings were not applied" in _output(result)
+    assert _git(env, repos.origin, "tag", "--list").splitlines() == ["v0.1.1"]
+    assert 'version = "0.1.1"' in _git(env, repos.origin, "show", "main:pyproject.toml")

@@ -296,3 +296,63 @@ def test_run_passes_the_environment_through(monkeypatch: pytest.MonkeyPatch) -> 
 def test_push_back_skips_only_the_test_hook() -> None:
     """Only the slow test hook is skipped on the push back; the other checks still run."""
     assert cmd.PUSH_BACK_SKIP.split(",") == ["pytest-prepush"]
+
+
+# --- apply_github_settings -----------------------------------------------------------
+
+
+def _stub_settings_run(
+    monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> list[tuple[list[str], object]]:
+    """Replace subprocess.run in the script with a stub that records each call.
+
+    Args:
+        monkeypatch: The test's monkeypatch fixture.
+        returncode: The exit code the stub reports.
+
+    Returns:
+        A list each call's argv and cwd is appended to.
+    """
+    calls: list[tuple[list[str], object]] = []
+
+    def fake(args: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((list(args), kwargs.get("cwd")))
+        return subprocess.CompletedProcess(list(args), returncode)
+
+    monkeypatch.setattr(cmd.subprocess, "run", fake)
+    return calls
+
+
+def test_apply_github_settings_skips_without_the_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no scripts/github_settings.py, nothing runs and the step counts as done."""
+    calls = _stub_settings_run(monkeypatch, 0)
+
+    assert cmd.apply_github_settings(tmp_path) is True
+    assert calls == []
+
+
+def test_apply_github_settings_runs_it_with_uv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The script runs through uv from the repo root."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "github_settings.py").write_text("", encoding="utf-8")
+    calls = _stub_settings_run(monkeypatch, 0)
+
+    assert cmd.apply_github_settings(tmp_path) is True
+    assert calls == [(["uv", "run", "scripts/github_settings.py"], tmp_path)]
+
+
+def test_apply_github_settings_warns_and_carries_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failing script gives a warning and False, never a SystemExit."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "github_settings.py").write_text("", encoding="utf-8")
+    _stub_settings_run(monkeypatch, 1)
+
+    assert cmd.apply_github_settings(tmp_path) is False
+    captured = capsys.readouterr()
+    assert "GitHub settings were not applied" in captured.out + captured.err

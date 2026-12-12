@@ -562,6 +562,34 @@ def run_release_script(root: Path, script: Path, version: str, where_left: str) 
         die(f"{script.as_posix()} exited with code {result.returncode}. {where_left}")
 
 
+# The GitHub settings script, relative to the repo root. Only some projects have it.
+SETTINGS_SCRIPT = Path("scripts") / "github_settings.py"
+
+
+def apply_github_settings(root: Path) -> bool:
+    """Run the repo's GitHub settings script, if it has one.
+
+    A failure never stops the release: it prints a warning and the release
+    carries on. The script prints its own error before it exits non-zero.
+
+    Args:
+        root: The repository's top folder.
+
+    Returns:
+        ``True`` when there was no script or it exited 0; ``False`` when it
+        exited with any other code.
+    """
+    if not (root / SETTINGS_SCRIPT).is_file():
+        return True
+    command = ["uv", "run", SETTINGS_SCRIPT.as_posix()]
+    echo(subprocess.list2cmdline(command))
+    result = subprocess.run(command, cwd=root)  # noqa: S603  (fixed argv list, no shell)
+    if result.returncode != 0:
+        warn("  GitHub settings were not applied (see the error above). The release carries on.")
+        return False
+    return True
+
+
 def changed_tracked_files() -> list[str]:
     """List the tracked files that differ from HEAD, for staging the release commit.
 
@@ -612,6 +640,14 @@ def main() -> None:
     info("Pre-tag script", pre_tag.as_posix() if pre_tag else "none")
     info("Build script", build.as_posix() if build else "none")
     info("Post-tag script", post_tag.as_posix() if post_tag else "none")
+
+    # --- GitHub settings -----------------------------------------------------
+
+    section("GitHub settings")
+    if args.no_remote:
+        info("GitHub settings", "skipped (--no-remote)")
+    else:
+        apply_github_settings(root)
 
     # --- working tree status -------------------------------------------------
 
