@@ -718,6 +718,8 @@ class RecordingGh:
         self.calls.append(f"LIST {path}")
         if "/check-runs" in path:
             return [{"name": "CI summary", "status": "completed", "conclusion": "success"}]
+        if path.endswith("/pulls/7/commits"):
+            return [{"sha": DEP_OID, "author": {"login": "dependabot[bot]"}}]
         return list(self.lists.get(path, []))
 
     def graphql(self, query: str, variables: Any) -> Any:
@@ -728,7 +730,6 @@ class RecordingGh:
         commit = {
             "commit": {
                 "oid": DEP_OID,
-                "author": {"user": {"login": "dependabot[bot]"}},
                 "signature": {"isValid": True, "wasSignedByGitHub": True},
             }
         }

@@ -1101,7 +1101,13 @@ def a_commit_node(
     oid: str, login: str = "dependabot[bot]", *, signed: bool = True, valid: bool = True
 ) -> dict[str, Any]:
     signature = {"isValid": valid, "wasSignedByGitHub": signed}
-    return {"commit": {"oid": oid, "author": {"user": {"login": login}}, "signature": signature}}
+    # GraphQL shows no author user for a bot; the login is kept apart for the REST list.
+    return {"commit": {"oid": oid, "signature": signature}, "login": login}
+
+
+def rest_commits(*nodes: dict[str, Any]) -> list[dict[str, Any]]:
+    """Write what the REST commit list shows for GraphQL nodes."""
+    return [{"sha": n["commit"]["oid"], "author": {"login": n["login"]}} for n in nodes]
 
 
 def commits_reply(
@@ -1110,7 +1116,7 @@ def commits_reply(
     commits = {
         "totalCount": len(nodes) if total is None else total,
         "pageInfo": {"hasNextPage": after is not None, "endCursor": after},
-        "nodes": list(nodes),
+        "nodes": [{"commit": node["commit"]} for node in nodes],
     }
     return {"data": {"repository": {"pullRequest": {"commits": commits}}}}
 
@@ -1131,7 +1137,9 @@ def serve_publish(gh: FakeGh, plan: Any, *commits: dict[str, Any], main_at: str 
     gh.routes[f"POST {COMMENTS}"] = {}
     for oid in (DEP_OID, APP_OID):
         gh.routes[f"/repos/{REPO}/commits/{oid}"] = {"files": [{"filename": "uv.lock"}]}
-    gh.graphql_replies.append(commits_reply(*(commits or (a_commit_node(DEP_OID),))))
+    nodes = commits or (a_commit_node(DEP_OID),)
+    gh.routes[f"/repos/{REPO}/pulls/{plan.pr}/commits"] = rest_commits(*nodes)
+    gh.graphql_replies.append(commits_reply(*nodes))
 
 
 class Clock:
@@ -1198,6 +1206,7 @@ def test_verify_commits_accepts_dependabot_and_app_commits_signed_by_github() ->
     sr.verify_commits(gh, REPO, 7, "my-app")
     query, variables = gh.graphql_calls[0]
     assert "wasSignedByGitHub" in query
+    assert "author" not in query
     assert variables["number"] == 7
     assert (variables["owner"], variables["name"]) == ("o", "r")
     assert f"GET /repos/{REPO}/commits/{DEP_OID}" in gh.calls
@@ -1208,9 +1217,11 @@ def test_verify_commits_accepts_dependabot_and_app_commits_signed_by_github() ->
 def test_verify_commits_follows_pages() -> None:
     gh = FakeGh()
     serve_publish(gh, a_plan())
+    first, second = a_commit_node(DEP_OID), a_commit_node(APP_OID, "my-app[bot]")
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"] = rest_commits(first, second)
     gh.graphql_replies[:] = [
-        commits_reply(a_commit_node(DEP_OID), total=2, after="cur"),
-        commits_reply(a_commit_node(APP_OID, "my-app[bot]"), total=2),
+        commits_reply(first, total=2, after="cur"),
+        commits_reply(second, total=2),
     ]
     sr.verify_commits(gh, REPO, 7, "my-app")
     assert [variables["after"] for _, variables in gh.graphql_calls] == [None, "cur"]
@@ -1232,6 +1243,28 @@ def test_verify_commits_refuses_an_unsigned_commit_claiming_dependabot(
     gh = FakeGh()
     serve_publish(gh, a_plan(), a_commit_node(DEP_OID, signed=signed, valid=valid))
     with pytest.raises(sr.ReleaseError, match=DEP_OID):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+def test_verify_commits_refuses_a_commit_the_rest_list_shows_no_author_for() -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"] = [{"sha": DEP_OID, "author": None}]
+    with pytest.raises(sr.ReleaseError, match=DEP_OID):
+        sr.verify_commits(gh, REPO, 7, "my-app")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rest_oid", ["e" * 40, None])
+def test_verify_commits_refuses_lists_that_differ(rest_oid: str | None) -> None:
+    gh = FakeGh()
+    serve_publish(gh, a_plan())
+    listed = [{"sha": rest_oid or DEP_OID, "author": {"login": "dependabot[bot]"}}]
+    if rest_oid is None:
+        listed.append({"sha": APP_OID, "author": {"login": "dependabot[bot]"}})
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"] = listed
+    with pytest.raises(sr.ReleaseError, match="differ"):
         sr.verify_commits(gh, REPO, 7, "my-app")
 
 

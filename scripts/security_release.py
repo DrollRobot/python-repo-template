@@ -1610,7 +1610,6 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
         nodes {
           commit {
             oid
-            author { user { login } }
             signature { isValid wasSignedByGitHub }
           }
         }
@@ -1679,7 +1678,7 @@ def wait_for_check(
 
 
 def _pull_request_commits(gh: Gh, repo: str, pr: int) -> list[Mapping[str, Any]]:
-    """Read every commit of a pull request through GraphQL.
+    """Read every commit's signature of a pull request through GraphQL.
 
     Args:
         gh: GitHub.
@@ -1687,7 +1686,7 @@ def _pull_request_commits(gh: Gh, repo: str, pr: int) -> list[Mapping[str, Any]]
         pr: The pull request.
 
     Returns:
-        The commits, as GitHub's ``commit`` objects.
+        The commits, as GitHub's ``commit`` objects (``oid`` and ``signature``).
 
     Raises:
         ReleaseError: If GitHub's list may be cut short or does not add up.
@@ -1734,10 +1733,15 @@ def verify_commits(gh: Gh, repo: str, pr: int, app_slug: str) -> None:
         ReleaseError: Naming the first commit that fails.
     """
     allowed = {DEPENDABOT, f"{app_slug}[bot]"}
+    signatures = {commit["oid"]: commit for commit in _pull_request_commits(gh, repo, pr)}
+    # GraphQL shows no user for a bot account, so the author comes from the REST list.
+    listed_commits = gh.api_list(f"/repos/{repo}/pulls/{pr}/commits")
+    authors = {item["sha"]: (item.get("author") or {}).get("login") for item in listed_commits}
+    if len(listed_commits) != len(signatures) or authors.keys() != signatures.keys():
+        raise ReleaseError(f"The two lists of commits on #{pr} differ, so they cannot be checked")
     dependabot: list[str] = []
-    for commit in _pull_request_commits(gh, repo, pr):
-        oid = commit["oid"]
-        login = ((commit.get("author") or {}).get("user") or {}).get("login")
+    for oid, commit in signatures.items():
+        login = authors[oid]
         signature = commit.get("signature") or {}
         if login not in allowed:
             raise ReleaseError(f"Commit {oid} on #{pr} is by {login!r}, not Dependabot or the App")
