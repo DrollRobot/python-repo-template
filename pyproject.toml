@@ -207,6 +207,19 @@ ignore_names = [
     "api_key", #FIXME remove after config schema is updated
     "_CredentialBackend",
     # </template-only>
+    # <template-only feature="security_automerge">
+    # Used only by tests until the script's command line uses them.
+    "lock_changes",
+    "is_major",
+    "project_requirements",
+    "set_project_version",
+    "set_lock_version",
+    "next_patch",
+    "parse_audit",
+    "release_section",
+    "add_release",
+    "merge_changelogs",
+    # </template-only>
 ]
 
 [tool.audit-dependencies.transitive]

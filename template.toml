@@ -247,6 +247,16 @@ merge = [
   ".github/workflows/image.yml",  # projects list their private git deps
 ]
 
+[features.security_automerge]
+description = "merge Dependabot security fixes on their own once CI passes"
+default = false
+managed = ["scripts/security_release.py", "tests/test_security_release.py"]
+
+[features.security_autorelease]
+description = "cut a patch release with each security fix that reaches users"
+default = false
+requires = ["security_automerge"]
+
 # One license, chosen at `new`, or none (no LICENSE file). Each option selects
 # its block of child/LICENSE.
 [features.license]
