@@ -209,8 +209,8 @@ ignore_names = [
     # </template-only>
     # <template-only feature="security_automerge">
     # Used only by tests until the script's command line uses them.
-    "lock_changes",
-    "is_major",
+    "graphql",
+    "CHECK_NAME",
     "project_requirements",
     "set_project_version",
     "set_lock_version",

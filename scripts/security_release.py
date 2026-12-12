@@ -5,19 +5,40 @@ must parse and run on Python 3.11 and later, and it uses only the standard
 library. It never calls ``uv``, ``pip`` or anything that installs or builds
 dependencies.
 
-This part holds the pure logic: lockfile differences, version numbers and
-changelog edits. Nothing here talks to GitHub or the network.
+Most of it is pure logic: lockfile differences, version numbers and changelog
+edits. The ``select`` command talks to GitHub through the ``gh`` program, which
+reads its token from ``GH_TOKEN``; this script never handles tokens. It reads
+the checked-out ``main`` with plain git commands, and a pull request's files
+through the GitHub API. It never checks out or runs a pull request's code.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
+from typing import Any
 
+DEPENDABOT = "dependabot[bot]"
+CHECK_NAME = "CI summary"
+ALLOWED_DEPENDABOT_FILES = frozenset({"pyproject.toml", "uv.lock"})
+_ACTIONS_PREFIX = "dependabot/github_actions/"
+_MERGE_BACK_PREFIX = "security-merge-back/"
+_MAIN = "main"
+_DEVELOP = "develop"
+# GitHub lists at most this many files for one commit.
+_COMMIT_FILE_LIMIT = 300
+_HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
+_NAME_RUNS = re.compile(r"[-_.]+")
 _AUDIT_SCHEMA_VERSION = "preview"
 _LINK_LINE = re.compile(r"^\[(?P<label>[^\]]+)\]: \S+")
 _SECTION_HEADING = re.compile(r"^## \[(?P<label>[^\]]+)\]")
@@ -502,3 +523,588 @@ def merge_changelogs(develop: str, main: str, base: str) -> str:
     links += [line for line in dev.links if _link_label(line) not in present]
     dev.links = links
     return dev.render()
+
+
+class GhError(Exception):
+    """A ``gh`` command failed.
+
+    Attributes:
+        status: The HTTP status in ``gh``'s error text, or None when it shows none.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        """Keep the message and the HTTP status.
+
+        Args:
+            message: What ``gh`` said.
+            status: The HTTP status, when known.
+        """
+        super().__init__(message)
+        self.status = status
+
+
+class Gh:
+    """The ``gh`` command line tool, which reads its token from ``GH_TOKEN``."""
+
+    def __init__(self, exe: str) -> None:
+        """Remember where ``gh`` is.
+
+        Args:
+            exe: Path to the ``gh`` program.
+        """
+        self.exe = exe
+
+    def run(self, *args: str, stdin: str | None = None) -> str:
+        """Run ``gh`` and return what it printed.
+
+        Args:
+            *args: Arguments after ``gh``.
+            stdin: Text to send on standard input.
+
+        Returns:
+            Standard output.
+
+        Raises:
+            GhError: When ``gh`` exits non-zero.
+        """
+        proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+            [self.exe, *args], input=stdin, capture_output=True, text=True, check=False
+        )
+        if proc.returncode != 0:
+            text = (proc.stderr or proc.stdout).strip()
+            found = _HTTP_STATUS.search(text)
+            raise GhError(text, int(found.group(1)) if found else None)
+        return proc.stdout
+
+    def api(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
+        """Call the GitHub API.
+
+        Args:
+            method: HTTP method.
+            path: API path, such as ``/repos/o/r``.
+            body: JSON body to send, if any.
+
+        Returns:
+            The decoded JSON reply, or None when the reply is empty.
+
+        Raises:
+            GhError: When the call fails; ``status`` holds the HTTP status.
+        """
+        args = ["api", "-X", method, path]
+        if body is not None:
+            args += ["--input", "-"]
+        out = self.run(*args, stdin=None if body is None else json.dumps(body))
+        return json.loads(out) if out.strip() else None
+
+    def graphql(self, query: str, variables: Mapping[str, Any]) -> Any:
+        """Call the GitHub GraphQL API.
+
+        Args:
+            query: The GraphQL query or mutation.
+            variables: Its variables.
+
+        Returns:
+            The decoded JSON reply.
+
+        Raises:
+            GhError: When the call fails.
+        """
+        body = json.dumps({"query": query, "variables": dict(variables)})
+        return json.loads(self.run("api", "graphql", "--input", "-", stdin=body))
+
+    def api_list(self, path: str, key: str | None = None) -> list[Any]:
+        """Read every page of a list endpoint.
+
+        Args:
+            path: API path of the list, with any query string.
+            key: For an endpoint that wraps its list in an object, the name of the
+                list in that object.
+
+        Returns:
+            The items of all pages, in order.
+
+        Raises:
+            GhError: When the call fails.
+        """
+        joiner = "&" if "?" in path else "?"
+        out = self.run("api", "--paginate", "--slurp", f"{path}{joiner}per_page=100")
+        items: list[Any] = []
+        for page in json.loads(out):
+            items.extend(page[key] if key is not None else page)
+        return items
+
+    def raw(self, path: str) -> str:
+        """Read a file's body through the contents API.
+
+        Args:
+            path: API path such as ``/repos/o/r/contents/uv.lock?ref=<sha>``.
+
+        Returns:
+            The file's text.
+
+        Raises:
+            GhError: When the call fails; ``status`` is 404 for a missing file.
+        """
+        return self.run("api", "-H", "Accept: application/vnd.github.raw+json", path)
+
+
+@dataclass(frozen=True)
+class Selection:
+    """What the select step decided.
+
+    Attributes:
+        pr: Number of the pull request to merge, or None when none qualifies.
+        head_sha: Its last commit, or None.
+        head_ref: Its branch name, or None.
+        main_sha: The commit ``main`` is at.
+        main_clean: Whether every commit on ``main`` since the last tag came from
+            a Dependabot pull request.
+        tag_version: A release version on ``main`` that has no tag yet, or None.
+        merge_back: Whether ``main`` needs merging back into ``develop``.
+        reason: A one-line explanation.
+    """
+
+    pr: int | None
+    head_sha: str | None
+    head_ref: str | None
+    main_sha: str
+    main_clean: bool
+    tag_version: str | None
+    merge_back: bool
+    reason: str
+
+    def outputs(self) -> dict[str, str]:
+        """Write the fields as strings for ``$GITHUB_OUTPUT``.
+
+        Returns:
+            Field name -> text. None becomes ``""``, booleans ``true`` or
+            ``false``, and line breaks in the reason become spaces.
+        """
+
+        def text(value: object) -> str:
+            if value is None:
+                return ""
+            if isinstance(value, bool):
+                return "true" if value else "false"
+            return " ".join(str(value).splitlines())
+
+        return {
+            "pr": text(self.pr),
+            "head_sha": text(self.head_sha),
+            "head_ref": text(self.head_ref),
+            "main_sha": text(self.main_sha),
+            "main_clean": text(self.main_clean),
+            "tag_version": text(self.tag_version),
+            "merge_back": text(self.merge_back),
+            "reason": text(self.reason),
+        }
+
+
+def _git(git_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run git in a directory.
+
+    Args:
+        git_dir: The checkout.
+        *args: Arguments after ``git``.
+        check: Raise when git exits non-zero.
+
+    Returns:
+        The finished process, with text output.
+    """
+    return subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [shutil.which("git") or "git", "-C", str(git_dir), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _git_show(git_dir: Path, rev: str, path: str) -> str | None:
+    """Read a file at a commit.
+
+    Args:
+        git_dir: The checkout.
+        rev: The commit.
+        path: The file's path in the repo.
+
+    Returns:
+        The file's text, or None when the commit or file does not exist.
+    """
+    proc = _git(git_dir, "show", f"{rev}:{path}", check=False)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def normalize_name(name: str) -> str:
+    """Write a project name the way ``uv.lock`` does (PEP 503).
+
+    Args:
+        name: A name such as ``My_Project``.
+
+    Returns:
+        Lower case, with each run of ``-``, ``_`` and ``.`` replaced by ``-``.
+    """
+    return _NAME_RUNS.sub("-", name).lower()
+
+
+def _project_table(pyproject_text: str | None) -> dict[str, Any]:
+    """Read the ``[project]`` table.
+
+    Args:
+        pyproject_text: Contents of ``pyproject.toml``, or None.
+
+    Returns:
+        The table, empty when there is none.
+    """
+    if pyproject_text is None:
+        return {}
+    table = tomllib.loads(pyproject_text).get("project", {})
+    return dict(table) if isinstance(table, dict) else {}
+
+
+def _project_name(git_dir: Path) -> str:
+    """Read the project's name from ``main``'s ``pyproject.toml``.
+
+    Args:
+        git_dir: A checkout of ``main``.
+
+    Returns:
+        The name, normalized as ``uv.lock`` writes it.
+
+    Raises:
+        ValueError: If ``[project].name`` is missing.
+    """
+    name = _project_table(_git_show(git_dir, "HEAD", "pyproject.toml")).get("name")
+    if not isinstance(name, str):
+        raise ValueError("pyproject.toml on main has no [project].name")
+    return normalize_name(name)
+
+
+def _project_version(git_dir: Path, rev: str) -> str | None:
+    """Read ``[project].version`` at a commit.
+
+    Args:
+        git_dir: A checkout of ``main``.
+        rev: The commit.
+
+    Returns:
+        The version, or None when the commit has none.
+    """
+    version = _project_table(_git_show(git_dir, rev, "pyproject.toml")).get("version")
+    return version if isinstance(version, str) else None
+
+
+def _dependabot_files(gh: Gh, repo: str, number: int) -> set[str] | None:
+    """List the files that Dependabot's own commits on a pull request change.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        number: The pull request.
+
+    Returns:
+        The file names, or None when GitHub cut a commit's file list short.
+    """
+    files: set[str] = set()
+    for commit in gh.api_list(f"/repos/{repo}/pulls/{number}/commits"):
+        if (commit.get("author") or {}).get("login") != DEPENDABOT:
+            continue
+        detail = gh.api("GET", f"/repos/{repo}/commits/{commit['sha']}")
+        listed = detail.get("files", [])
+        if len(listed) >= _COMMIT_FILE_LIMIT:
+            return None
+        files.update(item["filename"] for item in listed)
+    return files
+
+
+def why_not(gh: Gh, repo: str, pr: Mapping[str, Any], git_dir: Path, project: str) -> str | None:
+    """Say why a pull request must wait for the maintainer.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        pr: The pull request, as GitHub's API shows it.
+        git_dir: A checkout of ``main``.
+        project: The project's own name as ``uv.lock`` writes it.
+
+    Returns:
+        None when the pull request qualifies, else the reason.
+    """
+    if pr["user"]["login"] != DEPENDABOT:
+        return "not opened by Dependabot"
+    if pr["base"]["ref"] != _MAIN:
+        return f"does not target {_MAIN}"
+    if pr["head"]["ref"].startswith(_ACTIONS_PREFIX):
+        return "GitHub Actions updates wait for the maintainer"
+    if pr.get("draft"):
+        return "it is a draft"
+    files = _dependabot_files(gh, repo, pr["number"])
+    if files is None:
+        return "too many files in a Dependabot commit to check"
+    outside = sorted(files - ALLOWED_DEPENDABOT_FILES)
+    if outside:
+        return f"Dependabot changed files other than pyproject.toml and uv.lock: {outside}"
+    main_lock = _git_show(git_dir, "HEAD", "uv.lock")
+    if main_lock is None:
+        raise ValueError("main has no uv.lock")
+    try:
+        head_lock = gh.raw(f"/repos/{repo}/contents/uv.lock?ref={pr['head']['sha']}")
+    except GhError as error:
+        if error.status == 404:
+            return "uv.lock cannot be read on the pull request"
+        raise
+    majors = []
+    for change in lock_changes(main_lock, head_lock, skip=project):
+        if change.old is None or change.new is None:
+            continue
+        try:
+            major = is_major(change.old, change.new)
+        except ValueError:
+            major = True
+        if major:
+            majors.append(f"{change.name} {change.old} -> {change.new}")
+    if majors:
+        return f"major updates wait for the maintainer: {', '.join(majors)}"
+    return None
+
+
+def dependabot_pr_for(gh: Gh, repo: str, sha: str) -> int | None:
+    """Find the Dependabot pull request that GitHub says a commit on ``main`` came from.
+
+    Commit author names are never trusted; anyone who can push can fake them.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        sha: The commit.
+
+    Returns:
+        The pull request's number, or None when no merged Dependabot pull
+        request into ``main`` holds the commit.
+    """
+    for pr in gh.api_list(f"/repos/{repo}/commits/{sha}/pulls"):
+        if (
+            pr["user"]["login"] == DEPENDABOT
+            and pr["base"]["ref"] == _MAIN
+            and pr.get("merged_at") is not None
+        ):
+            return int(pr["number"])
+    return None
+
+
+def main_clean_since(gh: Gh, repo: str, tag: str | None, main_sha: str, git_dir: Path) -> bool:
+    """Say whether every commit on ``main`` since a tag came from a Dependabot pull request.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        tag: The last release tag, or None when there is none.
+        main_sha: The commit ``main`` is at.
+        git_dir: A checkout of ``main`` with its history and tags.
+
+    Returns:
+        True if so. False when there is no tag to measure from.
+    """
+    if tag is None:
+        return False
+    commits = _git(git_dir, "rev-list", f"{tag}..{main_sha}").stdout.split()
+    return all(dependabot_pr_for(gh, repo, sha) is not None for sha in commits)
+
+
+def _last_tag(git_dir: Path, sha: str) -> str | None:
+    """Find the newest release tag at or before a commit.
+
+    Args:
+        git_dir: A checkout with its tags.
+        sha: The commit.
+
+    Returns:
+        The tag, or None when there is none.
+    """
+    proc = _git(git_dir, "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", sha, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _tag_version(git_dir: Path, main_sha: str) -> str | None:
+    """Find a release on ``main`` whose tag is missing.
+
+    Args:
+        git_dir: A checkout of ``main`` with its tags.
+        main_sha: The commit ``main`` is at.
+
+    Returns:
+        The version if it differs from the parent commit's and has no tag, else None.
+    """
+    version = _project_version(git_dir, main_sha)
+    if version is None or version == _project_version(git_dir, f"{main_sha}^"):
+        return None
+    if _git(git_dir, "tag", "-l", f"v{version}").stdout.strip():
+        return None
+    return version
+
+
+def _wants_merge_back(gh: Gh, repo: str, git_dir: Path, main_sha: str) -> bool:
+    """Say whether ``main`` must be merged back into ``develop``.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        git_dir: A checkout of ``main`` with the remote branches.
+        main_sha: The commit ``main`` is at.
+
+    Returns:
+        True if ``develop`` lacks ``main`` (or does not exist) and no merge-back
+        pull request is open.
+    """
+    ref = f"refs/remotes/origin/{_DEVELOP}"
+    # Exit 0: develop has main. Exit 1: it lacks main. Exit 128: develop does not exist.
+    ancestor = _git(git_dir, "merge-base", "--is-ancestor", main_sha, ref, check=False)
+    if ancestor.returncode == 0:
+        return False
+    open_prs = gh.api_list(f"/repos/{repo}/pulls?base={_DEVELOP}&state=open")
+    return not any(pr["head"]["ref"].startswith(_MERGE_BACK_PREFIX) for pr in open_prs)
+
+
+def select(
+    gh: Gh, repo: str, event_name: str, event: Mapping[str, Any], git_dir: Path
+) -> Selection:
+    """Decide which pull request to work on, and what else ``main`` needs.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        event_name: ``pull_request_target``, ``push`` or ``workflow_dispatch``.
+        event: The event payload.
+        git_dir: A checkout of ``main`` with full history and tags.
+
+    Returns:
+        The decision.
+
+    Raises:
+        ValueError: If the event is not one of the three.
+    """
+    if event_name not in {"pull_request_target", "push", "workflow_dispatch"}:
+        raise ValueError(f"Unsupported event {event_name!r}")
+    main_sha = _git(git_dir, "rev-parse", "HEAD").stdout.strip()
+    project = _project_name(git_dir)
+    clean = main_clean_since(gh, repo, _last_tag(git_dir, main_sha), main_sha, git_dir)
+    tag_version, merge_back = None, False
+    if event_name != "pull_request_target" and dependabot_pr_for(gh, repo, main_sha) is not None:
+        tag_version = _tag_version(git_dir, main_sha)
+        merge_back = _wants_merge_back(gh, repo, git_dir, main_sha)
+    if event_name == "pull_request_target":
+        candidates = [event["pull_request"]]
+    else:
+        candidates = gh.api_list(
+            f"/repos/{repo}/pulls?base={_MAIN}&state=open&sort=created&direction=asc"
+        )
+    waiting = []
+    for pr in candidates:
+        reason = why_not(gh, repo, pr, git_dir, project)
+        if reason is None:
+            return Selection(
+                pr=int(pr["number"]),
+                head_sha=pr["head"]["sha"],
+                head_ref=pr["head"]["ref"],
+                main_sha=main_sha,
+                main_clean=clean,
+                tag_version=tag_version,
+                merge_back=merge_back,
+                reason=f"pull request #{pr['number']} qualifies",
+            )
+        waiting.append(f"#{pr['number']} waits: {reason}")
+    return Selection(
+        pr=None,
+        head_sha=None,
+        head_ref=None,
+        main_sha=main_sha,
+        main_clean=clean,
+        tag_version=tag_version,
+        merge_back=merge_back,
+        reason="; ".join(waiting) or "no open pull request into main",
+    )
+
+
+def write_outputs(values: Mapping[str, str], path: str | None) -> None:
+    """Write ``key=value`` lines for a workflow's ``$GITHUB_OUTPUT``.
+
+    Args:
+        values: Output name -> one-line text.
+        path: The ``GITHUB_OUTPUT`` file to append to, or None to print instead.
+
+    Raises:
+        ValueError: If a value holds a newline, which could inject another output.
+    """
+    lines = []
+    for key, value in values.items():
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"Output {key!r} holds a newline")
+        lines.append(f"{key}={value}\n")
+    if path is None:
+        sys.stdout.write("".join(lines))
+        return
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write("".join(lines))
+
+
+def find_gh() -> Gh:
+    """Find the ``gh`` program.
+
+    Returns:
+        A ready ``Gh``.
+
+    Raises:
+        GhError: When ``gh`` is not installed.
+    """
+    exe = shutil.which("gh")
+    if exe is None:
+        raise GhError("gh is not installed")
+    return Gh(exe)
+
+
+def _run_select(args: argparse.Namespace) -> int:
+    """Run the ``select`` command.
+
+    Args:
+        args: The parsed command line.
+
+    Returns:
+        The exit code.
+    """
+    event = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
+    chosen = select(find_gh(), args.repo, args.event_name, event, Path(args.git_dir))
+    write_outputs(chosen.outputs(), os.environ.get("GITHUB_OUTPUT"))
+    sys.stdout.write(f"{' '.join(chosen.reason.splitlines())}\n")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line.
+
+    Args:
+        argv: The arguments after the program name; the real ones when None.
+
+    Returns:
+        The exit code: 0 when done, also when nothing qualifies; 1 on an error.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    pick = commands.add_parser("select", help="pick the pull request to merge")
+    pick.add_argument("--event-name", required=True)
+    pick.add_argument("--event-path", required=True)
+    pick.add_argument("--repo", required=True, help="OWNER/NAME")
+    pick.add_argument("--git-dir", required=True)
+    pick.set_defaults(run=_run_select)
+    args = parser.parse_args(argv)
+    try:
+        return int(args.run(args))
+    except GhError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+    except ValueError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+    except subprocess.CalledProcessError as error:
+        sys.stderr.write(f"ERROR: git failed: {(error.stderr or '').strip()}\n")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
