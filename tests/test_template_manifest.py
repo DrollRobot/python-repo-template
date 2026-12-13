@@ -322,8 +322,10 @@ def test_real_template_python_versions(real_template: Path, python: str | None) 
         "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES, *extra
     )
     assert code == 0, err
-    newest = ts.load_manifest(real_template).placeholder_values()["python"]
-    supported = ts.load_manifest(real_template).tokens[newest].aliases["all-supported"]
+    manifest = ts.load_manifest(real_template)
+    newest = manifest.placeholder_values()["python"]
+    supported = manifest.tokens[newest].aliases["all-supported"]
+    exempt = manifest.tokens[newest].exempt
     if python == "all-supported":
         dev, requires, badge = supported, f">={supported}", f"python-{supported}%2B-blue"
         matrix = [f"3.{minor}" for minor in range(int(supported[2:]), int(newest[2:]) + 1)]
@@ -340,16 +342,33 @@ def test_real_template_python_versions(real_template: Path, python: str | None) 
         f"python: {matrix}".replace("'", '"') in (project / ".github/workflows/ci.yml").read_text()
     )
     assert badge in (project / "README.md").read_text()
+    # Security floors that hold the version string reach every project as the
+    # template wrote them.
+    template_pyproject = tomllib.loads((real_template / "pyproject.toml").read_text())
+    audit, extras = "audit-dependencies", "optional-dependencies"
+    assert pyproject["tool"][audit] == template_pyproject["tool"][audit]
+    assert (
+        pyproject["project"][extras]["keyvault"]
+        == (template_pyproject["project"][extras]["keyvault"])
+    )
     # Any other version the project names is a spelling the manifest doesn't
-    # tokenise, left at the template's own version.
+    # tokenise, left at the template's own version. The python token's exempt
+    # texts keep the template's own version by design, so they are left out.
     stray: dict[str, set[str]] = {}
+    found: set[str] = set()
     for path in project.rglob("*"):
         relative = path.relative_to(project)
         if path.is_file() and ".git" not in relative.parts:
-            for version in PYTHON_VERSION.findall(path.read_text("utf-8", "replace")):
+            text = path.read_text("utf-8", "replace")
+            for kept in exempt:
+                if kept in text:
+                    found.add(kept)
+                    text = text.replace(kept, "")
+            for version in PYTHON_VERSION.findall(text):
                 if version not in matrix:
                     stray.setdefault(version, set()).add(relative.as_posix())
     assert stray == {}
+    assert found == set(exempt)
 
 
 @pytest.mark.e2e

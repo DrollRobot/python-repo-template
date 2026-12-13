@@ -90,7 +90,9 @@ When Python ships a release (in October, when the oldest version also reaches
 end of life), move the version tokens in `template.toml` and their literals in
 the files together: `.python-version`, `pyproject.toml`, the CI matrix, the
 badges and `CONTRIBUTING.md`. The `all-supported` aliases list the maintained
-versions. `tests/test_template_manifest.py` fails on any literal left behind.
+versions. The bare version token's `exempt` list moves too: an exempt text that
+no longer holds the new literal fails to parse, and the error names it.
+`tests/test_template_manifest.py` fails on any literal left behind.
 
 ## Checking your changes
 

@@ -37,6 +37,8 @@ changes (see the [README](README.md)).
   checkout `../python_repo_template`, the folder `git clone` makes, not
   `../template`. In an existing project, change the four lines by hand: `update`
   does not rewrite them.
+- Projects on a Python version other than the template's keep its security
+  floors; `update` restores them.
 
 ## [2.1.0] - 2026-12-12 - Releases, multi-job containers and optional secrets
 
