@@ -251,11 +251,14 @@ merge = [
 description = "merge Dependabot security fixes on their own once CI passes"
 default = false
 managed = [
+    "scripts/github_settings.py",
     "scripts/security_release.py",
+    "tests/test_github_settings.py",
     "tests/test_security_release.py",
     "tests/test_security_release_integration.py",
 ]
 merge = [".github/workflows/security-merge.yml"]
+after_sync = [{ run = ["uv", "run", "scripts/github_settings.py"] }]
 
 [features.security_autorelease]
 description = "cut a patch release with each security fix that reaches users"
