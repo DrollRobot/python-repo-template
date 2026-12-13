@@ -1968,7 +1968,7 @@ def test_new_asks_for_a_key_only_a_value_marker_names(
 
 
 # ---------------------------------------------------------------------------
-# Tokens limited to files (format 6)
+# Tokens limited to files (format 7)
 # ---------------------------------------------------------------------------
 
 # The bare version is replaced only in .python-version. Elsewhere it means the
@@ -2199,6 +2199,32 @@ def test_limited_token_validate_rejects_a_literal_in_a_feature_block(fxl: Fixtur
     )
     fxl.template_commit("feature block")
     assert_rejected(fxl, "pyproject.toml:10: '3.14' is replaced only in .python-version")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("old", "new", "token"),
+    [
+        # A shorter token matches inside the exempt text.
+        (
+            "[base]",
+            '[tokens.">=3.14"]\nkey = "python"\nformat = ">={}"\n'
+            'aliases = { all-supported = ">=3.11" }\n\n[base]',
+            ">=3.14",
+        ),
+        # The exempt text sits in a file the limited token itself applies in.
+        ('files = [".python-version"]', 'files = [".python-version", "pyproject.toml"]', "3.14"),
+    ],
+)
+def test_limited_token_validate_rejects_an_exempt_text_a_token_rewrites(
+    fxl: Fixture, old: str, new: str, token: str
+) -> None:
+    # An exempt text must reach projects as written, or the floor it holds is lowered.
+    fxl.set_manifest(MANIFEST_LIMITED.replace(old, new))
+    assert_rejected(
+        fxl,
+        f"pyproject.toml:4: exempt text '\"idna>=3.14\"' would be rewritten by the token {token!r}",
+    )
 
 
 @pytest.mark.integration

@@ -84,6 +84,9 @@ it is not, such as a dependency's version floor, add the text around it to
 exempt = ['"idna>=3.15"']
 ```
 
+An exempt text reaches projects as written. `validate` also fails when another
+token, or the limited token in its own files, would rewrite part of one.
+
 ## Moving to a new Python release
 
 When Python ships a release (in October, when the oldest version also reaches

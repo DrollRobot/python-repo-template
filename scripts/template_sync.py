@@ -2429,17 +2429,18 @@ def _validate_limited_tokens(
     the token does not reach, or other text that holds the literal, such as a
     dependency's version floor. Each occurrence must be part of another token's
     literal or of one of the token's ``exempt`` texts. Matching is longest first,
-    as in :func:`substitute`. Only lines that reach a project count
-    (:func:`shippable_lines`).
+    as in :func:`substitute`. An exempt text must itself reach projects as
+    written (:func:`_rewritten_exempt_texts`). Only lines that reach a project
+    count (:func:`shippable_lines`).
 
     Args:
         manifest: The template's manifest.
         shipped: Template path -> text, for every shipped text file.
 
     Returns:
-        (errors, warnings). An error names each bare occurrence by file and line.
-        A warning names each exempt text and each ``files`` glob that matches
-        nothing shipped.
+        (errors, warnings). An error names each bare occurrence, and each exempt
+        text a token would rewrite, by file and line. A warning names each
+        exempt text and each ``files`` glob that matches nothing shipped.
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -2448,6 +2449,10 @@ def _validate_limited_tokens(
             continue
         used: set[str] = set()
         for path, text in shipped.items():
+            lines = shippable_lines(text)
+            rewritten, found = _rewritten_exempt_texts(manifest, token, path, lines)
+            errors += rewritten
+            used |= found
             if token.applies_in(path):
                 continue
             others = {
@@ -2457,17 +2462,15 @@ def _validate_limited_tokens(
             }
             alternatives = sorted({literal, *token.exempt, *others}, key=len, reverse=True)
             pattern = re.compile("|".join(re.escape(a) for a in alternatives))
-            for n, line in shippable_lines(text):
-                for match in pattern.finditer(line):
-                    if match[0] == literal:
-                        errors.append(
-                            f"{path}:{n}: {literal!r} is replaced only in "
-                            f"{', '.join(token.files)}; if this is the {token.key} value, "
-                            "write it in a form another token covers, else add the text "
-                            "around it to the token's exempt list"
-                        )
-                    elif match[0] in token.exempt:
-                        used.add(match[0])
+            for n, line in lines:
+                errors += [
+                    f"{path}:{n}: {literal!r} is replaced only in "
+                    f"{', '.join(token.files)}; if this is the {token.key} value, "
+                    "write it in a form another token covers, else add the text "
+                    "around it to the token's exempt list"
+                    for match in pattern.finditer(line)
+                    if match[0] == literal
+                ]
         warnings += [
             f"[tokens] {literal!r}: exempt text {text!r} appears in no shipped file"
             for text in token.exempt
@@ -2479,6 +2482,49 @@ def _validate_limited_tokens(
             if not any(glob_to_regex(glob).match(path) for path in shipped)
         ]
     return errors, warnings
+
+
+def _rewritten_exempt_texts(
+    manifest: Manifest, token: Token, path: str, lines: list[tuple[int, str]]
+) -> tuple[list[str], set[str]]:
+    """Find the exempt texts of ``token`` that substitution would still change in one file.
+
+    An exempt text must reach projects as written. A token that applies in the
+    file and matches inside or across it would rewrite it: a shorter token, such
+    as ``>=3.15`` inside ``"idna>=3.15"``, or the limited token itself in one of
+    its own files.
+
+    Args:
+        manifest: The template's manifest.
+        token: A token with ``exempt`` texts.
+        path: The file's template path.
+        lines: The file's lines that reach a project (:func:`shippable_lines`).
+
+    Returns:
+        An error for each exempt text a token would rewrite, and the exempt texts
+        found in the file.
+    """
+    errors: list[str] = []
+    found: set[str] = set()
+    applying = sorted(
+        (lit for lit, t in manifest.tokens.items() if t.applies_in(path)), key=len, reverse=True
+    )
+    pattern = re.compile("|".join(re.escape(lit) for lit in applying)) if applying else None
+    for n, line in lines:
+        hits = list(pattern.finditer(line)) if pattern else []
+        for text in token.exempt:
+            start = line.find(text)
+            while start != -1:
+                found.add(text)
+                end = start + len(text)
+                hit = next((m[0] for m in hits if m.start() < end and m.end() > start), None)
+                if hit is not None:
+                    errors.append(
+                        f"{path}:{n}: exempt text {text!r} would be rewritten by the token "
+                        f"{hit!r}; an exempt text must reach projects as written"
+                    )
+                start = line.find(text, start + 1)
+    return errors, found
 
 
 def cmd_validate(_args: argparse.Namespace, root: Path) -> int:
