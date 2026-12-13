@@ -100,6 +100,7 @@ CHILD_CONFIG_PATHS = (CHILD_CONFIG_NAME, f"{LOCAL_DIR}/{CHILD_CONFIG_NAME}")
 #      and next_steps
 #   4  token formats that name other value keys, format = "{github_user}/{}"
 #   5  value markers, <template-only python="3.15|all-supported">: kept by a child's value
+#   6  [features.x] after_sync
 MANIFEST_FORMAT = 6
 STRATEGIES = ("managed", "merge", "seed")
 RULE_KINDS = (*STRATEGIES, "exclude")

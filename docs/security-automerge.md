@@ -49,7 +49,10 @@ These wait for you, and the pull request is left assigned to you:
   last tag. A manual release clears both.
 - A pull request that carries a version bump but needs no release.
 
-The workflow comments on a pull request that waits, with the reason. It posts
+The workflow comments, with the reason, on a pull request that waits because
+of the release rules: no release tag, a version that differs from the last tag,
+other commits on `main` since the last release, or a version bump with no
+release. The other waits get no comment; the run's log names them. It posts
 each kind of comment once ("waits", and "conflict" below), not once per run.
 
 ### Releases
@@ -147,9 +150,9 @@ that starts it.
 The workflow runs your optional scripts in `scripts/release/` (`build.py`,
 `pre_tag.py`, `post_tag.py`) with the runner's plain Python, in a job that holds
 the App's token. The workflow takes `GH_TOKEN` and `GITHUB_TOKEN` out of the
-script's environment, so the script cannot use the App's token. The rule below
-keeps it that way: no third-party package ever runs in a job that holds the
-token. So each script must:
+script's environment. That stops a script from using the token by accident, but
+not a script that goes looking for it. The real guard is the rule below:
+release scripts run no third-party package. Each script must:
 
 - use only the standard library and the project's own `scripts/` helpers;
 - never call `uv`, `pip` or anything that installs or builds dependencies;
@@ -214,8 +217,11 @@ What the common causes mean:
 
 - **The step that makes the App's token failed.** The variable or the secret is
   missing, or the App is no longer installed on the repo. Run
-  `uv run scripts/github_settings.py` again. It registers or reports what is
-  missing.
+  `uv run scripts/github_settings.py` again. It registers the App when the
+  variable or the secret is missing, and warns when the App is not installed.
+  To start over with a new App, delete the `RELEASE_APP_CLIENT_ID` variable and
+  run the script again. Or install the App again from its page under your
+  GitHub developer settings.
 - **A conflict.** Merging `main` into a security pull request hit a conflict
   the workflow cannot resolve. It comments on the pull request. Resolve it
   yourself, or close the pull request and let Dependabot open a new one.

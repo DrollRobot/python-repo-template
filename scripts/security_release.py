@@ -743,6 +743,14 @@ class Selection:
         """
 
         def text(value: object) -> str:
+            """Write one field as a ``$GITHUB_OUTPUT`` value.
+
+            Args:
+                value: The field's value.
+
+            Returns:
+                The text, on one line.
+            """
             if value is None:
                 return ""
             if isinstance(value, bool):
@@ -1612,6 +1620,16 @@ def _decide(
         raise ValueError(f"The pull request checkout is not at {head_sha}")
 
     def plan(action: str, reason: str, version: str | None = None) -> Plan:
+        """Make the plan for this pull request.
+
+        Args:
+            action: One of ``_PLAN_ACTIONS``.
+            reason: Why, for the log and a comment; its line breaks become spaces.
+            version: The release's version, or None when there is no release.
+
+        Returns:
+            The plan.
+        """
         return Plan(
             pr=pr,
             head_sha=head_sha,
