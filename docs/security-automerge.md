@@ -70,9 +70,11 @@ If `main` holds a commit since the last tag that did not come from a Dependabot
 pull request, the pull request stays open and the workflow comments once to say
 why. The next manual release clears that.
 
-In a project with a container job, `image.yml` does not publish again on a push
-to `main` when the image for that version already exists. A merge with no
-release leaves the released image alone.
+In a project with a container job, a merge with no release never moves the
+image tag of a released version. With `security_autorelease`, `image.yml`
+publishes nothing on that push, since such a merge changes nothing in the image.
+With only `security_automerge`, it pushes the new image under its commit tag
+only, and points the jobs at it.
 
 ### When main moves
 

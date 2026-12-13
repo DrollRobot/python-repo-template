@@ -106,30 +106,12 @@ jobs:
           REGISTRY: ${{ vars.ACR_NAME }}
           VERSION: ${{ steps.version.outputs.version }}
           NAME: ${{ github.event.repository.name }}
+          # <template-only feature="security_autorelease">
+          AUTORELEASE: "true"
+          # </template-only>
         run: |
           az acr login --name "$REGISTRY"
           repository="$REGISTRY.azurecr.io/$NAME"
-          # <template-only feature="security_autorelease">
-          # A security fix merged to main without a release keeps the version of
-          # an image already in the registry. Push nothing then, and set no image
-          # output, so the next step leaves the jobs alone: they keep the image
-          # they run, such as the latest weekly rebuild, not the release build.
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            if digest=$(az acr manifest show-metadata --registry "$REGISTRY" \
-                --name "$NAME:$VERSION" --query digest -o tsv 2>"$RUNNER_TEMP/acr-error.txt") \
-                && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "The registry already has $NAME:$VERSION ($digest). Pushing nothing."
-              exit 0
-            fi
-            # A missing tag is the normal case. Any other failure is worth a look,
-            # but the image is still published.
-            if ! grep -qiE 'not found|does not exist|MANIFEST_UNKNOWN|NAME_UNKNOWN' \
-                "$RUNNER_TEMP/acr-error.txt"; then
-              echo "::warning::Could not look up $NAME:$VERSION in the registry; publishing the image."
-              cat "$RUNNER_TEMP/acr-error.txt"
-            fi
-          fi
-          # </template-only>
           # The image tags are for people looking an image up. A rebuild keeps the
           # release's version and commit image tags on the release build.
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
@@ -137,6 +119,35 @@ jobs:
           else
             tags="$VERSION $GITHUB_SHA"
           fi
+          # <template-only feature="security_automerge">
+          # A security fix merged to main without a release keeps the version of
+          # an image already in the registry. That version tag keeps naming the
+          # released image.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            if digest=$(az acr manifest show-metadata --registry "$REGISTRY" \
+                --name "$NAME:$VERSION" --query digest -o tsv 2>"$RUNNER_TEMP/acr-error.txt") \
+                && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              # With automatic releases, a fix that reaches the image always comes
+              # with a release, so this merge changed nothing in it. Push nothing,
+              # and set no image output, so the next step leaves the jobs alone:
+              # they keep the image they run, such as the latest weekly rebuild.
+              if [ "${AUTORELEASE:-}" = true ]; then
+                echo "The registry already has $NAME:$VERSION ($digest). Pushing nothing."
+                exit 0
+              fi
+              # Without them, the fix must still reach the jobs: push the image
+              # under its commit tag only, and point the jobs at it.
+              echo "The registry already has $NAME:$VERSION ($digest). Pushing only $GITHUB_SHA."
+              tags="$GITHUB_SHA"
+            # A missing tag is the normal case. Any other failure is worth a look,
+            # but the image is still published.
+            elif ! grep -qiE 'not found|does not exist|MANIFEST_UNKNOWN|NAME_UNKNOWN' \
+                "$RUNNER_TEMP/acr-error.txt"; then
+              echo "::warning::Could not look up $NAME:$VERSION in the registry; publishing the image."
+              cat "$RUNNER_TEMP/acr-error.txt"
+            fi
+          fi
+          # </template-only>
           for tag in $tags; do
             docker tag "$IMAGE" "$repository:$tag"
             docker push "$repository:$tag"
@@ -153,7 +164,8 @@ jobs:
           echo "image=$pushed" >> "$GITHUB_OUTPUT"
 
       - name: Point the jobs at the new image
-        # No image output: the push step found the version already published.
+        # No image output: the push step found the version already published, and
+        # the project releases its security fixes, so it pushed nothing.
         if: env.PUBLISH == 'true' && steps.push.outputs.image != ''
         env:
           # Every job's name, space-separated; container_deploy/container_job.py sets it.

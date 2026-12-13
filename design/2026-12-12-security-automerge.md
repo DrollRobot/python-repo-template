@@ -342,10 +342,13 @@ notice.
 
 ### Container image (`container_job`)
 
-`image.yml` skips publishing on a push to `main` when the registry already has
-an image tagged with that version. A merge with no release then leaves the
-released image and the jobs alone. With the release rule above, a merge with no
-release never changes the packages in the image, so nothing is lost.
+`image.yml` never moves a version tag on a push to `main` when the registry
+already has an image tagged with that version. With `security_autorelease`, it
+skips publishing: a merge with no release then leaves the released image and the
+jobs alone. With the release rule above, a merge with no release never changes
+the packages in the image, so nothing is lost. With only `security_automerge`, a
+merge can change the image's packages without a release, so it pushes the new
+image under its commit tag only and points the jobs at it.
 
 ### Failure notices
 
