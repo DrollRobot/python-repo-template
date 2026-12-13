@@ -322,10 +322,13 @@ when `audit-dependencies` runs at release time. The floor lines that
     maintainer sets the Pages source to "GitHub Actions". Until then, every push
     to `main` fails at the deploy, and GitHub keeps serving the old `gh-pages`
     branch.
-  - Off: the README and issue chooser stop linking the docs URL. `update`
-    leaves a disabled feature's files alone, so the old `docs.yml` stays and
-    keeps pushing `gh-pages`. The changelog entry tells the maintainer to
-    delete it.
+  - Off: the issue chooser stops linking the docs URL. The README is a seed
+    file, which `update` never rewrites, so its "Documentation:" line stays.
+    `update` also leaves a disabled feature's files alone, so the old
+    `docs.yml` stays; it now fails, since Material for MkDocs is gone. GitHub
+    keeps serving the old `gh-pages` branch. The changelog entry, marked
+    breaking, tells the maintainer to delete `docs.yml` and the README line,
+    and to unpublish the site and delete the `gh-pages` branch.
 - `update` merges the new `child/mkdocs.yml` and `docs` dependency group. The
   project then runs `uv lock` and commits its `uv.lock`, as for any dependency
   change.

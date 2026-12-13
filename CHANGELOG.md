@@ -27,12 +27,15 @@ changes (see the [README](README.md)).
   `secrets-push-check` pre-push hook checks every unpushed commit, so a finding
   added and then removed before the push is also refused. Audit labels must be
   committed before the push.
-- Publishing the docs site is now the `github_pages` feature, off by default,
-  and uses GitHub's Pages actions: no workflow job can push to the repo. To keep
-  publishing an existing project, turn `github_pages` on when `update` asks, set
-  the repo's Pages source to "GitHub Actions" (Settings, Pages), then delete the
-  `gh-pages` branch. To stop publishing, leave it off and delete
-  `.github/workflows/docs.yml`: `update` does not remove it.
+- **Breaking:** publishing the docs site is now the `github_pages` feature, off
+  by default, and uses GitHub's Pages actions: no workflow job can push to the
+  repo. To keep publishing an existing project, turn `github_pages` on when
+  `update` asks (for `update -y`, first add `github_pages = true` under
+  `[features]` in `.template.toml`), set the repo's Pages source to
+  "GitHub Actions" (Settings, Pages), then delete the `gh-pages` branch. To stop
+  publishing, leave it off, unpublish the site (Settings, Pages), delete the
+  `gh-pages` branch and `.github/workflows/docs.yml`, and remove the
+  `Documentation:` line from `README.md`: `update` removes none of these.
 - `mkdocs`: the docs site builds with Zensical instead of MkDocs and Material
   for MkDocs, which reaches end of life on May 5, 2027. `mkdocs.yml` stays.
   Build with `uv run zensical build --strict`, and preview with

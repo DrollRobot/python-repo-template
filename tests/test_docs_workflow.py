@@ -60,6 +60,15 @@ def test_docs_build_job_can_only_read() -> None:
 
 
 @pytest.mark.unit
+def test_docs_only_the_deploy_job_can_write() -> None:
+    """Every job but deploy, including any added later, can at most read the repo."""
+    jobs = load()["jobs"]
+    others = {name: job.get("permissions", {}) for name, job in jobs.items() if name != "deploy"}
+    assert others
+    assert {n: p for n, p in others.items() if p not in ({}, {"contents": "read"})} == {}
+
+
+@pytest.mark.unit
 def test_docs_deploy_job_holds_only_the_pages_rights() -> None:
     """The deploy job can only publish to Pages, and only from main."""
     deploy = load()["jobs"]["deploy"]
@@ -105,7 +114,11 @@ def test_docs_build_uses_zensical_in_strict_mode() -> None:
 
 @pytest.mark.unit
 def test_docs_workflow_runs_on_every_push_to_main_or_by_hand() -> None:
-    """Every push to main republishes the site, with no path filter, and a person can run it."""
+    """Every push to main republishes the site, with no path filter, and a person can run it.
+
+    No other trigger: for some, such as ``pull_request_target``, ``github.ref`` is
+    main, so the deploy job's ``if`` would let them publish.
+    """
     triggers = load()[True]
+    assert set(triggers) == {"push", "workflow_dispatch"}
     assert triggers["push"] == {"branches": ["main"]}
-    assert "workflow_dispatch" in triggers
