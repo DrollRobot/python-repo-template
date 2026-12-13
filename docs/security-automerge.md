@@ -152,10 +152,14 @@ keeps it that way: no third-party package ever runs in a job that holds the
 token. So each script must:
 
 - use only the standard library and the project's own `scripts/` helpers;
-- never call `uv`, `pip` or anything that installs or builds dependencies.
+- never call `uv`, `pip` or anything that installs or builds dependencies;
+- parse on Python 3.11 and use only its standard library. The runner's Python
+  is not pinned, so the scripts keep to the oldest version the template
+  supports.
 
 A test, `tests/test_release_scripts_stdlib.py`, fails when a release script
-imports anything else. `new_release.py` runs the same scripts, so they behave
+imports anything else or does not parse on Python 3.11. Ruff formats the
+scripts for Python 3.11. `new_release.py` runs the same scripts, so they behave
 the same in both places.
 
 ## Add your own steps

@@ -2,7 +2,8 @@
 
 The security release workflow runs them with the runner's plain Python while the GitHub App's
 token is present. A script that imports a third-party package would run that package's code
-with the token in reach.
+with the token in reach. That Python is not pinned, so the scripts also parse on 3.11, the
+oldest Python the template supports.
 """
 
 from __future__ import annotations
@@ -43,3 +44,25 @@ def test_release_scripts_use_only_the_standard_library() -> None:
         path.name: sorted(non_stdlib_imports(path.read_text("utf-8"), siblings)) for path in scripts
     }
     assert {name: mods for name, mods in offenders.items() if mods} == {}
+
+
+def too_new_for_3_11(release: Path) -> dict[str, str]:
+    """Return each script in ``release`` that Python 3.11 cannot parse, with the reason."""
+    found: dict[str, str] = {}
+    for script in sorted(release.glob("*.py")) if release.is_dir() else []:
+        try:
+            ast.parse(script.read_text("utf-8"), feature_version=(3, 11))
+        except SyntaxError as error:
+            found[script.name] = f"line {error.lineno}: {error.msg}"
+    return found
+
+
+def test_too_new_for_3_11(tmp_path: Path) -> None:
+    (tmp_path / "build.py").write_text("x: int = 1\n", encoding="utf-8")
+    (tmp_path / "post_tag.py").write_text("type Version = str\n", encoding="utf-8")
+    assert list(too_new_for_3_11(tmp_path)) == ["post_tag.py"]
+    assert too_new_for_3_11(tmp_path / "missing") == {}
+
+
+def test_release_scripts_parse_on_python_3_11() -> None:
+    assert too_new_for_3_11(RELEASE) == {}

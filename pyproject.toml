@@ -150,6 +150,16 @@ data_file = ".coverage-data/.coverage"
 [tool.ruff]
 line-length = 100
 # No target-version: ruff takes it from requires-python.
+# <template-only feature="security_automerge">
+
+# The security workflow runs these on the runner's own python3, which is not
+# pinned: they keep to 3.11, the oldest Python the template supports.
+[tool.ruff.per-file-target-version]
+"scripts/security_release.py" = "py311"
+# </template-only>
+# <template-only feature="security_autorelease">
+"scripts/release/*.py" = "py311"
+# </template-only>
 
 [tool.ruff.lint]
 # E/W = pycodestyle, D = pydocstyle, F = pyflakes, I = isort, B = bugbear,
