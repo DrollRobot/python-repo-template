@@ -46,9 +46,10 @@ feeds several spellings; may place it in surrounding text (``format``), which
 may hold other keys' values too (``"{github_user}/{}"``); may map
 named values to fixed text (``aliases``); may be ``required``, so ``new``
 never falls back to the template's own literal; and may be limited to some
-files (``files``), outside which its literal is left as written. A marker is
-a line holding nothing but the tag and the file's comment syntax, e.g.
-``# <template-only>`` or ``<!-- </template-only> -->``.
+files (``files``), outside which its literal is left as written: ``validate``
+fails on the literal there, unless the text around it is listed in ``exempt``.
+A marker is a line holding nothing but the tag and the file's comment syntax,
+e.g. ``# <template-only>`` or ``<!-- </template-only> -->``.
 
 A file can land at a different path in a child than it has in the template:
 ``[paths]`` maps a template directory prefix to a child one, so the template
@@ -503,6 +504,33 @@ def apply_markers(
     return "\n".join(out), seen
 
 
+def shippable_lines(text: str) -> list[tuple[int, str]]:
+    """Return the lines of a template file that reach at least one project.
+
+    Marker lines reach no project, and neither do the lines of an untagged
+    ``<template-only>`` block. A tagged block reaches the projects whose features
+    or values match, so its lines are kept. Balance is not checked here:
+    :func:`apply_markers` reports it.
+
+    Args:
+        text: File text with LF line endings.
+
+    Returns:
+        ``(line number, line)`` pairs, numbered from 1 as in ``text``.
+    """
+    kept: list[tuple[int, str]] = []
+    in_untagged = False
+    for n, line in enumerate(text.split("\n"), 1):
+        marker = marker_on(line)
+        if marker is None:
+            if not in_untagged:
+                kept.append((n, line))
+            continue
+        kind, tag = marker
+        in_untagged = kind == "open" and tag is None
+    return kept
+
+
 def substitute(text: str, replacements: dict[str, str]) -> str:
     """Replace every token literal in one pass, longest literal first.
 
@@ -696,6 +724,8 @@ class Token:
             one's value goes, as given (format 4).
         files: Globs over template paths, as in ``[base]``: the only files whose
             contents get this literal replaced. Empty means every file (format 7).
+        exempt: Texts outside :attr:`files` that hold the literal but are not the
+            value; ``validate`` accepts the literal inside them (format 7).
     """
 
     key: str
@@ -705,6 +735,7 @@ class Token:
     aliases: dict[str, str] = field(default_factory=dict)
     refs: tuple[str, ...] = ()
     files: tuple[str, ...] = ()
+    exempt: tuple[str, ...] = ()
 
     def applies_in(self, path: str) -> bool:
         """Whether this literal is replaced in the file at template path ``path``.
@@ -1006,7 +1037,9 @@ def _parse_token(literal: str, raw: object, fmt: int, where: str) -> Token:
     if fmt < 3:
         raise ConfigError(f"{where}: [tokens] {literal!r}: tables need manifest_format = 3")
     tw = f"{where}: [tokens] {literal!r}"
-    _reject_unknown(raw, ("key", "transform", "required", "format", "aliases", "files"), tw)
+    _reject_unknown(
+        raw, ("key", "transform", "required", "format", "aliases", "files", "exempt"), tw
+    )
     key, transform, required = raw.get("key"), raw.get("transform"), raw.get("required", False)
     form, aliases = raw.get("format"), raw.get("aliases", {})
     if not literal or not isinstance(key, str) or not _IDENT_RE.match(key):
@@ -1025,33 +1058,56 @@ def _parse_token(literal: str, raw: object, fmt: int, where: str) -> Token:
     )
     if not valid_aliases:
         raise ConfigError(f"{tw}: aliases must be a table of names to strings")
-    files = _parse_token_files(raw, fmt, tw)
-    return Token(key, transform, required, form, dict(aliases), refs, files)
+    files, exempt = _parse_token_limits(literal, raw, fmt, tw)
+    return Token(key, transform, required, form, dict(aliases), refs, files, exempt)
 
 
-def _parse_token_files(raw: dict[str, Any], fmt: int, tw: str) -> tuple[str, ...]:
-    """Parse a token table's ``files`` (format 7): the globs it is limited to.
+def _parse_token_limits(
+    literal: str, raw: dict[str, Any], fmt: int, tw: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Parse a token table's ``files`` and ``exempt`` (format 7).
 
     Args:
+        literal: The token's literal.
         raw: The token's table.
         fmt: The manifest's format.
         tw: Label for error messages, naming the token.
 
     Returns:
-        The globs, or ``()`` when the table has no ``files``.
+        The globs the token is limited to, and its exempt texts; each ``()``
+        when the table lacks the key.
 
     Raises:
-        ConfigError: If ``files`` needs a newer format, or is not a non-empty list
-            of non-empty strings.
+        ConfigError: If either key needs a newer format or is malformed, if
+            ``exempt`` comes without ``files``, or if an exempt text does not
+            hold the literal.
     """
-    if "files" not in raw:
-        return ()
+    files: tuple[str, ...] = ()
+    if "files" in raw:
+        if fmt < 7:
+            raise ConfigError(f"{tw}: files needs manifest_format = 7")
+        value = raw["files"]
+        if (
+            not isinstance(value, list)
+            or not value
+            or not all(isinstance(f, str) and f for f in value)
+        ):
+            raise ConfigError(f"{tw}: files must be a non-empty list of non-empty strings")
+        files = tuple(value)
+    if "exempt" not in raw:
+        return files, ()
     if fmt < 7:
-        raise ConfigError(f"{tw}: files needs manifest_format = 7")
-    files = raw["files"]
-    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
-        raise ConfigError(f"{tw}: files must be a non-empty list of non-empty strings")
-    return tuple(files)
+        raise ConfigError(f"{tw}: exempt needs manifest_format = 7")
+    if not files:
+        # Without files the literal is replaced everywhere: nothing to exempt from.
+        raise ConfigError(f"{tw}: exempt needs files")
+    value = raw["exempt"]
+    if not isinstance(value, list) or not all(isinstance(t, str) and t for t in value):
+        raise ConfigError(f"{tw}: exempt must be a list of non-empty strings")
+    for text in value:
+        if literal not in text:
+            raise ConfigError(f"{tw}: exempt text {text!r} does not hold the literal")
+    return files, tuple(value)
 
 
 def _check_token_refs(tokens: dict[str, Token], where: str) -> None:
@@ -2323,8 +2379,18 @@ def _validate_tags(manifest: Manifest, path: str, tags: set[Condition]) -> list[
     return errors
 
 
-def _validate_tokens(manifest: Manifest, shipped_text: list[str]) -> tuple[list[str], list[str]]:
-    """Check that every token literal is its key's transform and appears somewhere."""
+def _validate_tokens(manifest: Manifest, shipped: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """Check that every token literal is its key's transform and appears somewhere.
+
+    A token limited to some files counts only an appearance in their text.
+
+    Args:
+        manifest: The template's manifest.
+        shipped: Template path -> text, for every shipped text file.
+
+    Returns:
+        (errors, warnings).
+    """
     errors: list[str] = []
     warnings: list[str] = []
     try:
@@ -2344,8 +2410,74 @@ def _validate_tokens(manifest: Manifest, shipped_text: list[str]) -> tuple[list[
                 f"[tokens] {literal!r}: no aliases {', '.join(missing)}, which other "
                 f"{token.key} tokens declare; a value naming one would be rendered as-is here"
             )
-        if not any(literal in t for t in shipped_text):
+        if token.files:
+            found = any(literal in t for p, t in shipped.items() if token.applies_in(p))
+        else:
+            found = any(literal in t or literal in p for p, t in shipped.items())
+        if not found:
             warnings.append(f"[tokens] {literal!r} appears in no shipped file or path")
+    return errors, warnings
+
+
+def _validate_limited_tokens(
+    manifest: Manifest, shipped: Mapping[str, str]
+) -> tuple[list[str], list[str]]:
+    """Check that a limited token's literal appears outside its files only in known text.
+
+    A token with ``files`` is replaced only in those files. Elsewhere, a bare
+    occurrence of its literal is text no token claims: the value written where
+    the token does not reach, or other text that holds the literal, such as a
+    dependency's version floor. Each occurrence must be part of another token's
+    literal or of one of the token's ``exempt`` texts. Matching is longest first,
+    as in :func:`substitute`. Only lines that reach a project count
+    (:func:`shippable_lines`).
+
+    Args:
+        manifest: The template's manifest.
+        shipped: Template path -> text, for every shipped text file.
+
+    Returns:
+        (errors, warnings). An error names each bare occurrence by file and line.
+        A warning names each exempt text and each ``files`` glob that matches
+        nothing shipped.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    for literal, token in manifest.tokens.items():
+        if not token.files:
+            continue
+        used: set[str] = set()
+        for path, text in shipped.items():
+            if token.applies_in(path):
+                continue
+            others = {
+                other
+                for other, t in manifest.tokens.items()
+                if other != literal and t.applies_in(path)
+            }
+            alternatives = sorted({literal, *token.exempt, *others}, key=len, reverse=True)
+            pattern = re.compile("|".join(re.escape(a) for a in alternatives))
+            for n, line in shippable_lines(text):
+                for match in pattern.finditer(line):
+                    if match[0] == literal:
+                        errors.append(
+                            f"{path}:{n}: {literal!r} is replaced only in "
+                            f"{', '.join(token.files)}; if this is the {token.key} value, "
+                            "write it in a form another token covers, else add the text "
+                            "around it to the token's exempt list"
+                        )
+                    elif match[0] in token.exempt:
+                        used.add(match[0])
+        warnings += [
+            f"[tokens] {literal!r}: exempt text {text!r} appears in no shipped file"
+            for text in token.exempt
+            if text not in used
+        ]
+        warnings += [
+            f"[tokens] {literal!r}: files pattern {glob!r} matches no shipped file"
+            for glob in token.files
+            if not any(glob_to_regex(glob).match(path) for path in shipped)
+        ]
     return errors, warnings
 
 
@@ -2369,7 +2501,7 @@ def cmd_validate(_args: argparse.Namespace, root: Path) -> int:
         f"{rule.where} matches no tracked file" for rule in manifest.rules if rule not in used
     ]
 
-    shipped_text: list[str] = []
+    texts: dict[str, str] = {}
     for path, cl in sorted(classified.items()):
         if cl.kind == "exclude":
             continue
@@ -2383,7 +2515,7 @@ def cmd_validate(_args: argparse.Namespace, root: Path) -> int:
         except UnicodeDecodeError:
             errors.append(f"{path}: not UTF-8")
             continue
-        shipped_text.append(text + "\n" + path)
+        texts[path] = text
         try:
             _, tags = apply_markers(text, None, None, where=path)
         except ConfigError as e:
@@ -2399,9 +2531,10 @@ def cmd_validate(_args: argparse.Namespace, root: Path) -> int:
         for prefix in manifest.paths
         if not any(path.startswith(prefix) for path in shipped)
     ]
-    token_errors, token_warnings = _validate_tokens(manifest, shipped_text)
-    errors += token_errors
-    warnings += token_warnings
+    for check in (_validate_tokens, _validate_limited_tokens):
+        token_errors, token_warnings = check(manifest, texts)
+        errors += token_errors
+        warnings += token_warnings
 
     if errors:
         raise ConfigError("\n".join(errors))

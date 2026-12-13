@@ -1978,6 +1978,7 @@ LIMITED_TOKENS = """\
 key = "python"
 aliases = { all-supported = "3.11" }
 files = [".python-version"]
+exempt = ['"idna>=3.14"']
 
 [tokens."==3.14.*"]
 key = "python"
@@ -2113,6 +2114,104 @@ def test_limited_token_update_restores_what_an_unlimited_token_rewrote(
     assert 'python_version = "3.12"' in text
     assert "<<<<<<<" not in text
     assert fx.read(".python-version") == "3.12\n"
+
+
+@pytest.mark.unit
+def test_limited_token_exempt_is_parsed() -> None:
+    manifest = ts.parse_manifest(MANIFEST_LIMITED, Path("."), where="t")
+    assert manifest.tokens["3.14"].exempt == ('"idna>=3.14"',)
+    assert manifest.tokens["==3.14.*"].exempt == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("fmt", "lines", "message"),
+    [
+        (6, "exempt = ['x 3.14']", "exempt needs manifest_format = 7"),
+        (7, "exempt = ['x 3.14']", "exempt needs files"),
+        (
+            7,
+            'files = [".python-version"]\nexempt = "x 3.14"',
+            "exempt must be a list of non-empty strings",
+        ),
+        # After a Python bump renames the token, an exempt text still on the old
+        # version is stale: it no longer holds the literal.
+        (
+            7,
+            'files = [".python-version"]\nexempt = [\'"idna>=3.13"\']',
+            "exempt text '\"idna>=3.13\"' does not hold the literal",
+        ),
+    ],
+)
+def test_limited_token_exempt_rejects_mistakes(fmt: int, lines: str, message: str) -> None:
+    text = f'manifest_format = {fmt}\n[tokens."3.14"]\nkey = "python"\n{lines}\n'
+    with pytest.raises(ts.ConfigError, match=re.escape(message)):
+        ts.parse_manifest(text, Path("."), where="t")
+
+
+@pytest.mark.unit
+def test_shippable_lines() -> None:
+    text = (
+        "a\n# <template-only>\nb\n# </template-only>\n"
+        '# <template-only feature="x">\nc\n# </template-only>\nd'
+    )
+    assert ts.shippable_lines(text) == [(1, "a"), (6, "c"), (8, "d")]
+
+
+@pytest.mark.integration
+def test_limited_token_validate_ok(fxl: Fixture) -> None:
+    code, out, err = fxl.validate()
+    assert code == 0, err
+    assert "warning:" not in out
+
+
+@pytest.mark.integration
+def test_limited_token_validate_rejects_a_stray_literal(fxl: Fixture) -> None:
+    stray = PYPROJECT_LIMITED.replace(
+        '    "idna>=3.14",\n', '    "idna>=3.14",\n    "foo>=3.14",\n'
+    )
+    fxl.edit_template("pyproject.toml", stray)
+    assert_rejected(fxl, "pyproject.toml:5: '3.14' is replaced only in .python-version")
+
+
+@pytest.mark.integration
+def test_limited_token_validate_skips_text_no_project_gets(fxl: Fixture) -> None:
+    # A value marker holds the literal, and so does an untagged block: no project
+    # gets either line.
+    fxl.edit_template(
+        "pyproject.toml",
+        PYPROJECT_LIMITED
+        + '\n# <template-only python="3.14|all-supported">\n[tool.build]\n# </template-only>\n'
+        "# <template-only>\n# moved to 3.14\n# </template-only>\n",
+    )
+    code, _out, err = fxl.validate()
+    assert code == 0, err
+
+
+@pytest.mark.integration
+def test_limited_token_validate_rejects_a_literal_in_a_feature_block(fxl: Fixture) -> None:
+    # A feature block reaches the projects that keep the feature.
+    write(fxl.template, "template.toml", MANIFEST_LIMITED + '\n[features.x]\ndescription = "x"\n')
+    write(
+        fxl.template,
+        "pyproject.toml",
+        PYPROJECT_LIMITED + '# <template-only feature="x">\n# needs 3.14\n# </template-only>\n',
+    )
+    fxl.template_commit("feature block")
+    assert_rejected(fxl, "pyproject.toml:10: '3.14' is replaced only in .python-version")
+
+
+@pytest.mark.integration
+def test_limited_token_validate_warns_about_unused_entries(fxl: Fixture) -> None:
+    fxl.set_manifest(
+        MANIFEST_LIMITED.replace(
+            'files = [".python-version"]', 'files = [".python-version", "missing/*"]'
+        ).replace("exempt = ['\"idna>=3.14\"']", "exempt = ['\"idna>=3.14\"', 'gone 3.14']")
+    )
+    code, out, err = fxl.validate()
+    assert code == 0, err
+    assert "[tokens] '3.14': exempt text 'gone 3.14' appears in no shipped file" in out
+    assert "[tokens] '3.14': files pattern 'missing/*' matches no shipped file" in out
 
 
 # ---------------------------------------------------------------------------

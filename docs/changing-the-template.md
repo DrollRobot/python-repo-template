@@ -73,6 +73,17 @@ files = [".python-version"]
 literal is left as written, and it never renames a path. Write the value there
 in a longer form that has its own token, such as `python_version = "3.15"`.
 
+`validate` fails on the bare literal anywhere outside `files`, unless the text
+around it is in the token's `exempt` list. Marker lines and untagged blocks do
+not count, because no project gets them. When `validate` reports one, decide
+what the text means. If it is the project's value, give it a longer token. If
+it is not, such as a dependency's version floor, add the text around it to
+`exempt`:
+
+```toml
+exempt = ['"idna>=3.15"']
+```
+
 ## Moving to a new Python release
 
 When Python ships a release (in October, when the oldest version also reaches
