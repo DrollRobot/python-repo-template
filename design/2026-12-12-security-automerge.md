@@ -160,7 +160,8 @@ A managed script in the project, `scripts/github_settings.py`. It makes the
 GitHub repo match what the feature needs, using the maintainer's own `gh` login:
 
 1. Dependency graph, Dependabot alerts and Dependabot security updates: on.
-2. Squash merges and merge commits: both allowed.
+2. Squash merges and merge commits: both allowed. Issues: on, since the
+   failure notices are issues.
 3. The App: if the variable or the secret is missing, it registers a new App
    from a manifest (user or organization, whichever owns the repo), with the
    permissions above and the webhook turned off. It writes the private key

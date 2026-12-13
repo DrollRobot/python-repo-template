@@ -6,7 +6,8 @@ Run it with your own ``gh`` login, from the project's git checkout:
 
 What it does, and prints one line for each change it makes:
     1. Turns on Dependabot alerts and Dependabot security updates.
-    2. Allows squash merges and merge commits.
+    2. Allows squash merges and merge commits, and turns on Issues, where the workflow's
+       failure notices go.
     3. Offers to register the GitHub App the release workflow signs in as, when the repo has
        none. It asks first, and only in a terminal. You click "Create" on one GitHub page and
        install the App on a second one. The App's private key goes straight into a repo
@@ -16,7 +17,9 @@ What it does, and prints one line for each change it makes:
        GitHub Free have no rulesets, so it skips them and says so.
 
 It exits 0 when done. It exits 1 with an ERROR line on stderr when it cannot finish: ``gh``
-missing or logged out, the repo not on GitHub yet, or a login without admin rights.
+missing or logged out, the repo not on GitHub yet, a login without admin rights, or the GitHub
+App missing and not registered in this run. It warns, and still exits 0, when the App is
+registered but no longer installed on the repo.
 
 Standard library only.
 """
@@ -53,6 +56,7 @@ RULESET_PREFIX = "security-automerge"
 PAGE_SIZE = 100
 
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
+_MANIFEST_CODE = re.compile(r"[A-Za-z0-9]+")
 _GITHUB_REMOTE = re.compile(
     r"^(?:git@github\.com:|(?:https?|ssh|git)://(?:[^@/]+@)?github\.com(?::\d+)?/)"
     r"(?P<owner>[^/\s]+)/(?P<name>[^/\s]+?)(?:\.git)?/?$"
@@ -143,7 +147,9 @@ class Gh:
 
 
 def find_gh() -> Gh:
-    """Find ``gh`` and check that it is logged in.
+    """Find ``gh`` and check that it is logged in to github.com.
+
+    Only github.com is asked about, so a logged-out login on another host does not matter.
 
     Returns:
         A ready ``Gh``.
@@ -157,7 +163,10 @@ def find_gh() -> Gh:
             "gh is not installed. Install the GitHub CLI from https://cli.github.com"
         )
     proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
-        [exe, "auth", "status"], capture_output=True, text=True, check=False
+        [exe, "auth", "status", "--hostname", "github.com"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if proc.returncode != 0:
         raise SettingsError("gh is not logged in: run 'gh auth login' first")
@@ -335,6 +344,26 @@ def ensure_merge_methods(gh: Gh, repo: Repo) -> list[str]:
     return ["allowed squash merges and merge commits"]
 
 
+def ensure_issues(gh: Gh, repo: Repo) -> list[str]:
+    """Turn on Issues: the workflow reports a failed run in an issue.
+
+    With Issues off, GitHub refuses the issue and the failure goes unnoticed, since GitHub
+    mails a failed run only to the account that started it: the App or Dependabot.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        One line for each change made.
+    """
+    data = gh.api("GET", f"/repos/{repo.full_name}") or {}
+    if data.get("has_issues"):
+        return []
+    gh.api("PATCH", f"/repos/{repo.full_name}", {"has_issues": True})
+    return ["turned on Issues, where failure notices go"]
+
+
 def _pages(gh: Gh, path: str, key: str | None = None) -> list[Any]:
     """Read every page of a list endpoint.
 
@@ -501,7 +530,7 @@ def receive_code(
     Serves ``127.0.0.1`` only, on a free port. The page it serves posts the manifest to
     ``post_url``; GitHub then redirects the browser to ``/done`` on this server. The
     manifest's ``redirect_url`` is replaced with that address. A request whose ``state`` is
-    wrong is refused.
+    wrong, or whose ``Host`` header names anything but this address, is refused.
 
     Args:
         open_page: Opens a URL in the browser.
@@ -518,11 +547,19 @@ def receive_code(
     state = secrets.token_urlsafe(16)
     result: dict[str, str] = {}
     pages: dict[str, str] = {}
+    # The Host header a request for this server carries, set once the port is known.
+    own: dict[str, str] = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         """Answers the two requests this exchange needs."""
 
         def _send(self, status: int, text: str) -> None:
+            """Answer with an HTML page.
+
+            Args:
+                status: The HTTP status.
+                text: The page.
+            """
             data = text.encode()
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -531,6 +568,14 @@ def receive_code(
             self.wfile.write(data)
 
         def do_GET(self) -> None:
+            """Serve the start page, or take the code GitHub sends back to ``/done``.
+
+            Only a request for this server's own address is answered. A web page that
+            points its own domain name at 127.0.0.1 sends that name instead, and is refused.
+            """
+            if self.headers.get("Host") != own["host"]:
+                self._send(400, "<p>Bad request.</p>")
+                return
             parsed = urllib.parse.urlsplit(self.path)
             query = urllib.parse.parse_qs(parsed.query)
             if parsed.path == "/":
@@ -554,6 +599,7 @@ def receive_code(
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     try:
         port = server.server_address[1]
+        own["host"] = f"127.0.0.1:{port}"
         sent = {**manifest, "redirect_url": f"http://127.0.0.1:{port}/done"}
         action = html.escape(f"{post_url}?state={state}", quote=True)
         data = html.escape(json.dumps(sent), quote=True)
@@ -634,6 +680,9 @@ def create_app(
         post_url = "https://github.com/settings/apps/new"
     manifest = app_manifest(repo, "http://127.0.0.1/done", name)
     code = receive_code(open_page, post_url, manifest, timeout)
+    # The code goes into an API path that gh calls with the maintainer's admin login.
+    if _MANIFEST_CODE.fullmatch(code) is None:
+        raise SettingsError("GitHub sent back a code that is not understood; run this again")
     reply = gh.api("POST", f"/app-manifests/{code}/conversions")
     try:
         app = AppInfo(int(reply["id"]), str(reply["slug"]), str(reply["client_id"]))
@@ -857,6 +906,36 @@ def _release_app_id(gh: Gh, repo: Repo) -> tuple[int | None, str | None]:
     return None, f"App id unknown, 'tag create' ruleset skipped: {reason}"
 
 
+def app_not_installed(gh: Gh, repo: Repo) -> str | None:
+    """A warning when the App is registered but not installed on the repo.
+
+    That happens when the App is uninstalled or deleted while its variable and secret stay.
+    The check is best-effort: the installations list needs token scopes that ``gh``'s
+    default login may lack, and a refused list gives no warning.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        The warning, or None when the App is installed, not registered, or the list is
+        refused.
+    """
+    client_id = _variable(gh, repo, CLIENT_ID_VAR)
+    if not client_id:
+        return None
+    try:
+        if find_app(gh, repo, client_id) is not None:
+            return None
+    except GhError:
+        return None
+    return (
+        f"the GitHub App ({CLIENT_ID_VAR}) is not installed on {repo.full_name}. Install it "
+        "again from its page under your GitHub developer settings, or delete the "
+        f"{CLIENT_ID_VAR} variable and run this again to register a new App"
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the script.
 
@@ -874,6 +953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo = read_repo(gh, resolve_repo(Path.cwd()))
         lines = ensure_security_updates(gh, repo)
         lines += ensure_merge_methods(gh, repo)
+        lines += ensure_issues(gh, repo)
         problem = None
         missing = app_missing(gh, repo)
         if missing:
@@ -886,6 +966,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "run 'uv run scripts/github_settings.py' in a terminal"
                 )
         app_id, warning = _release_app_id(gh, repo)
+        if warning is None and not missing:
+            warning = app_not_installed(gh, repo)
         lines += ensure_rulesets(gh, repo, app_id)
     except SettingsError as err:
         print(f"ERROR: GitHub settings not applied: {err}", file=sys.stderr)

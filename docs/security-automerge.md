@@ -114,8 +114,9 @@ open.
    ```
 
    It turns on Dependabot alerts and security updates, allows squash merges and
-   merge commits, and on public repos creates the rulesets it owns, or updates
-   them when they differ from what it sets. It prints one line for each change.
+   merge commits, and turns on Issues, where failure notices go. On public repos
+   it creates the rulesets it owns, or updates them when they differ from what
+   it sets. It prints one line for each change.
    Private repos on GitHub Free have no rulesets, so it skips them and says so.
 
 4. If the repo has no GitHub App yet, the script offers to register one. It

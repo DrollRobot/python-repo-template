@@ -1,7 +1,8 @@
-"""Unit tests for scripts/github_settings.py.
+"""Tests for scripts/github_settings.py.
 
 GitHub is replaced by a fake that records every call and answers from a table. Nothing runs
-``gh`` and nothing reaches the network.
+``gh`` and nothing reaches the network. The ``receive_code`` tests are integration tests: they
+run its server on 127.0.0.1 and play the browser's and GitHub's part over real HTTP.
 """
 
 from __future__ import annotations
@@ -168,6 +169,21 @@ def test_find_gh_ready(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.unit
+def test_find_gh_asks_only_about_github_com(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A logged-out login on another host must not stop the script.
+    seen: list[list[str]] = []
+    monkeypatch.setattr(gs.shutil, "which", lambda name: "/bin/gh")
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 0, "ok", "")
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    gs.find_gh()
+    assert seen == [["/bin/gh", "auth", "status", "--hostname", "github.com"]]
+
+
+@pytest.mark.unit
 def test_gh_api_sends_body_and_parses_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
@@ -331,6 +347,20 @@ def test_ensure_merge_methods_allows_squash_and_merge_commits() -> None:
 
 
 @pytest.mark.unit
+def test_ensure_issues_turns_issues_on() -> None:
+    gh = FakeGh({("GET", "/repos/o/r"): {"has_issues": False}})
+    assert gs.ensure_issues(gh, a_repo()) == ["turned on Issues, where failure notices go"]
+    assert gh.body_of("PATCH", "/repos/o/r") == {"has_issues": True}
+
+
+@pytest.mark.unit
+def test_ensure_issues_changes_nothing_when_on() -> None:
+    gh = FakeGh({("GET", "/repos/o/r"): {"has_issues": True}})
+    assert gs.ensure_issues(gh, a_repo()) == []
+    assert gh.count("PATCH", "/repos/o/r") == 0
+
+
+@pytest.mark.unit
 def test_ensure_merge_methods_changes_nothing_when_allowed() -> None:
     gh = FakeGh({("GET", "/repos/o/r"): {"allow_squash_merge": True, "allow_merge_commit": True}})
     assert gs.ensure_merge_methods(gh, a_repo()) == []
@@ -491,11 +521,13 @@ def test_main_prints_each_change(
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: ["turned on alerts"])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: ["turned on Issues"])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: ["created ruleset x"])
     assert gs.main([]) == 0
     out = capsys.readouterr().out
     assert "turned on alerts" in out
+    assert "turned on Issues" in out
     assert "created ruleset x" in out
 
 
@@ -508,6 +540,7 @@ def test_main_says_when_nothing_changed(
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: [])
     assert gs.main([]) == 0
@@ -666,7 +699,7 @@ def test_find_app_falls_back_to_the_stored_app_id_without_a_client_id() -> None:
     assert gs.find_app(none_stored, a_repo(), "Iv1") is None
 
 
-def _fetch(url: str) -> tuple[int, str]:
+def _fetch(url: str | urllib.request.Request) -> tuple[int, str]:
     """GET a URL; return the status and body, also for error statuses."""
     try:
         with urllib.request.urlopen(url, timeout=5) as reply:  # noqa: S310
@@ -731,6 +764,44 @@ def test_receive_code_ignores_a_wrong_state() -> None:
     for thread in seen["threads"]:
         thread.join()
     assert seen["status"] == 404
+
+
+def _host_check(seen: dict[str, Any]) -> Callable[[str], None]:
+    """An ``open_page`` that sends the right state, but under another ``Host`` name.
+
+    That is what a web page does when it points its own domain name at 127.0.0.1.
+    """
+
+    def play(url: str) -> None:
+        port = urllib.parse.urlsplit(url).port
+        other = urllib.request.Request(  # noqa: S310  (the test server's own http URL)
+            url, headers={"Host": f"attacker.example:{port}"}
+        )
+        seen["start_status"], seen["start_page"] = _fetch(other)
+        _, page = _fetch(url)
+        action = html.unescape(re.search(r'action="([^"]*)"', page).group(1))  # type: ignore[union-attr]
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(action).query)["state"][0]
+        done = f"http://127.0.0.1:{port}/done?code=THECODE&state={state}"
+        seen["status"], _ = _fetch(urllib.request.Request(done, headers={"Host": "localhost"}))
+
+    def open_page(url: str) -> None:
+        thread = threading.Thread(target=play, args=(url,))
+        seen.setdefault("threads", []).append(thread)
+        thread.start()
+
+    return open_page
+
+
+@pytest.mark.integration
+def test_receive_code_answers_only_its_own_host_name() -> None:
+    seen: dict[str, Any] = {}
+    with pytest.raises(gs.SettingsError, match="timed out"):
+        gs.receive_code(_host_check(seen), "https://github.com/x", {"name": "n"}, 2)
+    for thread in seen["threads"]:
+        thread.join()
+    assert seen["start_status"] == 400
+    assert "manifest" not in seen["start_page"]
+    assert seen["status"] == 400
 
 
 @pytest.mark.integration
@@ -823,6 +894,19 @@ def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
             assert secret not in text
 
 
+@pytest.mark.parametrize("code", ["abc/../../user", "abc?x=1", "", "abc def", "ab%2F"])
+@pytest.mark.unit
+def test_create_app_refuses_a_code_that_is_not_letters_and_digits(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # The code goes into an API path that gh calls with the maintainer's admin login.
+    monkeypatch.setattr(gs, "receive_code", lambda *args: code)
+    gh = FakeGh()
+    with pytest.raises(gs.SettingsError, match="code"):
+        gs.create_app(gh, a_repo(), open_page=lambda url: None, ask=lambda prompt: "")
+    assert gh.calls == []
+
+
 @pytest.mark.unit
 def test_create_app_errors_never_echo_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
     gh = FakeGh()
@@ -861,6 +945,7 @@ def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) 
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: ["turned on alerts"])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: missing)
     monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: ["created ruleset x"])
     monkeypatch.setattr(gs, "create_app", lambda gh, repo: created.append(repo))
@@ -936,6 +1021,47 @@ def test_main_warns_and_exits_0_when_the_installations_list_is_refused(
     assert seen == [None]
     assert "turned on alerts" in shown.out
     assert "App id unknown, 'tag create' ruleset skipped" in shown.err
+
+
+CLIENT_ID = ("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID")
+APP_ID = ("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID")
+
+
+@pytest.mark.unit
+def test_main_warns_when_the_app_is_registered_but_not_installed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The App was uninstalled or deleted; its variable and secret are still there.
+    gh = FakeGh({CLIENT_ID: {"value": "Iv1"}, APP_ID: {"value": "7"}, INSTALLATIONS: {}})
+    _main_setup(monkeypatch, False, [])
+    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    assert gs.main([]) == 0
+    err = capsys.readouterr().err
+    assert err.startswith("WARNING: the GitHub App (RELEASE_APP_CLIENT_ID) is not installed on o/r")
+    assert "delete the RELEASE_APP_CLIENT_ID variable" in err
+
+
+@pytest.mark.unit
+def test_main_says_nothing_about_an_installed_app(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh({CLIENT_ID: {"value": "Iv1"}, APP_ID: {"value": "7"}, INSTALLATIONS: INSTALLED})
+    _main_setup(monkeypatch, False, [])
+    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    assert gs.main([]) == 0
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.unit
+def test_main_install_check_is_best_effort(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The list needs token scopes that gh's login may lack: no warning, no failure.
+    gh = FakeGh({CLIENT_ID: {"value": "Iv1"}, APP_ID: {"value": "7"}}, {INSTALLATIONS: 403})
+    _main_setup(monkeypatch, False, [])
+    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    assert gs.main([]) == 0
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.unit
