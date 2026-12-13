@@ -10,6 +10,7 @@ import copy
 import dataclasses
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -467,11 +468,19 @@ def merged_dependabot_pr(number: int = 7) -> dict[str, Any]:
     }
 
 
+# GitHub's lists of pull requests (``/pulls?...`` and ``/commits/{sha}/pulls``) lack these.
+_PULL_LIST = re.compile(r"/pulls(\?|$)")
+_PR_DETAIL = frozenset(
+    {"commits", "changed_files", "additions", "deletions", "mergeable", "merged", "comments"}
+)
+
+
 class FakeGh:
     """Answers the calls the script makes from a table of paths.
 
     A route is keyed by ``"METHOD path"`` or by the path alone. Its value is the
-    reply, an exception to raise, or a function of the request body.
+    reply, an exception to raise, or a function of the request body. A list of
+    pull requests comes back in the list's shape, without ``_PR_DETAIL``.
     """
 
     def __init__(self) -> None:
@@ -499,7 +508,11 @@ class FakeGh:
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
         self.calls.append(f"LIST {path}")
         reply = self.routes[path]
-        return list(reply() if callable(reply) else reply)
+        items = list(reply() if callable(reply) else reply)
+        if _PULL_LIST.search(path):
+            # A list of pull requests leaves out the fields only one pull request's reply has.
+            return [{k: v for k, v in item.items() if k not in _PR_DETAIL} for item in items]
+        return items
 
     def raw(self, path: str) -> str:
         self.calls.append(f"RAW {path}")
@@ -517,11 +530,13 @@ def a_pr(number: int = 7, **changes: Any) -> dict[str, Any]:
     """An open Dependabot pull request into main; top-level keys in ``changes`` replace."""
     pr: dict[str, Any] = {
         "number": number,
+        "state": "open",
         "user": BOT,
         "base": {"ref": "main"},
         "head": {"ref": "dependabot/uv/foo-1.1.0", "sha": f"{number:x}" * 40},
         "draft": False,
         "commits": 1,
+        "changed_files": 2,
         "merged_at": None,
     }
     for key, value in changes.items():
@@ -538,8 +553,9 @@ def serve_pr(
     head_lock: str | None = None,
     touched: tuple[str, ...] = ("pyproject.toml", "uv.lock"),
 ) -> None:
-    """Teach the fake the pull request's commits and its lockfile."""
+    """Teach the fake the pull request itself, its commits and its lockfile."""
     number, sha = pr["number"], pr["head"]["sha"]
+    gh.routes[f"/repos/{REPO}/pulls/{number}"] = copy.deepcopy(dict(pr))
     gh.routes[f"/repos/{REPO}/pulls/{number}/commits"] = [{"sha": sha, "author": BOT}]
     gh.routes[f"/repos/{REPO}/commits/{sha}"] = {"files": [{"filename": n} for n in touched]}
     gh.files[f"/repos/{REPO}/contents/uv.lock?ref={sha}"] = head_lock or a_lock("1.1.0")
@@ -778,10 +794,41 @@ def test_select_on_push_takes_the_oldest_qualifying_pr(main_repo: Path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("event_name", ["push", "workflow_dispatch"])
+def test_select_reads_each_listed_pull_request_in_full(main_repo: Path, event_name: str) -> None:
+    # The list reply has no commit count; only the pull request's own reply has it.
+    gh = FakeGh()
+    gh.routes[f"/repos/{REPO}/commits/{sh(main_repo, 'rev-parse', 'HEAD')}/pulls"] = []
+    first, second = a_pr(5), a_pr(6)
+    gh.routes[OPEN_MAIN] = [first, second]
+    for pr in (first, second):
+        serve_pr(gh, pr)
+    chosen = sr.select(gh, REPO, event_name, {}, main_repo)
+    assert chosen.pr == 5
+    assert f"GET /repos/{REPO}/pulls/5" in gh.calls
+    assert f"GET /repos/{REPO}/pulls/6" in gh.calls
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("now", "reason"), [({"draft": True}, "draft"), ({"state": "closed"}, "not open")]
+)
+def test_select_on_pull_request_target_reads_the_pull_request_again(
+    main_repo: Path, now: dict[str, Any], reason: str
+) -> None:
+    gh, pr = FakeGh(), a_pr()
+    serve_pr(gh, a_pr(**now))
+    chosen = sr.select(gh, REPO, "pull_request_target", {"pull_request": pr}, main_repo)
+    assert chosen.pr is None
+    assert reason in chosen.reason
+
+
+@pytest.mark.unit
 def test_select_on_push_with_nothing_qualifying(main_repo: Path) -> None:
     gh = FakeGh()
     gh.routes[f"/repos/{REPO}/commits/{sh(main_repo, 'rev-parse', 'HEAD')}/pulls"] = []
     gh.routes[OPEN_MAIN] = [a_pr(3, user={"login": "someone"})]
+    serve_pr(gh, gh.routes[OPEN_MAIN][0])
     chosen = sr.select(gh, REPO, "workflow_dispatch", {}, main_repo)
     assert chosen.pr is None
     assert chosen.head_sha is None

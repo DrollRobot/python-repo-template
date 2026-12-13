@@ -882,13 +882,16 @@ def why_not(gh: Gh, repo: str, pr: Mapping[str, Any], git_dir: Path, project: st
     Args:
         gh: GitHub.
         repo: ``owner/name``.
-        pr: The pull request, as GitHub's API shows it.
+        pr: The pull request, as ``GET /repos/{repo}/pulls/{number}`` shows it. A
+            list of pull requests leaves out the commit count this needs.
         git_dir: A checkout of ``main``.
         project: The project's own name as ``uv.lock`` writes it.
 
     Returns:
         None when the pull request qualifies, else the reason.
     """
+    if pr.get("state") != "open":
+        return "it is not open"
     if pr["user"]["login"] != DEPENDABOT:
         return "not opened by Dependabot"
     if pr["base"]["ref"] != _MAIN:
@@ -1075,15 +1078,18 @@ def select(
         tag_version = _tag_version(git_dir, main_sha)
         merge_back = _wants_merge_back(gh, repo, git_dir, main_sha)
     if event_name == "pull_request_target":
-        candidates = [event["pull_request"]]
+        numbers = [int(event["pull_request"]["number"])]
     else:
-        candidates = gh.api_list(
+        listed = gh.api_list(
             f"/repos/{repo}/pulls?base={_MAIN}&state=open&sort=created&direction=asc"
         )
+        numbers = [int(item["number"]) for item in listed]
     waiting: list[str] = []
     stale: list[int] = []
     chosen: Mapping[str, Any] | None = None
-    for pr in candidates:
+    for number in numbers:
+        # A list item lacks the commit count, and the event's copy may be out of date.
+        pr = gh.api("GET", f"/repos/{repo}/pulls/{number}")
         reason = why_not(gh, repo, pr, git_dir, project)
         if reason is not None:
             waiting.append(f"#{pr['number']} waits: {reason}")
