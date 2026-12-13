@@ -2074,19 +2074,22 @@ def _copy_plan_files(plan_dir: Path, pr_dir: Path) -> None:
 
 
 def _changed_paths(pr_dir: Path) -> tuple[list[str], list[str]]:
-    """List what a build changed in a checkout.
+    """List the tracked files a build changed in a checkout.
+
+    Untracked files are left out, as new_release.py does: a file a build leaves
+    behind is not part of the release.
 
     Args:
         pr_dir: A checkout.
 
     Returns:
-        The files to add or change, and the files to delete.
+        The files to change, and the files to delete.
 
     Raises:
         ReleaseError: If a change is under ``.github/``, is not a regular file, or
             is outside the checkout.
     """
-    out = _git(pr_dir, "status", "--porcelain", "-z", "--untracked-files=all").stdout
+    out = _git(pr_dir, "status", "--porcelain", "-z", "--untracked-files=no").stdout
     entries = [entry for entry in out.split("\0") if entry]
     added: list[str] = []
     deleted: list[str] = []

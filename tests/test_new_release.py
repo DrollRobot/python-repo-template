@@ -336,13 +336,13 @@ def test_apply_github_settings_skips_without_the_script(
 def test_apply_github_settings_runs_it_with_uv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The script runs through uv from the repo root."""
+    """The script runs through uv from the repo root, without syncing the project."""
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts" / "github_settings.py").write_text("", encoding="utf-8")
     calls = _stub_settings_run(monkeypatch, 0)
 
     assert cmd.apply_github_settings(tmp_path) is True
-    assert calls == [(["uv", "run", "scripts/github_settings.py"], tmp_path)]
+    assert calls == [(["uv", "run", "--no-project", "scripts/github_settings.py"], tmp_path)]
 
 
 def test_apply_github_settings_warns_and_carries_on(

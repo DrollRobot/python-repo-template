@@ -519,3 +519,12 @@ def test_image_push_never_moves_a_released_version_tag(
     assert pushed_tags(log) == tags
     assert ("image=" in output) is points_jobs
     assert ("show-metadata" in log) is ("security_automerge" in features)
+
+
+@pytest.mark.unit
+def test_the_settings_script_runs_after_a_sync_without_syncing_the_project() -> None:
+    # It is standard library only; a sync could rewrite uv.lock in the middle of an update.
+    steps = ts.load_manifest(ROOT).features["security_automerge"].after_sync
+    assert [step.run for step in steps] == [
+        ("uv", "run", "--no-project", "scripts/github_settings.py")
+    ]

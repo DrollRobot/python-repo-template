@@ -258,7 +258,7 @@ managed = [
     "tests/test_security_release_integration.py",
 ]
 merge = [".github/workflows/security-merge.yml"]
-after_sync = [{ run = ["uv", "run", "scripts/github_settings.py"] }]
+after_sync = [{ run = ["uv", "run", "--no-project", "scripts/github_settings.py"] }]
 
 [features.security_autorelease]
 description = "cut a patch release with each security fix that reaches users"

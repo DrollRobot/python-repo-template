@@ -152,7 +152,8 @@ The repo holds the App's client id as the Actions variable
 `RELEASE_APP_PRIVATE_KEY`. These names differ from the private-dependency App's,
 so that each App holds only the permissions it needs. Workflows mint a
 short-lived token with `actions/create-github-app-token`, pinned to a commit as
-`ci.yml` does. The workflow does nothing while the variable is unset.
+`ci.yml` does. Each job's token asks only for the permissions that job's
+commands need. The workflow does nothing while the variable is unset.
 
 ### Settings script (`security_automerge`)
 

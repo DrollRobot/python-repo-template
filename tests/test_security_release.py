@@ -182,6 +182,56 @@ def test_the_workflow_calls_every_command_through_mains_copy_of_the_script() -> 
     assert {tuple(call[:2]) for call in calls} == {("python3", "main/scripts/security_release.py")}
 
 
+_USES = re.compile(r"^\s*(?:- )?uses: (\S+)(.*)$")
+_PINNED = re.compile(r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+
+
+@pytest.mark.unit
+def test_the_workflow_pins_every_action_to_a_commit() -> None:
+    # A tag can be moved to other code; a commit cannot. The comment names the version.
+    uses = [
+        found.groups()
+        for line in WORKFLOW.read_text(encoding="utf-8").splitlines()
+        if (found := _USES.match(line))
+    ]
+    assert uses
+    loose = [ref for ref, comment in uses if not _PINNED.match(ref) or "# v" not in comment]
+    assert loose == []
+
+
+def _app_token_steps() -> list[dict[str, str]]:
+    """Read each App token step's ``with`` inputs from the workflow."""
+    steps: list[dict[str, str]] = []
+    inputs: dict[str, str] | None = None
+    for line in WORKFLOW.read_text(encoding="utf-8").splitlines():
+        if "uses: actions/create-github-app-token@" in line:
+            inputs = {}
+            steps.append(inputs)
+        elif inputs is not None:
+            key, _, value = line.strip().partition(": ")
+            if line.startswith("          ") and key and not key.startswith("#"):
+                inputs[key] = value
+            elif not line.startswith("        ") or line.strip().startswith("- "):
+                inputs = None
+    return steps
+
+
+@pytest.mark.unit
+def test_each_app_token_asks_only_for_what_its_job_needs() -> None:
+    # Without permission-* inputs the token holds every permission of the App.
+    granted = [
+        {key: value for key, value in step.items() if key.startswith("permission-")}
+        for step in _app_token_steps()
+    ]
+    write = {"permission-contents": "write", "permission-pull-requests": "write"}
+    assert granted == [
+        {**write, "permission-checks": "read"},  # publish
+        write,  # refresh
+        {"permission-contents": "write"},  # tag
+        {**write, "permission-checks": "read"},  # merge-back
+    ]
+
+
 @pytest.mark.unit
 def test_the_workflows_arguments_parse_with_the_scripts_own_parser(
     capsys: pytest.CaptureFixture[str],
@@ -1717,6 +1767,21 @@ def serve_stale(gh: FakeGh, number: int, **changes: Any) -> None:
 
 def an_app_commit(sha: str, message: str, login: str = "my-app[bot]") -> dict[str, Any]:
     return {"sha": sha, "author": {"login": login}, "commit": {"message": message}}
+
+
+@pytest.mark.unit
+def test_changed_paths_takes_tracked_files_only(tmp_path: Path) -> None:
+    # As new_release.py does: a file a build leaves behind is not part of the release.
+    sh(tmp_path, "init", "-q")
+    (tmp_path / "pyproject.toml").write_text("old\n", encoding="utf-8")
+    (tmp_path / "gone.txt").write_text("x\n", encoding="utf-8")
+    sh(tmp_path, "add", "-A")
+    sh(tmp_path, "commit", "-q", "-m", "start")
+    (tmp_path / "pyproject.toml").write_text("new\n", encoding="utf-8")
+    (tmp_path / "gone.txt").unlink()
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "build-output.whl").write_text("x\n", encoding="utf-8")
+    assert sr._changed_paths(tmp_path) == (["pyproject.toml"], ["gone.txt"])
 
 
 @pytest.mark.unit

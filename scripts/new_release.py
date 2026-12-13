@@ -589,7 +589,8 @@ def apply_github_settings(root: Path) -> bool:
     """
     if not (root / SETTINGS_SCRIPT).is_file():
         return True
-    command = ["uv", "run", SETTINGS_SCRIPT.as_posix()]
+    # Standard library only: --no-project never syncs the project or rewrites uv.lock.
+    command = ["uv", "run", "--no-project", SETTINGS_SCRIPT.as_posix()]
     echo(subprocess.list2cmdline(command))
     result = subprocess.run(command, cwd=root)  # noqa: S603  (fixed argv list, no shell)
     if result.returncode != 0:

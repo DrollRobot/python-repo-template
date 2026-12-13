@@ -55,7 +55,9 @@ jobs:
       stale_prs: ${{ steps.select.outputs.stale_prs }}
     steps:
       # A manual run may start on any branch; the code is always main's.
-      - uses: actions/checkout@v7
+      # pin the action to a specific commit. list version commits:
+      # git ls-remote --tags https://github.com/actions/checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -86,7 +88,7 @@ jobs:
     steps:
       # Full history and tags: the script finds the last release tag with
       # git describe, which needs the history back to it.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           fetch-depth: 0
@@ -94,7 +96,7 @@ jobs:
           persist-credentials: false
 
       # The pull request is data: nothing in it runs except what the script does.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.head_sha }}
           fetch-depth: 0
@@ -154,13 +156,13 @@ jobs:
       group: security-merge-publish
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           path: main
           persist-credentials: false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.head_sha }}
           fetch-depth: 0
@@ -175,6 +177,10 @@ jobs:
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Only what this job's commands need.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
 
       # --- project steps: add your own here (for example a cloud sign-in) ---
       # They run with the App's token and before the pre_tag release script. Add
@@ -208,7 +214,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           path: main
@@ -217,7 +223,7 @@ jobs:
       # Every branch, as data: the script undoes a pull request's release commit
       # here (git revert) before it merges main in, and sends the result through
       # the API.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           fetch-depth: 0
@@ -230,6 +236,9 @@ jobs:
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Only what this job's commands need.
+          permission-contents: write
+          permission-pull-requests: write
 
       # --- project steps: add your own here (for example a cloud sign-in) ---
       # --- end of project steps ---
@@ -258,7 +267,7 @@ jobs:
       group: security-merge-tag-${{ needs.select.outputs.tag_version }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           path: main
@@ -266,7 +275,7 @@ jobs:
 
       # The release commit, which is older than main's when an earlier tag was
       # missed. post_tag runs from it.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.tag_sha }}
           path: release
@@ -278,6 +287,8 @@ jobs:
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Only what this job's commands need.
+          permission-contents: write
 
       # --- project steps: add your own here (for example a cloud sign-in) ---
       # They run before the post_tag release script.
@@ -309,7 +320,7 @@ jobs:
       cancel-in-progress: false
     steps:
       # The script that runs, kept apart from the clone it merges in.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           path: main
@@ -317,7 +328,7 @@ jobs:
 
       # Every branch, for origin/develop. The script pushes with its own
       # credential helper, which reads GH_TOKEN.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select.outputs.main_sha }}
           fetch-depth: 0
@@ -330,6 +341,10 @@ jobs:
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # Only what this job's commands need.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
 
       # --- project steps: add your own here (for example a cloud sign-in) ---
       # --- end of project steps ---
@@ -354,7 +369,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: main

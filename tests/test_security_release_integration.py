@@ -797,6 +797,7 @@ def release_world(root: Path, *, build: str) -> tuple[Path, Path, str]:
         uv_lock=_lock(),
         CHANGELOG_md=CHANGELOG,
         old_txt="old\n",
+        dist_txt="stale\n",
     )
     sh(pr_dir, "switch", "-q", "-c", "dependabot/uv/foo")
     head = commit(pr_dir, "bump", uv_lock=_lock(foo="2.0.1"))
@@ -842,7 +843,12 @@ def run_publish(gh: RecordingGh, pr_dir: Path, plan_dir: Path) -> None:
 
 @pytest.mark.integration
 def test_publish_commit_release_sends_one_commit_with_build_output(tmp_path: Path) -> None:
-    build = "import pathlib\npathlib.Path('dist.txt').write_bytes(b'built\\n')\n"
+    # A tracked file the build changes goes in; a file it leaves behind does not.
+    build = (
+        "import pathlib\n"
+        "pathlib.Path('dist.txt').write_bytes(b'built\\n')\n"
+        "pathlib.Path('build.log').write_text('scratch\\n')\n"
+    )
     pr_dir, plan_dir, head = release_world(tmp_path, build=build)
     gh = RecordingGh()
     serve_release(gh, head, pr_dir)
@@ -865,12 +871,7 @@ def test_publish_commit_release_sends_one_commit_with_build_output(tmp_path: Pat
 
 @pytest.mark.integration
 def test_publish_commit_release_refuses_build_changes_under_github(tmp_path: Path) -> None:
-    build = (
-        "import pathlib\n"
-        "p = pathlib.Path('.github/workflows/x.yml')\n"
-        "p.parent.mkdir(parents=True)\n"
-        "p.write_text('on: push\\n')\n"
-    )
+    build = "import pathlib\npathlib.Path('.github/wf.yml').write_text('on: pull_request\\n')\n"
     pr_dir, plan_dir, head = release_world(tmp_path, build=build)
     gh = RecordingGh()
     serve_release(gh, head, pr_dir)

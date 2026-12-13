@@ -174,7 +174,9 @@ for this comment in `.github/workflows/security-merge.yml`:
 
 Steps there run after the token is made. In the `publish` job they run before
 `pre_tag.py`; in the `tag` job, before `post_tag.py`. The workflow is a
-`merge` file, so your steps survive template updates.
+`merge` file, so your steps survive template updates. Each job's token holds
+only the permissions that job's own commands need (its `permission-*` lines);
+a step of yours that uses the token may need one more there.
 
 Example: sign in to Azure so a release script can upload to it. The script
 uses the runner's cloud sign-in, not the App's token. Add the
@@ -190,7 +192,7 @@ permission to that job's `permissions` block, and the step at the marker:
 
       # --- project steps: add your own here (for example a cloud sign-in) ---
       - name: Sign in to Azure
-        uses: azure/login@v2
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
