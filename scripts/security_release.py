@@ -2538,7 +2538,7 @@ def _run_select(args: argparse.Namespace) -> int:
         The exit code.
     """
     event = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
-    chosen = select(find_gh(), args.repo, args.event_name, event, Path(args.git_dir))
+    chosen = select(find_gh(), args.repo, args.event_name, event, args.git_dir)
     write_outputs(chosen.outputs(), os.environ.get("GITHUB_OUTPUT"))
     sys.stdout.write(f"{' '.join(chosen.reason.splitlines())}\n")
     return 0
@@ -2554,9 +2554,9 @@ def _run_prepare(args: argparse.Namespace) -> int:
         The exit code.
     """
     plan = prepare(
-        Path(args.main_dir),
-        Path(args.pr_dir),
-        Path(args.out_dir),
+        args.main_dir,
+        args.pr_dir,
+        args.out_dir,
         pr=args.pr,
         head_sha=args.head_sha,
         main_sha=args.main_sha,
@@ -2583,10 +2583,10 @@ def _run_publish(args: argparse.Namespace) -> int:
     Returns:
         The exit code.
     """
-    plan_dir = Path(args.plan_dir)
+    plan_dir: Path = args.plan_dir
     plan = Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
     try:
-        publish(find_gh(), args.repo, plan, plan_dir, Path(args.pr_dir), args.app_slug)
+        publish(find_gh(), args.repo, plan, plan_dir, args.pr_dir, args.app_slug)
     except Superseded as superseded:
         sys.stdout.write(f"{superseded}\n")
         return 0
@@ -2621,7 +2621,7 @@ def _run_tag(args: argparse.Namespace) -> int:
     Returns:
         The exit code.
     """
-    tag_release(find_gh(), args.repo, Path(args.main_dir), args.version, args.sha)
+    tag_release(find_gh(), args.repo, args.main_dir, args.version, args.sha)
     sys.stdout.write(f"tagged v{args.version}\n")
     return 0
 
@@ -2635,7 +2635,7 @@ def _run_merge_back(args: argparse.Namespace) -> int:
     Returns:
         The exit code.
     """
-    merge_back(find_gh(), args.repo, Path(args.work_dir), args.main_sha, args.app_slug)
+    merge_back(find_gh(), args.repo, args.work_dir, args.main_sha, args.app_slug)
     return 0
 
 
@@ -2669,6 +2669,75 @@ def _truth(text: str) -> bool:
     return text == "true"
 
 
+def _directory(text: str) -> Path:
+    """Read a directory from the command line as an absolute path.
+
+    A release script runs with the checkout as its working directory, where a
+    path relative to the workflow's working directory would point elsewhere.
+
+    Args:
+        text: The argument, such as ``pr``.
+
+    Returns:
+        The absolute path.
+    """
+    return Path(text).resolve()
+
+
+def _parser() -> argparse.ArgumentParser:
+    """Build the command line parser.
+
+    Every directory option becomes an absolute ``Path``.
+
+    Returns:
+        The parser, with one subcommand per step.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    pick = commands.add_parser("select", help="pick the pull request to merge")
+    pick.add_argument("--event-name", required=True)
+    pick.add_argument("--event-path", required=True)
+    pick.add_argument("--repo", required=True, help="OWNER/NAME")
+    pick.add_argument("--git-dir", required=True, type=_directory)
+    pick.set_defaults(run=_run_select)
+    plan = commands.add_parser("prepare", help="decide the release and write the plan")
+    for option in ("--main-dir", "--pr-dir", "--out-dir"):
+        plan.add_argument(option, required=True, type=_directory)
+    for option in ("--head-sha", "--main-sha", "--head-ref"):
+        plan.add_argument(option, required=True)
+    plan.add_argument("--pr", required=True, type=int)
+    plan.add_argument("--repo", required=True, help="OWNER/NAME")
+    for option in ("--main-clean", "--autorelease", "--container"):
+        plan.add_argument(option, required=True, type=_truth, metavar="true|false")
+    plan.set_defaults(run=_run_prepare)
+    pub = commands.add_parser("publish", help="carry out the plan on its pull request")
+    for option in ("--repo", "--app-slug"):
+        pub.add_argument(option, required=True)
+    for option in ("--plan-dir", "--pr-dir"):
+        pub.add_argument(option, required=True, type=_directory)
+    pub.set_defaults(run=_run_publish)
+    stale = commands.add_parser("refresh", help="merge main into stale Dependabot pull requests")
+    stale.add_argument("--repo", required=True, help="OWNER/NAME")
+    stale.add_argument("--app-slug", required=True)
+    stale.add_argument("--prs", default="", help="space-separated pull request numbers")
+    stale.set_defaults(run=_run_refresh)
+    tagging = commands.add_parser("tag", help="tag a release commit on main")
+    for option in ("--repo", "--version", "--sha"):
+        tagging.add_argument(option, required=True)
+    tagging.add_argument("--main-dir", required=True, type=_directory)
+    tagging.set_defaults(run=_run_tag)
+    back = commands.add_parser("merge-back", help="merge main into develop")
+    for option in ("--repo", "--main-sha", "--app-slug"):
+        back.add_argument(option, required=True)
+    back.add_argument("--work-dir", required=True, type=_directory)
+    back.set_defaults(run=_run_merge_back)
+    notice = commands.add_parser("notify", help="report a failed run")
+    for option in ("--repo", "--run-url"):
+        notice.add_argument(option, required=True)
+    notice.set_defaults(run=_run_notify)
+    return parser
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line.
 
@@ -2678,44 +2747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         The exit code: 0 when done, also when nothing qualifies; 1 on an error.
     """
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    pick = commands.add_parser("select", help="pick the pull request to merge")
-    pick.add_argument("--event-name", required=True)
-    pick.add_argument("--event-path", required=True)
-    pick.add_argument("--repo", required=True, help="OWNER/NAME")
-    pick.add_argument("--git-dir", required=True)
-    pick.set_defaults(run=_run_select)
-    plan = commands.add_parser("prepare", help="decide the release and write the plan")
-    for option in ("--main-dir", "--pr-dir", "--out-dir", "--head-sha", "--main-sha", "--head-ref"):
-        plan.add_argument(option, required=True)
-    plan.add_argument("--pr", required=True, type=int)
-    plan.add_argument("--repo", required=True, help="OWNER/NAME")
-    for option in ("--main-clean", "--autorelease", "--container"):
-        plan.add_argument(option, required=True, type=_truth, metavar="true|false")
-    plan.set_defaults(run=_run_prepare)
-    pub = commands.add_parser("publish", help="carry out the plan on its pull request")
-    for option in ("--repo", "--plan-dir", "--pr-dir", "--app-slug"):
-        pub.add_argument(option, required=True)
-    pub.set_defaults(run=_run_publish)
-    stale = commands.add_parser("refresh", help="merge main into stale Dependabot pull requests")
-    stale.add_argument("--repo", required=True, help="OWNER/NAME")
-    stale.add_argument("--app-slug", required=True)
-    stale.add_argument("--prs", default="", help="space-separated pull request numbers")
-    stale.set_defaults(run=_run_refresh)
-    tagging = commands.add_parser("tag", help="tag a release commit on main")
-    for option in ("--repo", "--main-dir", "--version", "--sha"):
-        tagging.add_argument(option, required=True)
-    tagging.set_defaults(run=_run_tag)
-    back = commands.add_parser("merge-back", help="merge main into develop")
-    for option in ("--repo", "--work-dir", "--main-sha", "--app-slug"):
-        back.add_argument(option, required=True)
-    back.set_defaults(run=_run_merge_back)
-    notice = commands.add_parser("notify", help="report a failed run")
-    for option in ("--repo", "--run-url"):
-        notice.add_argument(option, required=True)
-    notice.set_defaults(run=_run_notify)
-    args = parser.parse_args(argv)
+    args = _parser().parse_args(argv)
     try:
         return int(args.run(args))
     except GhError as error:

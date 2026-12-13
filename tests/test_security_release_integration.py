@@ -931,6 +931,84 @@ def test_tag_release_refuses_a_bad_version(tmp_path: Path, version: str) -> None
         sr.tag_release(RecordingGh(), REPO_NAME, tmp_path, version, "d" * 40)
 
 
+# --- the command line, run from a workspace with relative directories, as the workflow does ---
+
+
+@pytest.mark.integration
+def test_publish_command_runs_the_build_script_from_relative_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build = "import pathlib\npathlib.Path('dist.txt').write_bytes(b'built\\n')\n"
+    pr_dir, _plan_dir, head = release_world(tmp_path, build=build)
+    gh = RecordingGh()
+    serve_release(gh, head, pr_dir)
+    monkeypatch.setattr(sr, "find_gh", lambda: gh)
+    monkeypatch.chdir(tmp_path)
+    argv = ["publish", "--repo", REPO_NAME, "--plan-dir", "plan", "--pr-dir", "pr"]
+    assert sr.main([*argv, "--app-slug", APP]) == 0
+    (sent,) = gh.graphql_calls
+    paths = {item["path"] for item in sent["input"]["fileChanges"]["additions"]}
+    assert "dist.txt" in paths
+
+
+@pytest.mark.integration
+def test_tag_command_runs_post_tag_from_a_relative_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    main_dir = tmp_path / "main"
+    script = main_dir / "scripts" / "release" / "post_tag.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import pathlib\npathlib.Path('post_tag.ran').write_text('ok')\n")
+    gh = RecordingGh()
+    gh.routes[f"POST /repos/{REPO_NAME}/git/tags"] = {"sha": "e" * 40}
+    gh.routes[f"POST /repos/{REPO_NAME}/git/refs"] = {}
+    monkeypatch.setattr(sr, "find_gh", lambda: gh)
+    monkeypatch.chdir(tmp_path)
+    argv = ["tag", "--repo", REPO_NAME, "--main-dir", "main", "--version", "1.2.4"]
+    assert sr.main([*argv, "--sha", "d" * 40]) == 0
+    assert (main_dir / "post_tag.ran").read_text(encoding="utf-8") == "ok"
+
+
+@pytest.mark.integration
+def test_prepare_command_reads_relative_directories(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo.update_head(req="foo>=2")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github_output"))
+    monkeypatch.setattr(sr, "uv_audit", fake_audit)
+    monkeypatch.chdir(tmp_path)
+    code = sr.main(
+        [
+            "prepare",
+            "--main-dir", "main",
+            "--pr-dir", "pr",
+            "--out-dir", "out",
+            "--pr", "7",
+            "--head-sha", repo.head(),
+            "--main-sha", repo.main_sha(),
+            "--head-ref", "dependabot/uv/foo-2",
+            "--main-clean", "true",
+            "--autorelease", "true",
+            "--container", "false",
+            "--repo", "o/r",
+        ]
+    )  # fmt: skip
+    assert code == 0
+    assert sr.Plan.from_json((repo.out / "plan.json").read_text(encoding="utf-8")).version
+
+
+@pytest.mark.unit
+def test_command_line_directories_are_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    args = sr._parser().parse_args(
+        ["merge-back", "--repo", REPO_NAME, "--work-dir", "work", "--main-sha", "b" * 40,
+         "--app-slug", APP]
+    )  # fmt: skip
+    assert args.work_dir == (tmp_path / "work").resolve()
+
+
 # --- merge back ---
 
 

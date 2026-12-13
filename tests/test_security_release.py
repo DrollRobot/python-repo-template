@@ -11,6 +11,7 @@ import dataclasses
 import importlib.util
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -119,6 +120,75 @@ AUDIT_JSON = json.dumps(
 @pytest.mark.unit
 def test_script_parses_on_python_3_11() -> None:
     ast.parse(SCRIPT.read_text(encoding="utf-8"), feature_version=(3, 11))
+
+
+# --- the workflow's calls of the script match its command line ---------------------------------
+
+WORKFLOW = SCRIPT.parents[1] / ".github" / "workflows" / "security-merge.yml"
+# What each environment value the workflow passes looks like on the runner.
+WORKFLOW_VALUES = {
+    "GITHUB_EVENT_NAME": "push",
+    "GITHUB_EVENT_PATH": "/home/runner/work/_temp/_github_workflow/event.json",
+    "GITHUB_REPOSITORY": "o/r",
+    "GITHUB_SERVER_URL": "https://github.com",
+    "GITHUB_RUN_ID": "1",
+    "PR": "7",
+    "HEAD_SHA": "a" * 40,
+    "HEAD_REF": "dependabot/uv/foo-1.1.0",
+    "MAIN_SHA": "b" * 40,
+    "MAIN_CLEAN": "true",
+    "AUTORELEASE_ON": "true",
+    "CONTAINER_ON": "false",
+    "APP_SLUG": "my-app",
+    "STALE_PRS": "5 6",
+    "VERSION": "1.2.4",
+}
+_ENV_REFERENCE = re.compile(r"\$\{?(\w+)\}?")
+
+
+def workflow_calls() -> list[list[str]]:
+    """Read every call of the script from the workflow's ``run`` blocks, as argument lists.
+
+    Continued lines (ending in ``\\``) are joined, the line is split as the shell would,
+    and each ``$NAME`` is replaced by its value in ``WORKFLOW_VALUES``.
+    """
+    calls: list[list[str]] = []
+    lines = iter(WORKFLOW.read_text(encoding="utf-8").splitlines())
+    for line in lines:
+        if "scripts/security_release.py" not in line or line.lstrip().startswith("#"):
+            continue
+        command = line.strip()
+        while command.endswith("\\"):
+            command = command[:-1] + " " + next(lines).strip()
+        words = shlex.split(command)
+        calls.append([_ENV_REFERENCE.sub(lambda m: WORKFLOW_VALUES[m.group(1)], w) for w in words])
+    return calls
+
+
+@pytest.mark.unit
+def test_the_workflow_calls_every_command_through_mains_copy_of_the_script() -> None:
+    calls = workflow_calls()
+    assert {call[2] for call in calls} == {
+        "select",
+        "prepare",
+        "publish",
+        "refresh",
+        "tag",
+        "merge-back",
+        "notify",
+    }
+    assert {tuple(call[:2]) for call in calls} == {("python3", "main/scripts/security_release.py")}
+
+
+@pytest.mark.unit
+def test_the_workflows_arguments_parse_with_the_scripts_own_parser(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for call in workflow_calls():
+        try:
+            sr._parser().parse_args(call[2:])
+        except SystemExit:
+            pytest.fail(f"{' '.join(call)}: {capsys.readouterr().err}")
 
 
 @pytest.mark.unit
