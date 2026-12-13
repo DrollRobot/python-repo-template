@@ -529,6 +529,12 @@ def find_release_script(root: Path, name: str) -> Path | None:
     return relative if (root / relative).is_file() else None
 
 
+# <template-only feature="security_autorelease">
+# Release scripts also run in the security merge workflow, under the runner's
+# plain Python with a GitHub App token present. So they use only the standard
+# library and the project's own scripts/ helpers, and never call uv, pip or
+# anything that installs or builds dependencies.
+# </template-only>
 def release_script_command(script: Path, version: str) -> list[str]:
     """Build the command that runs a release script.
 

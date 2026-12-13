@@ -1,0 +1,199 @@
+# Security auto-merge
+
+Two optional features save you the work of patching by hand each time a
+dependency gets a security fix.
+
+- `security_automerge`: a Dependabot security pull request that passes CI is
+  merged into `main` with no human step. The fix is also brought into
+  `develop`.
+- `security_autorelease` (needs `security_automerge`): when the fix reaches the
+  people who use the package, a patch release goes out with the merge. The
+  release is the version bump, the changelog entry, your release scripts and
+  the tag.
+
+A project that never releases can use `security_automerge` on its own. Every
+pull request that qualifies is then merged with no release.
+
+## How it works
+
+Dependabot opens security pull requests against `main`. A workflow
+(`.github/workflows/security-merge.yml`) watches them. It never trusts a pull
+request's files as code: the scripts that run are always `main`'s own.
+
+The workflow merges a pull request only when all of this holds:
+
+- Dependabot opened it.
+- It changes only `pyproject.toml` and `uv.lock`.
+- Every commit on it is Dependabot's or the App's. A commit from a person
+  stops it.
+- Every update in it is a minor or patch update.
+- The `CI summary` job passed on its last commit. The audit workflow is not
+  counted: it fails while any package in `uv.lock` is vulnerable, and that
+  would block two fixes that each clear one of two problems.
+
+These wait for you, and the pull request is left assigned to you:
+
+- Major updates.
+- GitHub Actions updates.
+- Pull requests with a commit from someone other than Dependabot or the App.
+- Draft pull requests.
+
+The workflow comments once on a pull request that waits, with the reason.
+
+### Releases
+
+With `security_autorelease`, a release is needed only when the fix reaches
+users:
+
+- Project with a container job: a package inside the image changes.
+- Any other project: a requirement in `[project]` dependencies changes.
+
+Otherwise the pull request is merged with no release. When a release is needed,
+the workflow adds one commit to the pull request: the new patch version and
+the changelog entry. CI then runs again on exactly what will be released. After
+the merge, the workflow tags the release and runs `scripts/release/post_tag.py`
+if it exists.
+
+If `main` holds a commit since the last tag that did not come from a Dependabot
+pull request, the pull request stays open and the workflow comments once to say
+why. The next manual release clears that.
+
+In a project with a container job, `image.yml` does not publish again on a push
+to `main` when the image for that version already exists. A merge with no
+release leaves the released image alone.
+
+### When main moves
+
+When `main` changes (a manual release, or another security merge), the
+workflow merges `main` into each open security pull request itself and redoes
+the version bump. This is how two fixes in a row get two different versions.
+
+A run can stop quietly: its pull request moved on, or `main` moved, or the
+pull request closed. That is not a failure. The newer run does the work.
+
+### Merge-back into develop
+
+The merge to `main` starts a run that tags the release, runs
+`scripts/release/post_tag.py`, and merges `main` back into `develop` through a
+pull request on a `security-merge-back/...` branch. The pull request merges
+itself once CI passes. If only `CHANGELOG.md` conflicts, the workflow
+resolves it: your unreleased entries stay under `[Unreleased]` and the new
+release section goes below them.
+
+Before a manual release, pull `main` and `develop`. The workflow may have
+released since you last looked, and a merge-back pull request may still be
+open.
+
+## Turn it on
+
+1. Make the project with the features on, or add them to an existing one. See
+   [Staying in sync](staying-in-sync.md).
+2. Push the repo to GitHub.
+3. Run the settings script, from the project's checkout, with your own `gh`
+   login:
+
+   ```bash
+   uv run scripts/github_settings.py
+   ```
+
+   It turns on Dependabot alerts and security updates, allows squash merges and
+   merge commits, and on public repos creates the rulesets it owns. It prints
+   one line for each change. Private repos on GitHub Free have no rulesets, so
+   it skips them and says so.
+
+4. If the repo has no GitHub App yet, the script offers to register one. It
+   asks first, and only in a terminal. Answer `y`. It needs two browser clicks:
+
+   - A page opens with the App's settings filled in. Click "Create".
+   - A second page opens to install the App. Install it on this repo, then
+     press Enter in the terminal.
+
+   The script stores the App's client id as the repo variable
+   `RELEASE_APP_CLIENT_ID` and its private key as the repo secret
+   `RELEASE_APP_PRIVATE_KEY`. The key never touches your disk. The App has no
+   permission to change workflow files.
+
+`new_release.py` runs the settings script on each release, and
+`template_sync.py` runs it after `new` and `update`. If it fails there, it
+prints the error and carries on. Right after `new` the GitHub repo usually does
+not exist yet, so that error is expected.
+
+Nothing runs until two things are true: the workflow file is on `main`, and the
+`RELEASE_APP_CLIENT_ID` variable exists. GitHub runs this kind of workflow from
+`main`. So the first manual release after you turn the features on is the one
+that starts it.
+
+## The release-script rule
+
+The workflow runs your optional scripts in `scripts/release/` (`build.py`,
+`pre_tag.py`, `post_tag.py`) with the runner's plain Python, while the App's
+token is present. So each script must:
+
+- use only the standard library and the project's own `scripts/` helpers;
+- never call `uv`, `pip` or anything that installs or builds dependencies.
+
+A test, `tests/test_release_scripts_stdlib.py`, fails when a release script
+imports anything else. `new_release.py` runs the same scripts, so they behave
+the same in both places.
+
+## Add your own steps
+
+Every job that holds the App's token has a marked place for your own steps. Look
+for this comment in `.github/workflows/security-merge.yml`:
+
+```yaml
+# --- project steps: add your own here (for example a cloud sign-in) ---
+# --- end of project steps ---
+```
+
+Steps there run after the token is made. In the `publish` job they run before
+`pre_tag.py`; in the `tag` job, before `post_tag.py`. The workflow is a
+`merge` file, so your steps survive template updates.
+
+Example: sign in to Azure so a release script can upload to it. Add the
+permission to that job's `permissions` block, and the step at the marker:
+
+```yaml
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      # ... earlier steps ...
+
+      # --- project steps: add your own here (for example a cloud sign-in) ---
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # --- end of project steps ---
+```
+
+Pin the action to a commit, as the other steps do. The cloud side must trust
+this repo's workflow. Do the same in each job whose script needs the sign-in.
+
+## When something fails
+
+A failed run opens an issue titled "Security auto-merge failed". It is assigned
+to the repo owner when the owner is a user. Later failures add a comment to
+the open issue. The comment names the failed run. Open the run and read the
+failed step.
+
+What the common causes mean:
+
+- **The step that makes the App's token failed.** The variable or the secret is
+  missing, or the App is no longer installed on the repo. Run
+  `uv run scripts/github_settings.py` again. It registers or reports what is
+  missing.
+- **A conflict.** Merging `main` into a security pull request hit a conflict
+  the workflow cannot resolve. It comments on the pull request. Resolve it
+  yourself, or close the pull request and let Dependabot open a new one.
+- **CI failed.** The pull request breaks the build or the tests. Fix it on the
+  pull request branch, or close it. Once a person pushes a commit, the
+  workflow no longer merges that pull request. Merge it yourself.
+- **A merge-back conflict outside `CHANGELOG.md`.** `develop` changed the same
+  lines as the release, usually in `uv.lock` or the version. The
+  `security-merge-back/...` pull request stays open. Merge `main` into
+  `develop` yourself and close it.

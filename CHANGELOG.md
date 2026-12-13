@@ -13,6 +13,8 @@ changes (see the [README](README.md)).
 - `ascii_only`: a pre-commit hook runs the non-ASCII check on every commit.
 - pytest runs personal tests in `.local/tests`, kept out of git, along with
   `tests/`.
+- Optional automatic merge of Dependabot security fixes.
+- Optional automatic patch release with each security fix that reaches users.
 
 ### Changed
 

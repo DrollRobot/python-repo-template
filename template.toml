@@ -261,6 +261,7 @@ merge = [".github/workflows/security-merge.yml"]
 description = "cut a patch release with each security fix that reaches users"
 default = false
 requires = ["security_automerge"]
+managed = ["tests/test_release_scripts_stdlib.py"]
 
 # One license, chosen at `new`, or none (no LICENSE file). Each option selects
 # its block of child/LICENSE.
