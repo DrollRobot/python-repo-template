@@ -1743,6 +1743,57 @@ def test_publish_command_exits_zero_when_main_moved(
     assert sr.main([*argv, "--app-slug", "my-app"]) == 1
 
 
+def _cancelled_check(gh: FakeGh, *, moves_head: bool) -> None:
+    """Make the check run end cancelled, and move the pull request's head if asked."""
+
+    def cancelled() -> list[dict[str, Any]]:
+        if moves_head:
+            gh.routes[PR_PATH]["head"] = {**gh.routes[PR_PATH]["head"], "sha": "e" * 40}
+        return [a_run("cancelled")]
+
+    gh.routes[RUNS] = cancelled
+
+
+@pytest.mark.unit
+def test_publish_treats_a_failed_check_on_a_moved_head_as_superseded(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    _cancelled_check(gh, moves_head=True)
+    with pytest.raises(sr.HeadMoved) as raised:
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert isinstance(raised.value, sr.Superseded)
+    assert isinstance(raised.value.__cause__, sr.ReleaseError)
+    assert not any(call.startswith("PUT") for call in gh.calls)
+
+
+@pytest.mark.unit
+def test_publish_keeps_a_failed_check_on_an_unmoved_head_an_error(tmp_path: Path) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    _cancelled_check(gh, moves_head=False)
+    with pytest.raises(sr.ReleaseError, match="cancelled") as raised:
+        sr.publish(gh, REPO, plan, tmp_path, tmp_path, "my-app")
+    assert not isinstance(raised.value, sr.Superseded)
+
+
+@pytest.mark.unit
+def test_publish_command_exits_zero_when_the_head_moved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    _cancelled_check(gh, moves_head=True)
+    (tmp_path / "plan.json").write_text(plan.to_json(), encoding="utf-8")
+    monkeypatch.setattr(sr, "find_gh", lambda: gh)
+    argv = ["publish", "--repo", REPO, "--plan-dir", str(tmp_path), "--pr-dir", str(tmp_path)]
+    assert sr.main([*argv, "--app-slug", "my-app"]) == 0
+    assert "head" in capsys.readouterr().out
+    assert not any(call.startswith("PUT") for call in gh.calls)
+
+
 @pytest.mark.unit
 def test_refresh_records_every_failure_and_names_each() -> None:
     gh = FakeGh()

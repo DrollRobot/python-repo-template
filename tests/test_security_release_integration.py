@@ -1343,7 +1343,8 @@ def test_publish_commit_release_looks_at_the_pull_request_again_before_it_commit
         return {**first, "head": {**first["head"], "sha": "e" * 40}}
 
     gh.routes[f"GET /repos/{REPO_NAME}/pulls/7"] = changing
-    with pytest.raises(sr.ReleaseError):
+    with pytest.raises(sr.HeadMoved if field == "head" else sr.ReleaseError):
         run_publish(gh, pr_dir, plan_dir)
     assert gh.graphql_calls == []
-    assert len(looks) == 2
+    # The start, the look before the commit, and the look that tells a moved head.
+    assert len(looks) == 3

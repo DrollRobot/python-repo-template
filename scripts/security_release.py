@@ -1635,8 +1635,16 @@ class ReleaseError(Exception):
     """A release step refused to go on, or found something wrong."""
 
 
-class MainMoved(ReleaseError):
+class Superseded(ReleaseError):
+    """The plan is out of date, and the run the change started takes over."""
+
+
+class MainMoved(Superseded):
     """``main`` is not where the plan was made, so the push run takes over."""
+
+
+class HeadMoved(Superseded):
+    """The pull request's head is not where the plan was made."""
 
 
 def wait_for_check(
@@ -2111,8 +2119,42 @@ def publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_slu
 
     Raises:
         MainMoved: If ``main`` moved since the plan was made.
+        HeadMoved: If a step failed and the pull request's head is no longer the
+            plan's; the push that moved it starts a new run.
         ReleaseError: If the pull request is not the one the plan was made for, a
             commit fails the check, a merge conflicts, or a release script fails.
+    """
+    try:
+        _publish(gh, repo, plan, plan_dir, pr_dir, app_slug)
+    except Superseded:
+        raise
+    except ReleaseError as error:
+        try:
+            head = (gh.api("GET", f"/repos/{repo}/pulls/{plan.pr}").get("head") or {}).get("sha")
+        except GhError:
+            raise error from None
+        if head != plan.head_sha:
+            raise HeadMoved(
+                f"The head of #{plan.pr} moved to {head} since the plan was made at "
+                f"{plan.head_sha}; the run that the push starts will redo the release"
+            ) from error
+        raise
+
+
+def _publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_slug: str) -> None:
+    """Carry out a plan on its pull request, without telling a moved head from a failure.
+
+    Args:
+        gh: GitHub, with the App's token.
+        repo: ``owner/name``.
+        plan: The plan from ``prepare``.
+        plan_dir: Where ``prepare`` wrote its results.
+        pr_dir: A checkout of the pull request's head.
+        app_slug: The GitHub App's slug.
+
+    Raises:
+        MainMoved: If ``main`` moved since the plan was made.
+        ReleaseError: If a step refuses.
     """
     _require_pull_request(gh, repo, plan)
     author = f"{app_slug}[bot]"
@@ -2532,8 +2574,8 @@ def _run_publish(args: argparse.Namespace) -> int:
     plan = Plan.from_json((plan_dir / "plan.json").read_text(encoding="utf-8"))
     try:
         publish(find_gh(), args.repo, plan, plan_dir, Path(args.pr_dir), args.app_slug)
-    except MainMoved as moved:
-        sys.stdout.write(f"{moved}\n")
+    except Superseded as superseded:
+        sys.stdout.write(f"{superseded}\n")
         return 0
     sys.stdout.write(f"{plan.action} done for #{plan.pr}\n")
     return 0
