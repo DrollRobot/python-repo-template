@@ -208,8 +208,8 @@ ignore_names = [
     "_CredentialBackend",
     # </template-only>
     # <template-only feature="security_automerge">
-    "CLIENT_ID_VAR", # used by the App setup in github_settings.py
-    "KEY_SECRET",
+    "do_GET",  # called by http.server in github_settings.py
+    "log_message",
     # </template-only>
 ]
 

@@ -119,8 +119,9 @@ open.
      press Enter in the terminal.
 
    The script stores the App's client id as the repo variable
-   `RELEASE_APP_CLIENT_ID` and its private key as the repo secret
-   `RELEASE_APP_PRIVATE_KEY`. The key never touches your disk. The App has no
+   `RELEASE_APP_CLIENT_ID` (and its id as `RELEASE_APP_ID`) and its private key
+   as the repo secret `RELEASE_APP_PRIVATE_KEY`. The key never touches your
+   disk. The App has no
    permission to change workflow files.
 
 `new_release.py` runs the settings script on each release, and

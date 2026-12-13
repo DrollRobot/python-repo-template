@@ -6,16 +6,23 @@ GitHub is replaced by a fake that records every call and answers from a table. N
 
 from __future__ import annotations
 
+import ast
+import html
 import importlib.util
+import json
+import re
 import shutil
 import subprocess
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
-
-pytestmark = pytest.mark.unit
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "github_settings.py"
 GIT = shutil.which("git") or "git"
@@ -38,6 +45,7 @@ def _load_script() -> ModuleType:
 gs = _load_script()
 
 Key = tuple[str, str]
+RULESETS_URL = "/repos/o/r/rulesets?per_page=100&page=1"
 
 
 class FakeGh:
@@ -51,9 +59,20 @@ class FakeGh:
         self.responses = responses or {}
         self.errors = errors or {}
         self.calls: list[tuple[str, str, Any]] = []
+        self.runs: list[tuple[tuple[str, ...], str | None]] = []
+        self.events: list[str] = []
+        self.run_error: Exception | None = None
+
+    def run(self, *args: str, stdin: str | None = None) -> str:
+        self.events.append("run " + " ".join(args[:2]))
+        self.runs.append((args, stdin))
+        if self.run_error is not None:
+            raise self.run_error
+        return ""
 
     def api(self, method: str, path: str, body: Any = None) -> Any:
         self.calls.append((method, path, body))
+        self.events.append(f"api {method} {path}")
         key = (method, path)
         if key in self.errors:
             raise gs.GhError(f"gh: failed (HTTP {self.errors[key]})", status=self.errors[key])
@@ -118,12 +137,14 @@ def required_contexts(ruleset: dict[str, Any]) -> list[str]:
     return []
 
 
+@pytest.mark.unit
 def test_find_gh_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gs.shutil, "which", lambda name: None)
     with pytest.raises(gs.SettingsError, match="not installed"):
         gs.find_gh()
 
 
+@pytest.mark.unit
 def test_find_gh_not_logged_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gs.shutil, "which", lambda name: "/bin/gh")
 
@@ -135,6 +156,7 @@ def test_find_gh_not_logged_in(monkeypatch: pytest.MonkeyPatch) -> None:
         gs.find_gh()
 
 
+@pytest.mark.unit
 def test_find_gh_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gs.shutil, "which", lambda name: "/bin/gh")
 
@@ -145,6 +167,7 @@ def test_find_gh_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(gs.find_gh(), gs.Gh)
 
 
+@pytest.mark.unit
 def test_gh_api_sends_body_and_parses_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
@@ -160,6 +183,7 @@ def test_gh_api_sends_body_and_parses_reply(monkeypatch: pytest.MonkeyPatch) -> 
     assert seen["input"] == '{"x": true}'
 
 
+@pytest.mark.unit
 def test_gh_api_empty_reply_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args, 0, "", "")
@@ -168,6 +192,7 @@ def test_gh_api_empty_reply_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     assert gs.Gh("gh").api("PUT", "/repos/o/r/vulnerability-alerts") is None
 
 
+@pytest.mark.unit
 def test_gh_api_error_carries_status(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args, 1, "", "gh: Not Found (HTTP 404)\n")
@@ -181,11 +206,13 @@ def test_gh_api_error_carries_status(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "url", ["git@github.com:o/r.git", "https://github.com/o/r", "https://github.com/o/r.git"]
 )
+@pytest.mark.unit
 def test_resolve_repo_reads_origin(tmp_path: Path, url: str) -> None:
     repo = make_repo(tmp_path / "repo", url)
     assert gs.resolve_repo(repo) == "o/r"
 
 
+@pytest.mark.unit
 def test_resolve_repo_refuses_other_hosts_without_the_url(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo", "https://git.example.com/secret-team/secret-repo.git")
     with pytest.raises(gs.SettingsError) as info:
@@ -195,18 +222,21 @@ def test_resolve_repo_refuses_other_hosts_without_the_url(tmp_path: Path) -> Non
     assert "example.com" not in str(info.value)
 
 
+@pytest.mark.unit
 def test_resolve_repo_refuses_missing_origin(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo", None)
     with pytest.raises(gs.SettingsError, match="origin"):
         gs.resolve_repo(repo)
 
 
+@pytest.mark.unit
 def test_read_repo_not_found_says_push_first() -> None:
     gh = FakeGh(errors={("GET", "/repos/o/r"): 404})
     with pytest.raises(gs.SettingsError, match="Push the repo first"):
         gs.read_repo(gh, "o/r")
 
 
+@pytest.mark.unit
 def test_read_repo_refuses_without_admin() -> None:
     body = {"private": False, "owner": {"login": "o", "type": "User"}, "permissions": {}}
     gh = FakeGh({("GET", "/repos/o/r"): body})
@@ -214,6 +244,7 @@ def test_read_repo_refuses_without_admin() -> None:
         gs.read_repo(gh, "o/r")
 
 
+@pytest.mark.unit
 def test_read_repo_private_free_has_no_rulesets() -> None:
     body = {
         "private": True,
@@ -226,6 +257,7 @@ def test_read_repo_private_free_has_no_rulesets() -> None:
     assert repo.plan_has_rulesets is False
 
 
+@pytest.mark.unit
 def test_read_repo_private_paid_org_has_rulesets() -> None:
     body = {
         "private": True,
@@ -236,6 +268,7 @@ def test_read_repo_private_paid_org_has_rulesets() -> None:
     assert gs.read_repo(gh, "o/r").plan_has_rulesets is True
 
 
+@pytest.mark.unit
 def test_read_repo_public_has_rulesets_without_plan_lookup() -> None:
     body = {
         "private": False,
@@ -248,6 +281,7 @@ def test_read_repo_public_has_rulesets_without_plan_lookup() -> None:
     assert repo.owner_type == "User"
 
 
+@pytest.mark.unit
 def test_ensure_security_updates_turns_both_on() -> None:
     gh = FakeGh(
         errors={
@@ -263,12 +297,14 @@ def test_ensure_security_updates_turns_both_on() -> None:
     assert puts == ["/repos/o/r/vulnerability-alerts", "/repos/o/r/automated-security-fixes"]
 
 
+@pytest.mark.unit
 def test_ensure_security_updates_changes_nothing_when_on() -> None:
     gh = FakeGh({("GET", "/repos/o/r/automated-security-fixes"): {"enabled": True}})
     assert gs.ensure_security_updates(gh, a_repo()) == []
     assert not [call for call in gh.calls if call[0] == "PUT"]
 
 
+@pytest.mark.unit
 def test_ensure_security_updates_turns_on_fixes_reported_disabled() -> None:
     gh = FakeGh({("GET", "/repos/o/r/automated-security-fixes"): {"enabled": False}})
     lines = gs.ensure_security_updates(gh, a_repo())
@@ -276,12 +312,14 @@ def test_ensure_security_updates_turns_on_fixes_reported_disabled() -> None:
     assert gh.count("PUT", "/repos/o/r/automated-security-fixes") == 1
 
 
+@pytest.mark.unit
 def test_ensure_security_updates_passes_other_errors_up() -> None:
     gh = FakeGh(errors={("GET", "/repos/o/r/vulnerability-alerts"): 500})
     with pytest.raises(gs.GhError):
         gs.ensure_security_updates(gh, a_repo())
 
 
+@pytest.mark.unit
 def test_ensure_merge_methods_allows_squash_and_merge_commits() -> None:
     gh = FakeGh({("GET", "/repos/o/r"): {"allow_squash_merge": False, "allow_merge_commit": True}})
     lines = gs.ensure_merge_methods(gh, a_repo())
@@ -292,12 +330,14 @@ def test_ensure_merge_methods_allows_squash_and_merge_commits() -> None:
     }
 
 
+@pytest.mark.unit
 def test_ensure_merge_methods_changes_nothing_when_allowed() -> None:
     gh = FakeGh({("GET", "/repos/o/r"): {"allow_squash_merge": True, "allow_merge_commit": True}})
     assert gs.ensure_merge_methods(gh, a_repo()) == []
     assert gh.count("PATCH", "/repos/o/r") == 0
 
 
+@pytest.mark.unit
 def test_desired_rulesets_without_app_skips_tag_creation() -> None:
     names = [r["name"] for r in gs.desired_rulesets(None)]
     assert names == [
@@ -307,6 +347,7 @@ def test_desired_rulesets_without_app_skips_tag_creation() -> None:
     ]
 
 
+@pytest.mark.unit
 def test_desired_rulesets_branch_rules() -> None:
     rulesets = by_name(gs.desired_rulesets(7))
     for branch in ("main", "develop"):
@@ -325,6 +366,7 @@ def test_desired_rulesets_branch_rules() -> None:
         assert checks["parameters"]["strict_required_status_checks_policy"] is False
 
 
+@pytest.mark.unit
 def test_desired_rulesets_tags() -> None:
     rulesets = by_name(gs.desired_rulesets(7))
     create = rulesets["security-automerge: tag create"]
@@ -341,9 +383,10 @@ def test_desired_rulesets_tags() -> None:
     assert protect["bypass_actors"] == []
 
 
+@pytest.mark.unit
 def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
     existing = [{"id": 1, "name": "security-automerge: main"}, {"id": 2, "name": "someone else's"}]
-    gh = FakeGh({("GET", "/repos/o/r/rulesets"): existing})
+    gh = FakeGh({("GET", RULESETS_URL): existing})
     lines = gs.ensure_rulesets(gh, a_repo(), 7)
     posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
     assert posted == [
@@ -355,12 +398,14 @@ def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
     assert not [call for call in gh.calls if call[0] in ("PUT", "DELETE", "PATCH")]
 
 
+@pytest.mark.unit
 def test_ensure_rulesets_changes_nothing_when_all_exist() -> None:
     existing = [{"id": i, "name": r["name"]} for i, r in enumerate(gs.desired_rulesets(7))]
-    gh = FakeGh({("GET", "/repos/o/r/rulesets"): existing})
+    gh = FakeGh({("GET", RULESETS_URL): existing})
     assert gs.ensure_rulesets(gh, a_repo(), 7) == []
 
 
+@pytest.mark.unit
 def test_ensure_rulesets_skips_without_rulesets_and_says_so() -> None:
     gh = FakeGh()
     lines = gs.ensure_rulesets(gh, a_repo(private=True, plan_has_rulesets=False), None)
@@ -369,6 +414,7 @@ def test_ensure_rulesets_skips_without_rulesets_and_says_so() -> None:
     assert gh.calls == []
 
 
+@pytest.mark.unit
 def test_main_prints_a_loud_error_and_exits_1(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -380,6 +426,7 @@ def test_main_prints_a_loud_error_and_exits_1(
     assert capsys.readouterr().err.startswith("ERROR: GitHub settings not applied:")
 
 
+@pytest.mark.unit
 def test_main_prints_each_change(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -388,6 +435,7 @@ def test_main_prints_each_change(
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: ["turned on alerts"])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: ["created ruleset x"])
     assert gs.main([]) == 0
     out = capsys.readouterr().out
@@ -395,6 +443,7 @@ def test_main_prints_each_change(
     assert "created ruleset x" in out
 
 
+@pytest.mark.unit
 def test_main_says_when_nothing_changed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -403,6 +452,444 @@ def test_main_says_when_nothing_changed(
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: [])
     assert gs.main([]) == 0
     assert "GitHub settings already match" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_gh_api_bad_json_error_does_not_echo_the_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, "pem-secret-text {", "")
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    with pytest.raises(gs.GhError) as info:
+        gs.Gh("gh").api("GET", "/x")
+    assert "pem-secret-text" not in str(info.value)
+
+
+@pytest.mark.unit
+def test_read_repo_plan_error_other_than_404_is_raised() -> None:
+    body = {
+        "private": True,
+        "owner": {"login": "o", "type": "User"},
+        "permissions": {"admin": True},
+    }
+    gh = FakeGh({("GET", "/repos/o/r"): body}, {("GET", "/users/o"): 500})
+    with pytest.raises(gs.GhError):
+        gs.read_repo(gh, "o/r")
+
+
+@pytest.mark.unit
+def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free() -> None:
+    body = {
+        "private": True,
+        "owner": {"login": "o", "type": "User"},
+        "permissions": {"admin": True},
+    }
+    gh = FakeGh({("GET", "/repos/o/r"): body}, {("GET", "/users/o"): 404})
+    repo = gs.read_repo(gh, "o/r")
+    assert repo.plan_has_rulesets is False
+    lines = gs.ensure_rulesets(FakeGh(), repo, None)
+    assert "plan not confirmed" in lines[0]
+    assert "Free" not in lines[0]
+
+
+@pytest.mark.unit
+def test_ensure_rulesets_reads_every_page_of_existing_rulesets() -> None:
+    first = [{"name": f"other {i}"} for i in range(99)] + [{"name": "security-automerge: main"}]
+    gh = FakeGh(
+        {
+            ("GET", RULESETS_URL): first,
+            ("GET", "/repos/o/r/rulesets?per_page=100&page=2"): [
+                {"name": "security-automerge: develop"}
+            ],
+        }
+    )
+    gs.ensure_rulesets(gh, a_repo(), None)
+    posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
+    assert posted == ["security-automerge: tag protect"]
+
+
+@pytest.mark.unit
+def test_app_name_is_short_and_clean() -> None:
+    name = gs.app_name("my_very_long_repository_name_x", "a1b2c3")
+    assert name == "my-very-long-reposi-release-a1b2c3"
+    assert len(name) <= 34
+    assert re.fullmatch(r"[A-Za-z0-9-]+", name)
+
+
+@pytest.mark.unit
+def test_app_manifest_permissions() -> None:
+    manifest = gs.app_manifest(a_repo(), "http://127.0.0.1:5/done", "n")
+    assert manifest["default_permissions"] == {
+        "contents": "write",
+        "pull_requests": "write",
+        "issues": "write",
+        "checks": "read",
+        "statuses": "read",
+    }
+    assert "workflows" not in manifest["default_permissions"]
+    assert manifest["hook_attributes"] == {"active": False}
+    assert manifest["public"] is False
+    assert manifest["redirect_url"] == "http://127.0.0.1:5/done"
+
+
+@pytest.mark.unit
+def test_app_missing_names_what_is_absent() -> None:
+    gh = FakeGh(
+        {("GET", "/repos/o/r/actions/secrets/RELEASE_APP_PRIVATE_KEY"): {"name": "x"}},
+        {("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID"): 404},
+    )
+    assert gs.app_missing(gh, a_repo()) == ["RELEASE_APP_CLIENT_ID"]
+
+
+@pytest.mark.unit
+def test_app_missing_names_both_and_none() -> None:
+    gh = FakeGh(
+        errors={
+            ("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID"): 404,
+            ("GET", "/repos/o/r/actions/secrets/RELEASE_APP_PRIVATE_KEY"): 404,
+        }
+    )
+    assert gs.app_missing(gh, a_repo()) == ["RELEASE_APP_CLIENT_ID", "RELEASE_APP_PRIVATE_KEY"]
+    gh = FakeGh(
+        {
+            ("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID"): {"value": "Iv1"},
+            ("GET", "/repos/o/r/actions/secrets/RELEASE_APP_PRIVATE_KEY"): {"name": "x"},
+        }
+    )
+    assert gs.app_missing(gh, a_repo()) == []
+
+
+@pytest.mark.unit
+def test_find_app_matches_the_client_id_across_pages() -> None:
+    filler = [{"app_id": i, "app_slug": f"a{i}", "client_id": f"c{i}"} for i in range(100)]
+    wanted = {"app_id": 7, "app_slug": "mine", "client_id": "Iv1"}
+    gh = FakeGh(
+        {
+            ("GET", "/user/installations?per_page=100&page=1"): {"installations": filler},
+            ("GET", "/user/installations?per_page=100&page=2"): {"installations": [wanted]},
+        }
+    )
+    assert gs.find_app(gh, a_repo(), "Iv1") == gs.AppInfo(7, "mine", "Iv1")
+
+
+@pytest.mark.unit
+def test_find_app_uses_the_org_endpoint_for_org_repos() -> None:
+    gh = FakeGh({("GET", "/orgs/o/installations?per_page=100&page=1"): {"installations": []}})
+    assert gs.find_app(gh, a_repo(owner_type="Organization"), "Iv1") is None
+
+
+@pytest.mark.unit
+def test_find_app_falls_back_to_the_stored_app_id_without_a_client_id() -> None:
+    install = {"app_id": 42, "app_slug": "mine"}
+    gh = FakeGh(
+        {
+            ("GET", "/user/installations?per_page=100&page=1"): {"installations": [install]},
+            ("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID"): {"value": "42"},
+        }
+    )
+    assert gs.find_app(gh, a_repo(), "Iv1") == gs.AppInfo(42, "mine", "Iv1")
+    other = FakeGh(
+        {
+            ("GET", "/user/installations?per_page=100&page=1"): {"installations": [install]},
+            ("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID"): {"value": "43"},
+        }
+    )
+    assert gs.find_app(other, a_repo(), "Iv1") is None
+    none_stored = FakeGh(
+        {("GET", "/user/installations?per_page=100&page=1"): {"installations": [install]}},
+        {("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID"): 404},
+    )
+    assert gs.find_app(none_stored, a_repo(), "Iv1") is None
+
+
+def _fetch(url: str) -> tuple[int, str]:
+    """GET a URL; return the status and body, also for error statuses."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as reply:  # noqa: S310
+            return reply.status, reply.read().decode()
+    except urllib.error.HTTPError as err:
+        try:
+            return err.code, err.read().decode()
+        finally:
+            err.close()
+
+
+def _github(state_for: Callable[[str], str], seen: dict[str, Any]) -> Callable[[str], None]:
+    """An ``open_page`` that plays GitHub's part from a thread.
+
+    It loads the local page, reads the form, then sends the browser back to ``redirect_url``
+    with a state chosen by ``state_for``.
+    """
+
+    def play(url: str) -> None:
+        _, page = _fetch(url)
+        action = html.unescape(re.search(r'action="([^"]*)"', page).group(1))  # type: ignore[union-attr]
+        raw = re.search(r'name="manifest" value="([^"]*)"', page).group(1)  # type: ignore[union-attr]
+        manifest = json.loads(html.unescape(raw))
+        state = urllib.parse.parse_qs(urllib.parse.urlsplit(action).query)["state"][0]
+        seen.update(action=action, manifest=manifest, page=page)
+        back = f"{manifest['redirect_url']}?code=THECODE&state={state_for(state)}"
+        seen["status"], _ = _fetch(back)
+
+    def open_page(url: str) -> None:
+        thread = threading.Thread(target=play, args=(url,))
+        seen.setdefault("threads", []).append(thread)
+        thread.start()
+
+    return open_page
+
+
+@pytest.mark.integration
+def test_receive_code_returns_the_code_for_the_right_state() -> None:
+    seen: dict[str, Any] = {}
+    manifest = {"name": 'x"y<z', "redirect_url": "http://placeholder/"}
+    code = gs.receive_code(
+        _github(lambda state: state, seen), "https://github.com/settings/apps/new", manifest, 10
+    )
+    for thread in seen["threads"]:
+        thread.join()
+    assert code == "THECODE"
+    assert seen["status"] == 200
+    assert seen["action"].startswith("https://github.com/settings/apps/new?state=")
+    assert seen["manifest"]["name"] == 'x"y<z'
+    assert seen["manifest"]["redirect_url"].startswith("http://127.0.0.1:")
+    assert seen["manifest"]["redirect_url"].endswith("/done")
+    assert 'x"y<z' not in seen["page"]
+
+
+@pytest.mark.integration
+def test_receive_code_ignores_a_wrong_state() -> None:
+    seen: dict[str, Any] = {}
+    with pytest.raises(gs.SettingsError, match="timed out"):
+        gs.receive_code(
+            _github(lambda state: "wrong", seen), "https://github.com/x", {"name": "n"}, 1
+        )
+    for thread in seen["threads"]:
+        thread.join()
+    assert seen["status"] == 404
+
+
+@pytest.mark.integration
+def test_receive_code_times_out() -> None:
+    with pytest.raises(gs.SettingsError, match="timed out"):
+        gs.receive_code(lambda url: None, "https://github.com/x", {"name": "n"}, 0.3)
+
+
+@pytest.mark.integration
+def test_receive_code_says_nothing_on_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    seen: dict[str, Any] = {}
+    gs.receive_code(_github(lambda state: state, seen), "https://github.com/x", {"name": "n"}, 10)
+    for thread in seen["threads"]:
+        thread.join()
+    assert "THECODE" not in capsys.readouterr().err
+
+
+CONVERSION = {
+    "id": 7,
+    "slug": "my-app",
+    "client_id": "Iv1",
+    "pem": "KEY",
+    "client_secret": "CLIENT-SECRET",
+    "webhook_secret": "WEBHOOK-SECRET",
+}
+INSTALLATIONS = ("GET", "/user/installations?per_page=100&page=1")
+INSTALLED = {"installations": [{"app_id": 7, "app_slug": "my-app", "client_id": "Iv1"}]}
+
+
+def _create(
+    monkeypatch: pytest.MonkeyPatch,
+    gh: FakeGh,
+    repo: Any = None,
+    installed: bool = True,
+) -> tuple[Any, list[str], dict[str, Any]]:
+    """Run ``create_app`` with GitHub's part and the browser faked."""
+    got: dict[str, Any] = {}
+
+    def fake_receive(open_page: Any, post_url: str, manifest: Any, timeout: float) -> str:
+        got.update(post_url=post_url, manifest=manifest)
+        return "CODE"
+
+    monkeypatch.setattr(gs, "receive_code", fake_receive)
+    gh.responses[("POST", "/app-manifests/CODE/conversions")] = dict(CONVERSION)
+    if installed:
+        gh.responses[INSTALLATIONS] = INSTALLED
+    opened: list[str] = []
+
+    def ask(prompt: str) -> str:
+        gh.events.append("ask")
+        return ""
+
+    app = gs.create_app(gh, repo or a_repo(), open_page=opened.append, ask=ask, timeout=1)
+    return app, opened, got
+
+
+@pytest.mark.unit
+def test_create_app_posts_to_the_user_or_org_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, got = _create(monkeypatch, FakeGh())
+    assert got["post_url"] == "https://github.com/settings/apps/new"
+    assert got["manifest"]["name"].startswith("r-release-")
+    gh = FakeGh({("GET", "/orgs/octo-org/installations?per_page=100&page=1"): INSTALLED})
+    _, _, got = _create(monkeypatch, gh, a_repo(owner="octo-org", owner_type="Organization"))
+    assert got["post_url"] == "https://github.com/organizations/octo-org/settings/apps/new"
+
+
+@pytest.mark.unit
+def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    gh = FakeGh()
+    app, _, _ = _create(monkeypatch, gh)
+    assert app == gs.AppInfo(7, "my-app", "Iv1")
+    assert gh.runs[0] == (("secret", "set", "RELEASE_APP_PRIVATE_KEY", "--repo", "o/r"), "KEY")
+    assert gh.runs[1] == (
+        ("variable", "set", "RELEASE_APP_CLIENT_ID", "--repo", "o/r", "--body", "Iv1"),
+        None,
+    )
+    assert gh.runs[2] == (
+        ("variable", "set", "RELEASE_APP_ID", "--repo", "o/r", "--body", "7"),
+        None,
+    )
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert "KEY" not in path.read_text(errors="ignore")
+    shown = capsys.readouterr()
+    for text in (shown.out, shown.err):
+        for secret in ("KEY", "CLIENT-SECRET", "WEBHOOK-SECRET"):
+            assert secret not in text
+
+
+@pytest.mark.unit
+def test_create_app_errors_never_echo_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    gh = FakeGh()
+    gh.run_error = gs.GhError("gh: forbidden KEY (HTTP 403)", 403)
+    with pytest.raises(gs.SettingsError) as info:
+        _create(monkeypatch, gh)
+    assert "forbidden" not in str(info.value)
+    assert info.value.__cause__ is None
+
+
+@pytest.mark.unit
+def test_create_app_opens_the_install_page_and_checks_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = FakeGh()
+    _, opened, _ = _create(monkeypatch, gh)
+    assert opened == ["https://github.com/apps/my-app/installations/new"]
+    check = gh.events.index("api GET /user/installations?per_page=100&page=1")
+    assert gh.events.index("ask") < check
+
+
+@pytest.mark.unit
+def test_create_app_warns_when_not_installed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app, _, _ = _create(monkeypatch, FakeGh(), installed=False)
+    assert app.slug == "my-app"
+    assert "WARNING" in capsys.readouterr().err
+
+
+def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) -> list[Any]:
+    """Fake everything ``main`` touches; return the list that records ``create_app`` calls."""
+    created: list[Any] = []
+    monkeypatch.setattr(gs, "find_gh", lambda: FakeGh())
+    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: "o/r")
+    monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
+    monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: ["turned on alerts"])
+    monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "app_missing", lambda gh, repo: missing)
+    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: ["created ruleset x"])
+    monkeypatch.setattr(gs, "create_app", lambda gh, repo: created.append(repo))
+    monkeypatch.setattr(gs.sys, "stdin", type("Stdin", (), {"isatty": lambda self: tty})())
+    return created
+
+
+@pytest.mark.unit
+def test_main_asks_before_creating_the_app_only_in_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created = _main_setup(monkeypatch, False, ["RELEASE_APP_CLIENT_ID"])
+    assert gs.main([]) == 1
+    shown = capsys.readouterr()
+    assert created == []
+    assert "turned on alerts" in shown.out
+    assert "created ruleset x" in shown.out
+    assert "GitHub App missing (RELEASE_APP_CLIENT_ID)" in shown.err
+    assert shown.err.startswith("ERROR:")
+
+    created = _main_setup(monkeypatch, True, ["RELEASE_APP_CLIENT_ID"])
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    assert gs.main([]) == 1
+    assert created == []
+
+    created = _main_setup(monkeypatch, True, ["RELEASE_APP_CLIENT_ID"])
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert gs.main([]) == 0
+    assert len(created) == 1
+
+
+@pytest.mark.unit
+def test_main_gives_the_rulesets_the_app_id_from_the_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[Any] = []
+    gh = FakeGh({("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID"): {"value": "7"}})
+    _main_setup(monkeypatch, False, [])
+    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+
+    def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
+        seen.append(app_id)
+        return []
+
+    monkeypatch.setattr(gs, "ensure_rulesets", fake_rulesets)
+    assert gs.main([]) == 0
+    assert seen == [7]
+    assert not [call for call in gh.calls if "installations" in call[1]]
+
+
+@pytest.mark.unit
+def test_main_warns_and_exits_0_when_the_installations_list_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[Any] = []
+    gh = FakeGh(
+        {("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID"): {"value": "Iv1"}},
+        {
+            ("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID"): 404,
+            INSTALLATIONS: 403,
+        },
+    )
+    _main_setup(monkeypatch, False, [])
+    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+
+    def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
+        seen.append(app_id)
+        return []
+
+    monkeypatch.setattr(gs, "ensure_rulesets", fake_rulesets)
+    assert gs.main([]) == 0
+    shown = capsys.readouterr()
+    assert seen == [None]
+    assert "turned on alerts" in shown.out
+    assert "App id unknown, 'tag create' ruleset skipped" in shown.err
+
+
+@pytest.mark.unit
+def test_create_app_warns_when_the_install_check_is_refused(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh(errors={INSTALLATIONS: 403})
+    app, _, _ = _create(monkeypatch, gh, installed=False)
+    assert app == gs.AppInfo(7, "my-app", "Iv1")
+    err = capsys.readouterr().err
+    assert "could not confirm the App install" in err
+    assert "https://github.com/apps/my-app/installations/new" in err
+
+
+@pytest.mark.unit
+def test_script_parses_on_python_3_11() -> None:
+    ast.parse(SCRIPT.read_text(encoding="utf-8"), feature_version=(3, 11))
