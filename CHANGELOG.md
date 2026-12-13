@@ -22,6 +22,13 @@ changes (see the [README](README.md)).
   only the `live` tests that cover their change. The full suite runs before a
   push or a release.
 
+### Fixed
+
+- The sync steps in a new project's `.template.toml` name the template's
+  checkout `../python_repo_template`, the folder `git clone` makes, not
+  `../template`. In an existing project, change the four lines by hand: `update`
+  does not rewrite them.
+
 ## [2.1.0] - 2026-12-12 - Releases, multi-job containers and optional secrets
 
 ### Added
