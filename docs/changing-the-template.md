@@ -56,6 +56,23 @@ clone as `cd python_repo_template`: these take the repository's owner and
 name. Anywhere else, `DrollRobot` is the project's GitHub user and
 `python_repo_template` is the package name.
 
+## Tokens that match other text
+
+A token's literal is replaced wherever it appears. A short literal, such as the
+Python version `3.15`, also appears in text that means something else, such as
+a dependency's version floor. Limit such a token to the files where the bare
+literal is its value (needs `manifest_format = 7`):
+
+```toml
+[tokens."3.15"]
+key = "python"
+files = [".python-version"]
+```
+
+`files` holds globs over template paths, like `[base]`. Outside those files the
+literal is left as written, and it never renames a path. Write the value there
+in a longer form that has its own token, such as `python_version = "3.15"`.
+
 ## Moving to a new Python release
 
 When Python ships a release (in October, when the oldest version also reaches

@@ -44,10 +44,11 @@ the child's value, in contents and paths. A token may derive its replacement fro
 the value (``transform = "snake"``, ``"kebab"`` or ``"upper"``), so one value
 feeds several spellings; may place it in surrounding text (``format``), which
 may hold other keys' values too (``"{github_user}/{}"``); may map
-named values to fixed text (``aliases``); and may be ``required``, so ``new``
-never falls back to the template's own literal. A marker is a line holding
-nothing but the tag and the file's comment syntax, e.g. ``# <template-only>``
-or ``<!-- </template-only> -->``.
+named values to fixed text (``aliases``); may be ``required``, so ``new``
+never falls back to the template's own literal; and may be limited to some
+files (``files``), outside which its literal is left as written. A marker is
+a line holding nothing but the tag and the file's comment syntax, e.g.
+``# <template-only>`` or ``<!-- </template-only> -->``.
 
 A file can land at a different path in a child than it has in the template:
 ``[paths]`` maps a template directory prefix to a child one, so the template
@@ -101,7 +102,8 @@ CHILD_CONFIG_PATHS = (CHILD_CONFIG_NAME, f"{LOCAL_DIR}/{CHILD_CONFIG_NAME}")
 #   4  token formats that name other value keys, format = "{github_user}/{}"
 #   5  value markers, <template-only python="3.15|all-supported">: kept by a child's value
 #   6  [features.x] after_sync
-MANIFEST_FORMAT = 6
+#   7  token files and exempt: a literal replaced only in listed files
+MANIFEST_FORMAT = 7
 STRATEGIES = ("managed", "merge", "seed")
 RULE_KINDS = (*STRATEGIES, "exclude")
 CHILD_STRATEGIES = (*STRATEGIES, "ignore")
@@ -578,12 +580,20 @@ def normalise(
 
 
 def map_path(path: str, manifest: Manifest, replacements: dict[str, str]) -> str:
-    """Map a template path to its child path: longest ``[paths]`` prefix, then tokens."""
+    """Map a template path to its child path: longest ``[paths]`` prefix, then tokens.
+
+    A token limited to some files (``files``) rewrites their contents, never a path.
+    """
     for prefix, target in manifest.paths.items():
         if path.startswith(prefix):
             path = target + path[len(prefix) :]
             break
-    return substitute(path, replacements)
+    unlimited = {
+        literal: text
+        for literal, text in replacements.items()
+        if literal not in manifest.tokens or not manifest.tokens[literal].files
+    }
+    return substitute(path, unlimited)
 
 
 def path_clashes(pairs: Iterable[tuple[str, str]]) -> list[str]:
@@ -684,6 +694,8 @@ class Token:
         aliases: Named values -> the replacement text they stand for, used as-is.
         refs: Other value keys :attr:`format` names, ``{key}`` marking where each
             one's value goes, as given (format 4).
+        files: Globs over template paths, as in ``[base]``: the only files whose
+            contents get this literal replaced. Empty means every file (format 7).
     """
 
     key: str
@@ -692,6 +704,18 @@ class Token:
     format: str | None = None
     aliases: dict[str, str] = field(default_factory=dict)
     refs: tuple[str, ...] = ()
+    files: tuple[str, ...] = ()
+
+    def applies_in(self, path: str) -> bool:
+        """Whether this literal is replaced in the file at template path ``path``.
+
+        Args:
+            path: A template path, before ``[paths]`` mapping.
+
+        Returns:
+            True when :attr:`files` is empty or one of its globs matches ``path``.
+        """
+        return not self.files or any(glob_to_regex(p).match(path) for p in self.files)
 
     def _around(self, form: str, values: Mapping[str, str]) -> tuple[str, str]:
         """Return the text of ``form`` before and after its ``{}``, each ``{ref}`` filled in."""
@@ -906,6 +930,23 @@ class Manifest:
                 raise ConfigError(f"[values] {token.key}: {e}") from None
         return result
 
+    def replacements_in(self, replacements: Mapping[str, str], path: str) -> dict[str, str]:
+        """Return the entries of ``replacements`` whose token applies in one file.
+
+        Args:
+            replacements: Literal -> replacement, from this manifest's
+                :meth:`replacements`.
+            path: The file's template path.
+
+        Returns:
+            The entries whose token :meth:`Token.applies_in` ``path``.
+        """
+        return {
+            literal: text
+            for literal, text in replacements.items()
+            if self.tokens[literal].applies_in(path)
+        }
+
 
 def _table(raw: object, where: str) -> dict[str, Any]:
     """Return ``raw`` as a TOML table, or raise naming ``where``."""
@@ -965,7 +1006,7 @@ def _parse_token(literal: str, raw: object, fmt: int, where: str) -> Token:
     if fmt < 3:
         raise ConfigError(f"{where}: [tokens] {literal!r}: tables need manifest_format = 3")
     tw = f"{where}: [tokens] {literal!r}"
-    _reject_unknown(raw, ("key", "transform", "required", "format", "aliases"), tw)
+    _reject_unknown(raw, ("key", "transform", "required", "format", "aliases", "files"), tw)
     key, transform, required = raw.get("key"), raw.get("transform"), raw.get("required", False)
     form, aliases = raw.get("format"), raw.get("aliases", {})
     if not literal or not isinstance(key, str) or not _IDENT_RE.match(key):
@@ -984,7 +1025,33 @@ def _parse_token(literal: str, raw: object, fmt: int, where: str) -> Token:
     )
     if not valid_aliases:
         raise ConfigError(f"{tw}: aliases must be a table of names to strings")
-    return Token(key, transform, required, form, dict(aliases), refs)
+    files = _parse_token_files(raw, fmt, tw)
+    return Token(key, transform, required, form, dict(aliases), refs, files)
+
+
+def _parse_token_files(raw: dict[str, Any], fmt: int, tw: str) -> tuple[str, ...]:
+    """Parse a token table's ``files`` (format 7): the globs it is limited to.
+
+    Args:
+        raw: The token's table.
+        fmt: The manifest's format.
+        tw: Label for error messages, naming the token.
+
+    Returns:
+        The globs, or ``()`` when the table has no ``files``.
+
+    Raises:
+        ConfigError: If ``files`` needs a newer format, or is not a non-empty list
+            of non-empty strings.
+    """
+    if "files" not in raw:
+        return ()
+    if fmt < 7:
+        raise ConfigError(f"{tw}: files needs manifest_format = 7")
+    files = raw["files"]
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f for f in files):
+        raise ConfigError(f"{tw}: files must be a non-empty list of non-empty strings")
+    return tuple(files)
 
 
 def _check_token_refs(tokens: dict[str, Token], where: str) -> None:
@@ -2050,10 +2117,13 @@ def build_plan(manifest: Manifest, cfg: ChildConfig, *, include_seed: bool) -> S
     pin_manifest = _read_pin_manifest(manifest, pin, notes)
     # The pin's text holds the pin's literals (say, last year's Python version), so
     # it is rendered with the pin's tokens; falls back if those need other values.
+    # Each file takes only the tokens that apply in it, as the manifest those
+    # replacements came from limits them.
     try:
         pin_replacements = pin_manifest.replacements(cfg.values)
+        pin_scope = pin_manifest
     except ConfigError, KeyError:
-        pin_replacements = replacements
+        pin_replacements, pin_scope = replacements, manifest
     known = set(head_paths) | at_pin
     known_child = {map_path(k, manifest, replacements) for k in known}
     notes += [
@@ -2075,13 +2145,17 @@ def build_plan(manifest: Manifest, cfg: ChildConfig, *, include_seed: bool) -> S
         theirs = base = mine = None
         if path in head_paths:
             theirs = normalise(
-                (root / path).read_bytes(), replacements, enabled, cfg.values, where=path
+                (root / path).read_bytes(),
+                manifest.replacements_in(replacements, path),
+                enabled,
+                cfg.values,
+                where=path,
             )
             r.executable = path in executable
         if pin_path is not None:
             base = normalise(
                 show_at(root, pin, pin_path),
-                pin_replacements,
+                pin_scope.replacements_in(pin_replacements, pin_path),
                 enabled,
                 cfg.values,
                 where=f"{pin[:7]}:{pin_path}",
@@ -2796,7 +2870,13 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
 
     def write(path: str) -> None:
         r = FileResult(path, child_paths[path], classified[path].kind)
-        r.content = normalise((root / path).read_bytes(), replacements, enabled, values, where=path)
+        r.content = normalise(
+            (root / path).read_bytes(),
+            manifest.replacements_in(replacements, path),
+            enabled,
+            values,
+            where=path,
+        )
         r.executable = path in executable
         write_result(target, r)
         written.append(r.child_path)

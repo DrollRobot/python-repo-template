@@ -15,6 +15,7 @@ changes (see the [README](README.md)).
   `tests/`.
 - Optional automatic merge of Dependabot security fixes.
 - Optional automatic patch release with each security fix that reaches users.
+- `template.toml`: a token can be limited to some files with `files`.
 
 ### Changed
 
