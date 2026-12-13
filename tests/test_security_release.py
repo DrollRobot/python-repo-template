@@ -1795,6 +1795,28 @@ def test_publish_command_exits_zero_when_the_head_moved(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("merged", [True, False])
+def test_publish_command_exits_zero_when_the_pull_request_is_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    merged: bool,
+) -> None:
+    gh = FakeGh()
+    plan = a_plan()
+    serve_publish(gh, plan)
+    gh.routes[PR_PATH]["state"] = "closed"
+    gh.routes[PR_PATH]["merged_at"] = "2026-12-12T00:00:00Z" if merged else None
+    (tmp_path / "plan.json").write_text(plan.to_json(), encoding="utf-8")
+    monkeypatch.setattr(sr, "find_gh", lambda: gh)
+    argv = ["publish", "--repo", REPO, "--plan-dir", str(tmp_path), "--pr-dir", str(tmp_path)]
+    assert sr.main([*argv, "--app-slug", "my-app"]) == 0
+    assert "#7" in capsys.readouterr().out
+    assert issubclass(sr.PullRequestClosed, sr.Superseded)
+    assert not any(call.split()[0] in {"POST", "PUT", "PATCH", "GRAPHQL"} for call in gh.calls)
+
+
+@pytest.mark.unit
 def test_refresh_records_every_failure_and_names_each() -> None:
     gh = FakeGh()
     for number in (5, 6, 7):

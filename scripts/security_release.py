@@ -1647,6 +1647,10 @@ class HeadMoved(Superseded):
     """The pull request's head is not where the plan was made."""
 
 
+class PullRequestClosed(Superseded):
+    """The pull request was merged or closed since the plan was made."""
+
+
 def wait_for_check(
     gh: Gh,
     repo: str,
@@ -2036,13 +2040,16 @@ def _require_pull_request(gh: Gh, repo: str, plan: Plan) -> None:
         plan: The plan.
 
     Raises:
-        ReleaseError: If anything differs.
+        PullRequestClosed: If the pull request is merged or closed.
+        ReleaseError: If anything else differs.
     """
     pr = gh.api("GET", f"/repos/{repo}/pulls/{plan.pr}")
     head = pr.get("head") or {}
+    if pr.get("state") != "open":
+        verb = "merged" if pr.get("merged_at") else "closed"
+        raise PullRequestClosed(f"#{plan.pr} was {verb} since the plan was made; nothing to do")
     if not (
-        pr.get("state") == "open"
-        and (pr.get("user") or {}).get("login") == DEPENDABOT
+        (pr.get("user") or {}).get("login") == DEPENDABOT
         and (pr.get("base") or {}).get("ref") == _MAIN
         and (head.get("repo") or {}).get("full_name") == repo
         and head.get("sha") == plan.head_sha
