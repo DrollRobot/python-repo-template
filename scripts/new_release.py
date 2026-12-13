@@ -531,9 +531,11 @@ def find_release_script(root: Path, name: str) -> Path | None:
 
 # <template-only feature="security_autorelease">
 # Release scripts also run in the security merge workflow, under the runner's
-# plain Python with a GitHub App token present. So they use only the standard
-# library and the project's own scripts/ helpers, and never call uv, pip or
-# anything that installs or builds dependencies.
+# plain Python, in a job that holds a GitHub App token. The workflow removes
+# GH_TOKEN and GITHUB_TOKEN from their environment. They stay standard-library
+# only, with the project's own scripts/ helpers, and never call uv, pip or
+# anything that installs or builds dependencies, so no third-party package
+# runs in that job.
 # </template-only>
 def release_script_command(script: Path, version: str) -> list[str]:
     """Build the command that runs a release script.

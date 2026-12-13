@@ -24,8 +24,9 @@ The workflow merges a pull request only when all of this holds:
 
 - Dependabot opened it.
 - It changes only `pyproject.toml` and `uv.lock`.
-- Every commit on it is Dependabot's or the App's. A commit from a person
-  stops it.
+- Every commit on it is Dependabot's or the App's, and signed by GitHub. A
+  commit from a person, or an unsigned one, stops the run with a failure
+  notice (see [When something fails](#when-something-fails)).
 - Every update in it is a minor or patch update.
 - The `CI summary` job passed on its last commit. The audit workflow is not
   counted: it fails while any package in `uv.lock` is vulnerable, and that
@@ -35,10 +36,19 @@ These wait for you, and the pull request is left assigned to you:
 
 - Major updates.
 - GitHub Actions updates.
-- Pull requests with a commit from someone other than Dependabot or the App.
 - Draft pull requests.
+- Pull requests that change a file other than `pyproject.toml` and `uv.lock`.
+- A package that `uv.lock` lists more than once and that the pull request
+  changes.
+- Pull requests where GitHub cuts short its list of commits or files, so they
+  cannot be checked.
+- With `security_autorelease`, a pull request that needs a release when `main`
+  has no release tag yet, or its version in `pyproject.toml` differs from the
+  last tag. A manual release clears both.
+- A pull request that carries a version bump but needs no release.
 
-The workflow comments once on a pull request that waits, with the reason.
+The workflow comments on a pull request that waits, with the reason. It posts
+each kind of comment once ("waits", and "conflict" below), not once per run.
 
 ### Releases
 
@@ -126,8 +136,11 @@ that starts it.
 ## The release-script rule
 
 The workflow runs your optional scripts in `scripts/release/` (`build.py`,
-`pre_tag.py`, `post_tag.py`) with the runner's plain Python, while the App's
-token is present. So each script must:
+`pre_tag.py`, `post_tag.py`) with the runner's plain Python, in a job that holds
+the App's token. The workflow takes `GH_TOKEN` and `GITHUB_TOKEN` out of the
+script's environment, so the script cannot use the App's token. The rule below
+keeps it that way: no third-party package ever runs in a job that holds the
+token. So each script must:
 
 - use only the standard library and the project's own `scripts/` helpers;
 - never call `uv`, `pip` or anything that installs or builds dependencies.
@@ -150,7 +163,8 @@ Steps there run after the token is made. In the `publish` job they run before
 `pre_tag.py`; in the `tag` job, before `post_tag.py`. The workflow is a
 `merge` file, so your steps survive template updates.
 
-Example: sign in to Azure so a release script can upload to it. Add the
+Example: sign in to Azure so a release script can upload to it. The script
+uses the runner's cloud sign-in, not the App's token. Add the
 permission to that job's `permissions` block, and the step at the marker:
 
 ```yaml
@@ -190,10 +204,24 @@ What the common causes mean:
 - **A conflict.** Merging `main` into a security pull request hit a conflict
   the workflow cannot resolve. It comments on the pull request. Resolve it
   yourself, or close the pull request and let Dependabot open a new one.
-- **CI failed.** The pull request breaks the build or the tests. Fix it on the
-  pull request branch, or close it. Once a person pushes a commit, the
+- **CI failed, or did not finish.** The pull request breaks the build or the
+  tests, or the `CI summary` job did not report within 30 minutes. Fix it on
+  the pull request branch, or close it. Once a person pushes a commit, the
   workflow no longer merges that pull request. Merge it yourself.
+- **A commit from a person, or not signed by GitHub.** The publish step
+  refuses to merge a pull request with such a commit, and the run fails. Read
+  the pull request yourself. Merge it by hand, or close it and let Dependabot
+  open a new one.
+- **A release script failed.** `build.py`, `pre_tag.py` or `post_tag.py` exited
+  with an error, and the failed step names it. Fix the script on `main`. A
+  failure in `build.py` or `pre_tag.py` happens before the merge. A failure in
+  `post_tag.py` happens after the merge and the tag, so the release exists:
+  finish what the script does by hand.
 - **A merge-back conflict outside `CHANGELOG.md`.** `develop` changed the same
-  lines as the release, usually in `uv.lock` or the version. The
-  `security-merge-back/...` pull request stays open. Merge `main` into
-  `develop` yourself and close it.
+  lines as the release, usually in `uv.lock` or the version. The workflow
+  stops before it pushes anything or opens a pull request. Merge `main` into
+  `develop` yourself.
+- **A merge-back pull request that stays open.** The `security-merge-back/...`
+  pull request is open when its `CI summary` job fails or does not report
+  within 30 minutes. Fix it, or merge `main` into `develop` yourself and
+  close it.
