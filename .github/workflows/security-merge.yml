@@ -49,6 +49,8 @@ jobs:
       main_sha: ${{ steps.select.outputs.main_sha }}
       main_clean: ${{ steps.select.outputs.main_clean }}
       tag_version: ${{ steps.select.outputs.tag_version }}
+      tag_sha: ${{ steps.select.outputs.tag_sha }}
+      released: ${{ steps.select.outputs.released }}
       merge_back: ${{ steps.select.outputs.merge_back }}
       stale_prs: ${{ steps.select.outputs.stale_prs }}
     steps:
@@ -113,6 +115,7 @@ jobs:
           HEAD_REF: ${{ needs.select.outputs.head_ref }}
           MAIN_SHA: ${{ needs.select.outputs.main_sha }}
           MAIN_CLEAN: ${{ needs.select.outputs.main_clean }}
+          RELEASED: ${{ needs.select.outputs.released }}
           AUTORELEASE_ON: ${{ env.AUTORELEASE == 'true' && 'true' || 'false' }}
           CONTAINER_ON: ${{ env.CONTAINER_JOB == 'true' && 'true' || 'false' }}
         run: |
@@ -125,6 +128,7 @@ jobs:
             --head-ref "$HEAD_REF" \
             --main-sha "$MAIN_SHA" \
             --main-clean "$MAIN_CLEAN" \
+            --released "$RELEASED" \
             --autorelease "$AUTORELEASE_ON" \
             --container "$CONTAINER_ON" \
             --repo "$GITHUB_REPOSITORY"
@@ -195,8 +199,11 @@ jobs:
             --app-slug "$APP_SLUG"
 
   refresh:
-    needs: select
-    if: needs.select.outputs.stale_prs != ''
+    # After the tag: the runs that merging main in starts read the tag.
+    needs: [select, tag]
+    if: >-
+      !cancelled() &&
+      needs.select.outputs.stale_prs != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -257,6 +264,14 @@ jobs:
           path: main
           persist-credentials: false
 
+      # The release commit, which is older than main's when an earlier tag was
+      # missed. post_tag runs from it.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.tag_sha }}
+          path: release
+          persist-credentials: false
+
       - name: Mint the App's token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -272,13 +287,13 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           VERSION: ${{ needs.select.outputs.tag_version }}
-          MAIN_SHA: ${{ needs.select.outputs.main_sha }}
+          TAG_SHA: ${{ needs.select.outputs.tag_sha }}
         run: |
           python3 main/scripts/security_release.py tag \
             --repo "$GITHUB_REPOSITORY" \
-            --main-dir main \
+            --main-dir release \
             --version "$VERSION" \
-            --sha "$MAIN_SHA"
+            --sha "$TAG_SHA"
 
   merge-back:
     needs: [select, tag]

@@ -234,6 +234,7 @@ def run(
     audit: Callable[[Path], str] = fake_audit,
     main_sha: str = "",
     head_sha: str = "",
+    released: str | None = None,
 ) -> Any:
     return sr.prepare(
         repo.main,
@@ -249,7 +250,29 @@ def run(
         repo="o/r",
         today=today,
         run_audit=audit,
+        released=released,
     )
+
+
+@pytest.mark.integration
+def test_prepare_counts_a_release_whose_tag_is_not_made_yet(repo: Repo) -> None:
+    repo.update_head(req="foo>=2")
+    repo.release_on_main("1.2.4")
+    sh(repo.main, "tag", "-d", "v1.2.4")
+    repo.merge_main()
+    assert run(repo).action == "wait"
+    plan = run(repo, released="1.2.4")
+    assert (plan.action, plan.version) == ("commit_release", "1.2.5")
+    changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "[1.2.5]: https://github.com/o/r/compare/v1.2.4...v1.2.5" in changelog
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("released", ["1.2", "v1.2.4", "1.2.4\n"])
+def test_prepare_refuses_a_badly_formed_release(repo: Repo, released: str) -> None:
+    repo.update_head(req="foo>=2")
+    with pytest.raises(ValueError, match="release"):
+        run(repo, released=released)
 
 
 @pytest.mark.integration
@@ -689,6 +712,7 @@ APP = "my-app"
 MAIN_SHA = "b" * 40
 DEP_OID = "c" * 40
 HEAD_SHA = "a" * 40
+TAG_REF = f"GET /repos/{REPO_NAME}/git/ref/tags/v1.2.4"
 
 
 class RecordingGh:
@@ -903,6 +927,7 @@ def test_tag_release_creates_an_annotated_tag_then_runs_post_tag(tmp_path: Path)
     )
     sha, tag_sha = "d" * 40, "e" * 40
     gh = RecordingGh()
+    gh.routes[TAG_REF] = sr.GhError("Not Found (HTTP 404)", 404)
     gh.routes[f"POST /repos/{REPO_NAME}/git/tags"] = {"sha": tag_sha}
 
     def made(body: Any) -> dict[str, str]:
@@ -922,6 +947,35 @@ def test_tag_release_creates_an_annotated_tag_then_runs_post_tag(tmp_path: Path)
         "sha": tag_sha,
     }
     assert (tmp_path / "post_tag.ran").read_text(encoding="utf-8") == "1.2.4"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("annotated", [True, False])
+def test_tag_release_is_done_when_the_tag_names_the_commit(tmp_path: Path, annotated: bool) -> None:
+    script = tmp_path / "scripts" / "release" / "post_tag.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import pathlib\npathlib.Path('post_tag.ran').write_text('x')\n")
+    sha, tag_sha = "d" * 40, "e" * 40
+    gh = RecordingGh()
+    if annotated:
+        gh.routes[TAG_REF] = {"object": {"type": "tag", "sha": tag_sha}}
+        gh.routes[f"GET /repos/{REPO_NAME}/git/tags/{tag_sha}"] = {
+            "object": {"type": "commit", "sha": sha}
+        }
+    else:
+        gh.routes[TAG_REF] = {"object": {"type": "commit", "sha": sha}}
+    sr.tag_release(gh, REPO_NAME, tmp_path, "1.2.4", sha)
+    assert not any(call.startswith("POST") for call in gh.calls)
+    assert not (tmp_path / "post_tag.ran").exists()
+
+
+@pytest.mark.integration
+def test_tag_release_refuses_a_tag_on_another_commit(tmp_path: Path) -> None:
+    gh = RecordingGh()
+    gh.routes[TAG_REF] = {"object": {"type": "commit", "sha": "f" * 40}}
+    with pytest.raises(sr.ReleaseError, match="another commit"):
+        sr.tag_release(gh, REPO_NAME, tmp_path, "1.2.4", "d" * 40)
+    assert not any(call.startswith("POST") for call in gh.calls)
 
 
 @pytest.mark.integration
@@ -960,6 +1014,7 @@ def test_tag_command_runs_post_tag_from_a_relative_directory(
     script.parent.mkdir(parents=True)
     script.write_text("import pathlib\npathlib.Path('post_tag.ran').write_text('ok')\n")
     gh = RecordingGh()
+    gh.routes[TAG_REF] = sr.GhError("Not Found (HTTP 404)", 404)
     gh.routes[f"POST /repos/{REPO_NAME}/git/tags"] = {"sha": "e" * 40}
     gh.routes[f"POST /repos/{REPO_NAME}/git/refs"] = {}
     monkeypatch.setattr(sr, "find_gh", lambda: gh)

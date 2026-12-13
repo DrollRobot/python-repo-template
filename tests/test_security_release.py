@@ -142,6 +142,8 @@ WORKFLOW_VALUES = {
     "APP_SLUG": "my-app",
     "STALE_PRS": "5 6",
     "VERSION": "1.2.4",
+    "TAG_SHA": "c" * 40,
+    "RELEASED": "",
 }
 _ENV_REFERENCE = re.compile(r"\$\{?(\w+)\}?")
 
@@ -577,6 +579,8 @@ class FakeGh:
 
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
         self.calls.append(f"LIST {path}")
+        if path.endswith("/pulls") and "/commits/" in path and path not in self.routes:
+            return []  # a commit no pull request holds, unless a test says otherwise
         reply = self.routes[path]
         items = list(reply() if callable(reply) else reply)
         if _PULL_LIST.search(path):
@@ -935,6 +939,62 @@ def test_select_no_tag_for_a_manual_release(main_repo: Path) -> None:
 
 
 @pytest.mark.unit
+def test_select_tags_the_release_commit_at_main(main_repo: Path) -> None:
+    gh = push_world(main_repo, from_dependabot=True)
+    chosen = sr.select(gh, REPO, "push", {}, main_repo)
+    assert chosen.tag_sha == sh(main_repo, "rev-parse", "HEAD")
+    assert chosen.outputs()["tag_sha"] == chosen.tag_sha
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("event_name", ["push", "workflow_dispatch", "pull_request_target"])
+def test_select_reports_a_workflow_release_at_main_on_every_event(
+    main_repo: Path, event_name: str
+) -> None:
+    gh, pr = push_world(main_repo, from_dependabot=True), a_pr()
+    serve_pr(gh, pr)
+    gh.routes[OPEN_MAIN] = [pr]
+    chosen = sr.select(gh, REPO, event_name, {"pull_request": pr}, main_repo)
+    assert chosen.released == "1.2.4"
+    assert chosen.outputs()["released"] == "1.2.4"
+    # Only push and manual runs tag.
+    assert chosen.tag_version == (None if event_name == "pull_request_target" else "1.2.4")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("from_dependabot", "version"), [(False, "1.2.4"), (True, "1.2.3")])
+def test_select_reports_no_release_at_main_for_a_manual_release_or_none(
+    main_repo: Path, from_dependabot: bool, version: str
+) -> None:
+    gh = push_world(main_repo, from_dependabot=from_dependabot, version=version)
+    assert sr.select(gh, REPO, "push", {}, main_repo).released is None
+
+
+@pytest.mark.unit
+def test_select_retries_a_tag_missed_before_main_moved(main_repo: Path) -> None:
+    gh = push_world(main_repo, from_dependabot=True)
+    release = sh(main_repo, "rev-parse", "HEAD")
+    later = commit_release(main_repo, "1.2.4", "1.0.2")
+    gh.routes[f"/repos/{REPO}/commits/{later}/pulls"] = [merged_dependabot_pr(9)]
+    chosen = sr.select(gh, REPO, "push", {}, main_repo)
+    assert (chosen.tag_version, chosen.tag_sha) == ("1.2.4", release)
+    assert chosen.released is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("newer", ["tagged", "manual"])
+def test_select_does_not_retry_behind_a_newer_release(main_repo: Path, newer: str) -> None:
+    gh = push_world(main_repo, from_dependabot=True)
+    later = commit_release(main_repo, "1.2.5", "1.0.2")
+    gh.routes[f"/repos/{REPO}/commits/{later}/pulls"] = []
+    if newer == "tagged":
+        gh.routes[f"/repos/{REPO}/commits/{later}/pulls"] = [merged_dependabot_pr(9)]
+        sh(main_repo, "tag", "-a", "v1.2.5", "-m", "v1.2.5")
+    chosen = sr.select(gh, REPO, "push", {}, main_repo)
+    assert (chosen.tag_version, chosen.tag_sha) == (None, None)
+
+
+@pytest.mark.unit
 def test_select_on_push_wants_a_merge_back_after_a_dependabot_merge(main_repo: Path) -> None:
     gh = push_world(main_repo, from_dependabot=True)
     first = sh(main_repo, "rev-parse", "HEAD~1")
@@ -1071,6 +1131,8 @@ def test_selection_outputs_are_strings() -> None:
         "merge_back": "false",
         "reason": "line one line two",
         "stale_prs": "",
+        "tag_sha": "",
+        "released": "",
     }
 
 

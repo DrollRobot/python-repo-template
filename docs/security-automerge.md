@@ -90,7 +90,8 @@ The merge to `main` starts a run that tags the release, runs
 pull request on a `security-merge-back/...` branch. The pull request merges
 itself once CI passes. If only `CHANGELOG.md` conflicts, the workflow
 resolves it: your unreleased entries stay under `[Unreleased]` and the new
-release section goes below them.
+release section goes below them. If the tag is not made, the next push to
+`main`, or a manual run of the workflow, makes it.
 
 Before a manual release, pull `main` and `develop`. The workflow may have
 released since you last looked, and a merge-back pull request may still be

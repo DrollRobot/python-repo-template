@@ -711,10 +711,15 @@ class Selection:
         main_clean: Whether every commit on ``main`` since the last tag came from
             a Dependabot pull request.
         tag_version: A release version on ``main`` that has no tag yet, or None.
+            Only filled on push and manual runs.
         merge_back: Whether ``main`` needs merging back into ``develop``.
         reason: A one-line explanation.
         stale_prs: Qualifying pull requests whose branch lacks the latest commit
             on ``main``. Only filled on push and manual runs.
+        tag_sha: The commit to tag as ``tag_version``, or None.
+        released: The version of a release this workflow made at ``main``'s
+            commit, tagged yet or not, or None. ``prepare`` counts it as the last
+            release, since the tag job may not have run yet.
     """
 
     pr: int | None
@@ -726,6 +731,8 @@ class Selection:
     merge_back: bool
     reason: str
     stale_prs: tuple[int, ...] = ()
+    tag_sha: str | None = None
+    released: str | None = None
 
     def outputs(self) -> dict[str, str]:
         """Write the fields as strings for ``$GITHUB_OUTPUT``.
@@ -752,6 +759,8 @@ class Selection:
             "merge_back": text(self.merge_back),
             "reason": text(self.reason),
             "stale_prs": " ".join(str(number) for number in self.stale_prs),
+            "tag_sha": text(self.tag_sha),
+            "released": text(self.released),
         }
 
 
@@ -1002,22 +1011,52 @@ def _last_tag(git_dir: Path, sha: str) -> str | None:
     return tag if _TAG.fullmatch(tag) else None
 
 
-def _tag_version(git_dir: Path, main_sha: str) -> str | None:
-    """Find a release on ``main`` whose tag is missing.
+def _version_change(git_dir: Path, sha: str) -> str | None:
+    """Read the version a commit sets, when it differs from its first parent's.
 
     Args:
-        git_dir: A checkout of ``main`` with its tags.
+        git_dir: A checkout of ``main``.
+        sha: The commit.
+
+    Returns:
+        The version, or None when it is unchanged, missing, or not ``X.Y.Z`` (the
+        workflow only makes ``X.Y.Z``).
+    """
+    version = _project_version(git_dir, sha)
+    if version is None or _PLAN_VERSION.fullmatch(version) is None:
+        return None
+    return None if version == _project_version(git_dir, f"{sha}^") else version
+
+
+def _untagged_release(gh: Gh, repo: str, git_dir: Path, main_sha: str) -> tuple[str, str] | None:
+    """Find a release this workflow made on ``main`` whose tag is missing.
+
+    It looks back along ``main``'s first parents, since the last tag, for the
+    newest commit that changes the version. So a tag missed earlier (a failed
+    run, say) is made by a later run, until a newer release comes.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        git_dir: A checkout of ``main`` with its history and tags.
         main_sha: The commit ``main`` is at.
 
     Returns:
-        The version if it differs from the parent commit's and has no tag, else None.
+        The version and the commit to tag, or None when the newest version change
+        has a tag or did not come from a Dependabot pull request.
     """
-    version = _project_version(git_dir, main_sha)
-    if version is None or version == _project_version(git_dir, f"{main_sha}^"):
+    tag = _last_tag(git_dir, main_sha)
+    if tag is None:
         return None
-    if _git(git_dir, "tag", "-l", f"v{version}").stdout.strip():
-        return None
-    return version
+    history = _git(git_dir, "rev-list", "--first-parent", f"{tag}..{main_sha}").stdout.split()
+    for sha in history:
+        version = _version_change(git_dir, sha)
+        if version is None:
+            continue
+        if _git(git_dir, "tag", "-l", f"v{version}").stdout.strip():
+            return None
+        return (version, sha) if dependabot_pr_for(gh, repo, sha) is not None else None
+    return None
 
 
 def _wants_merge_back(gh: Gh, repo: str, git_dir: Path, main_sha: str) -> bool:
@@ -1073,10 +1112,14 @@ def select(
     main_sha = _git(git_dir, "rev-parse", "HEAD").stdout.strip()
     project = _project_name(git_dir)
     clean = main_clean_since(gh, repo, _last_tag(git_dir, main_sha), main_sha, git_dir)
-    tag_version, merge_back = None, False
-    if event_name != "pull_request_target" and dependabot_pr_for(gh, repo, main_sha) is not None:
-        tag_version = _tag_version(git_dir, main_sha)
-        merge_back = _wants_merge_back(gh, repo, git_dir, main_sha)
+    from_dependabot = dependabot_pr_for(gh, repo, main_sha) is not None
+    released = _version_change(git_dir, main_sha) if from_dependabot else None
+    untagged: tuple[str, str] | None = None
+    merge_back = False
+    if event_name != "pull_request_target":
+        untagged = _untagged_release(gh, repo, git_dir, main_sha)
+        merge_back = from_dependabot and _wants_merge_back(gh, repo, git_dir, main_sha)
+    tag_version, tag_sha = untagged or (None, None)
     if event_name == "pull_request_target":
         numbers = [int(event["pull_request"]["number"])]
     else:
@@ -1116,6 +1159,8 @@ def select(
             merge_back=merge_back,
             reason="; ".join(waiting) or "no open pull request into main",
             stale_prs=stale_prs,
+            tag_sha=tag_sha,
+            released=released,
         )
     return Selection(
         pr=int(chosen["number"]),
@@ -1127,6 +1172,8 @@ def select(
         merge_back=merge_back,
         reason=f"pull request #{chosen['number']} qualifies",
         stale_prs=stale_prs,
+        tag_sha=tag_sha,
+        released=released,
     )
 
 
@@ -1444,6 +1491,7 @@ def prepare(
     repo: str,
     today: date,
     run_audit: Callable[[Path], str] | None = None,
+    released: str | None = None,
 ) -> Plan:
     """Decide what to do for a pull request, and write the plan.
 
@@ -1466,16 +1514,21 @@ def prepare(
         today: The release date for a new release section.
         run_audit: Runs ``uv audit`` in a directory and returns its output; the
             real ``uv audit`` when None.
+        released: The version of a release this workflow made at ``main_sha``
+            (``Selection.released``), or None. It counts as the last release,
+            since its tag may not exist yet.
 
     Returns:
         The plan.
 
     Raises:
         RuntimeError: If ``uv`` fails.
-        ValueError: If a checkout is not at the commit it was said to be at, or a
-            file cannot be read as expected.
+        ValueError: If a checkout is not at the commit it was said to be at, a
+            file cannot be read as expected, or ``released`` is not ``X.Y.Z``.
         subprocess.CalledProcessError: If git fails unexpectedly.
     """
+    if released is not None and _PLAN_VERSION.fullmatch(released) is None:
+        raise ValueError(f"Bad release version: {released!r}")
     out_dir.mkdir(parents=True, exist_ok=True)
     for stale in ("plan.json", *RELEASE_FILES):
         (out_dir / stale).unlink(missing_ok=True)
@@ -1493,6 +1546,7 @@ def prepare(
         repo=repo,
         today=today,
         run_audit=run_audit or uv_audit,
+        released=released,
     )
     (out_dir / "plan.json").write_text(plan.to_json(), encoding="utf-8", newline="\n")
     return plan
@@ -1513,6 +1567,7 @@ def _decide(
     repo: str,
     today: date,
     run_audit: Callable[[Path], str],
+    released: str | None,
 ) -> Plan:
     """Work out the plan for ``prepare``, writing the release files when it needs them.
 
@@ -1530,6 +1585,7 @@ def _decide(
         repo: ``owner/name``.
         today: The release date for a new release section.
         run_audit: Runs ``uv audit``.
+        released: A release this workflow made at ``main_sha``, or None.
 
     Returns:
         The plan.
@@ -1571,13 +1627,16 @@ def _decide(
             return plan("merge", "releases are off for this project")
         return plan("merge", "the update does not reach users")
     tag = _last_tag(main_dir, main_sha)
-    if tag is None:
+    # A release this workflow just made at main counts, whether its tag exists yet or not.
+    last_tag = f"v{released}" if released is not None else tag
+    if last_tag is None:
         return plan("wait", "there is no release tag on main, so it cannot release")
-    version = next_patch(tag)
-    last = tag[1:]
+    version = next_patch(last_tag)
+    last = last_tag[1:]
     if on_main != last:
         return plan(
-            "wait", f"main is at version {on_main} but the last tag is {tag}; release by hand first"
+            "wait",
+            f"main is at version {on_main} but the last tag is {last_tag}; release by hand first",
         )
     if not main_clean:
         return plan(
@@ -2389,6 +2448,9 @@ def refresh(gh: Gh, repo: str, prs: Sequence[int], app_slug: str, work_dir: Path
 def tag_release(gh: Gh, repo: str, main_dir: Path, version: str, sha: str) -> None:
     """Tag a release commit on ``main``, then run the project's ``post_tag`` step.
 
+    When the tag already names this commit, another run made it, and nothing is
+    done: that run also ran ``post_tag``.
+
     Args:
         gh: GitHub, with the App's token.
         repo: ``owner/name``.
@@ -2397,12 +2459,19 @@ def tag_release(gh: Gh, repo: str, main_dir: Path, version: str, sha: str) -> No
         sha: The release commit.
 
     Raises:
-        ReleaseError: If the version or the commit is badly formed, or the step fails.
+        ReleaseError: If the version or the commit is badly formed, the tag names
+            another commit, or the step fails.
     """
     if _PLAN_VERSION.fullmatch(version) is None:
         raise ReleaseError(f"Bad version: {version!r}")
     if _SHA.fullmatch(sha) is None:
         raise ReleaseError(f"Bad commit: {sha!r}")
+    tagged = _tagged_commit(gh, repo, f"v{version}")
+    if tagged == sha:
+        sys.stdout.write(f"v{version} already names {sha}: nothing to do\n")
+        return
+    if tagged is not None:
+        raise ReleaseError(f"v{version} already names another commit, {tagged}")
     tag = gh.api(
         "POST",
         f"/repos/{repo}/git/tags",
@@ -2410,6 +2479,31 @@ def tag_release(gh: Gh, repo: str, main_dir: Path, version: str, sha: str) -> No
     )
     gh.api("POST", f"/repos/{repo}/git/refs", {"ref": f"refs/tags/v{version}", "sha": tag["sha"]})
     run_release_script(main_dir, "post_tag", version)
+
+
+def _tagged_commit(gh: Gh, repo: str, tag: str) -> str | None:
+    """Find the commit a tag names.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        tag: The tag's name, such as ``v1.2.4``.
+
+    Returns:
+        The commit, or None when there is no such tag.
+
+    Raises:
+        GhError: If a call fails for another reason than a missing tag.
+    """
+    try:
+        target = gh.api("GET", f"/repos/{repo}/git/ref/tags/{tag}")["object"]
+    except GhError as error:
+        if error.status == 404:
+            return None
+        raise
+    if target.get("type") == "tag":
+        target = gh.api("GET", f"/repos/{repo}/git/tags/{target['sha']}")["object"]
+    return str(target.get("sha"))
 
 
 def _bot_identity(gh: Gh, app_slug: str) -> list[str]:
@@ -2714,6 +2808,7 @@ def _run_prepare(args: argparse.Namespace) -> int:
         repo=args.repo,
         today=datetime.now(UTC).date(),
         run_audit=uv_audit,
+        released=args.released or None,
     )
     outputs = {"action": plan.action, "release": "true" if plan.release else "false"}
     write_outputs(outputs, os.environ.get("GITHUB_OUTPUT"))
@@ -2856,6 +2951,7 @@ def _parser() -> argparse.ArgumentParser:
     plan.add_argument("--repo", required=True, help="OWNER/NAME")
     for option in ("--main-clean", "--autorelease", "--container"):
         plan.add_argument(option, required=True, type=_truth, metavar="true|false")
+    plan.add_argument("--released", default="", help="select's released version, or empty")
     plan.set_defaults(run=_run_prepare)
     pub = commands.add_parser("publish", help="carry out the plan on its pull request")
     for option in ("--repo", "--app-slug"):
