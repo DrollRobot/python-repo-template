@@ -106,6 +106,13 @@ def test_docs_build_keeps_no_token_and_no_cache() -> None:
 
 
 @pytest.mark.unit
+def test_docs_build_installs_only_the_docs_tools() -> None:
+    """The build installs the docs group alone: no dev tools run in the job that is published."""
+    runs = [step.get("run", "") for step in _steps("build")]
+    assert "uv sync --locked --no-default-groups --group docs" in runs
+
+
+@pytest.mark.unit
 def test_docs_build_uses_zensical_in_strict_mode() -> None:
     """The site is built with Zensical, and a broken link or anchor stops the publish."""
     runs = [step.get("run", "") for step in _steps("build")]

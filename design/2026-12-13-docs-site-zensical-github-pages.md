@@ -244,8 +244,10 @@ second moves the build to Zensical, which depends on the first.
 2. Install uv with `enable-cache: false`. The published build reads no files
    that another workflow saved.
 3. The private-deps steps, unchanged, inside their template-only block.
-4. `uv sync --locked --group docs`. `--locked` installs only the versions and
-   file hashes in `uv.lock`.
+4. `uv sync --locked --no-default-groups --group docs`. `--locked` installs
+   only the versions and file hashes in `uv.lock`. `--no-default-groups` leaves
+   out the `dev` group, so no dev tool runs in the job whose output is
+   published.
 5. Build the site into `site/`: `uv run mkdocs build` in the first commit,
    `uv run zensical build --strict` in the second (design call: a broken link
    stops the publish, as `--strict` already does before a release).
