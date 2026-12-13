@@ -22,7 +22,7 @@ tools in the Python ecosystem.
 - **ruff** for linting and formatting. Fast.
 - **mypy** for static type checking.
 - **vulture** for dead code detection.
-- **pytest** for testing.
+- **pytest** for testing. Runs tests in parallel with **pytest-xdist**.
 - **mkdocs** for documentation. Integrates easily with GitHub Pages for hosting.
 - **keyring** for local credential storage (optional backend). Cross-platform. Allows
    never keeping secrets in the repo.
@@ -42,6 +42,15 @@ Some of the design choices I've made for this project:
   environment variable override, for CI. A config command creates and edits the file.
   See the [config system](https://drollrobot.github.io/python_repo_template/config-system/)
   docs.
+- **Azure container jobs.** An optional feature that runs the package as one or more
+  scheduled Azure Container Apps jobs. CI builds the image and points the jobs at it.
+  See the [container job](https://drollrobot.github.io/python_repo_template/container-job/)
+  docs.
+- **Automatic security releases.** Optional features that merge Dependabot security fixes
+  once CI passes, and release a patch version when a fix reaches the package's users. No
+  manual steps after a one-time setup. See the
+  [security auto-merge](https://drollrobot.github.io/python_repo_template/security-automerge/)
+  docs.
 
 # Documentation
 https://drollrobot.github.io/python_repo_template/
@@ -51,4 +60,5 @@ https://drollrobot.github.io/python_repo_template/
 - [Config system](https://drollrobot.github.io/python_repo_template/config-system/): how a project's settings and secrets work.
 - [Private dependencies](https://drollrobot.github.io/python_repo_template/private-dependencies/): let CI and Dependabot read private git dependencies.
 - [Container job](https://drollrobot.github.io/python_repo_template/container-job/): run the package as one or more scheduled Azure Container Apps jobs.
+- [Security auto-merge](https://drollrobot.github.io/python_repo_template/security-automerge/): merge and release Dependabot security fixes with no manual steps.
 - [Changing the template](https://drollrobot.github.io/python_repo_template/changing-the-template/): for the template's maintainers.
