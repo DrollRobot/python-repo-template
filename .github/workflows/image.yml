@@ -109,17 +109,16 @@ jobs:
         run: |
           az acr login --name "$REGISTRY"
           repository="$REGISTRY.azurecr.io/$NAME"
-          # A push to main with no release (a security fix merged without one, for
-          # example) has the version of an image already in the registry. Push
-          # nothing then, and point the jobs at that released image, so a merge
-          # that changes no packages leaves the image and the jobs alone.
+          # <template-only feature="security_autorelease">
+          # A security fix merged to main without a release keeps the version of
+          # an image already in the registry. Push nothing then, and set no image
+          # output, so the next step leaves the jobs alone: they keep the image
+          # they run, such as the latest weekly rebuild, not the release build.
           if [ "$GITHUB_EVENT_NAME" = push ]; then
-            digest=""
             if digest=$(az acr manifest show-metadata --registry "$REGISTRY" \
                 --name "$NAME:$VERSION" --query digest -o tsv 2>"$RUNNER_TEMP/acr-error.txt") \
                 && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "The registry already has $NAME:$VERSION ($digest). Pushing nothing."
-              echo "image=$repository@$digest" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             # A missing tag is the normal case. Any other failure is worth a look,
@@ -130,6 +129,7 @@ jobs:
               cat "$RUNNER_TEMP/acr-error.txt"
             fi
           fi
+          # </template-only>
           # The image tags are for people looking an image up. A rebuild keeps the
           # release's version and commit image tags on the release build.
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
@@ -153,7 +153,8 @@ jobs:
           echo "image=$pushed" >> "$GITHUB_OUTPUT"
 
       - name: Point the jobs at the new image
-        if: env.PUBLISH == 'true'
+        # No image output: the push step found the version already published.
+        if: env.PUBLISH == 'true' && steps.push.outputs.image != ''
         env:
           # Every job's name, space-separated; container_deploy/container_job.py sets it.
           JOBS: ${{ vars.CONTAINER_APP_JOBS }}

@@ -83,7 +83,9 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 0
-    # With private git dependencies (the registries block above), uncomment:
+    # If the project uses private git dependencies, add the github-private
+    # registry (type git, url https://github.com) to a top-level registries
+    # block, and uncomment:
     # registries: [github-private]
 
   # </template-only>
