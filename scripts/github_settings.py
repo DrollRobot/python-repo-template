@@ -11,8 +11,9 @@ What it does, and prints one line for each change it makes:
        none. It asks first, and only in a terminal. You click "Create" on one GitHub page and
        install the App on a second one. The App's private key goes straight into a repo
        secret and never touches the disk.
-    4. Creates the rulesets it owns, found by name, if they are missing. Other rulesets are
-       left alone. Private repos on GitHub Free have no rulesets, so it skips them and says so.
+    4. Creates the rulesets it owns, found by name, if they are missing, and updates them
+       when they differ from what it sets. Other rulesets are left alone. Private repos on
+       GitHub Free have no rulesets, so it skips them and says so.
 
 It exits 0 when done. It exits 1 with an ERROR line on stderr when it cannot finish: ``gh``
 missing or logged out, the repo not on GitHub yet, or a login without admin rights.
@@ -44,6 +45,8 @@ CLIENT_ID_VAR = "RELEASE_APP_CLIENT_ID"
 APP_ID_VAR = "RELEASE_APP_ID"
 KEY_SECRET = "RELEASE_APP_PRIVATE_KEY"  # noqa: S105  (the name of a secret, not a secret)
 CHECK_NAME = "CI summary"
+# The GitHub Actions app: only a check it reports counts.
+ACTIONS_APP_ID = 15368
 # GitHub's built-in "Admin" repository role. The id is community-documented, not official.
 ADMIN_ROLE_ID = 5
 RULESET_PREFIX = "security-automerge"
@@ -671,11 +674,15 @@ def _admin_bypass() -> dict[str, Any]:
     return {"actor_type": "RepositoryRole", "actor_id": ADMIN_ROLE_ID, "bypass_mode": "always"}
 
 
-def _branch_ruleset(branch: str) -> dict[str, Any]:
+def _branch_ruleset(branch: str, *, up_to_date: bool) -> dict[str, Any]:
     """A ruleset that needs a pull request and a passing CI summary for one branch.
+
+    Only GitHub Actions may report the CI summary, so no other app can post a passing check.
 
     Args:
         branch: The branch name.
+        up_to_date: Whether a pull request must hold the branch's latest commit before it
+            merges, so the check ran on the code that lands.
 
     Returns:
         The ruleset body.
@@ -700,8 +707,10 @@ def _branch_ruleset(branch: str) -> dict[str, Any]:
             {
                 "type": "required_status_checks",
                 "parameters": {
-                    "strict_required_status_checks_policy": False,
-                    "required_status_checks": [{"context": CHECK_NAME}],
+                    "strict_required_status_checks_policy": up_to_date,
+                    "required_status_checks": [
+                        {"context": CHECK_NAME, "integration_id": ACTIONS_APP_ID}
+                    ],
                 },
             },
         ],
@@ -732,9 +741,10 @@ def _tag_ruleset(name: str, rules: list[str], bypass: list[dict[str, Any]]) -> d
 def desired_rulesets(app_id: int | None) -> list[dict[str, Any]]:
     """The rulesets this script owns.
 
-    Tag creation is limited to admins and the App, so it is left out until the App exists.
-    Tag update and delete are a separate ruleset with no bypass, because an account exempt
-    from a ruleset is exempt from every rule in it.
+    A pull request to ``main`` must be up to date with it, as releases land there. Tag
+    creation is limited to admins and the App, so it is left out until the App exists. Tag
+    update and delete are a separate ruleset with no bypass, because an account exempt from a
+    ruleset is exempt from every rule in it.
 
     Args:
         app_id: The release App's id, or None when there is no App yet.
@@ -742,7 +752,10 @@ def desired_rulesets(app_id: int | None) -> list[dict[str, Any]]:
     Returns:
         The ruleset bodies, in creation order.
     """
-    rulesets = [_branch_ruleset("main"), _branch_ruleset("develop")]
+    rulesets = [
+        _branch_ruleset("main", up_to_date=True),
+        _branch_ruleset("develop", up_to_date=False),
+    ]
     if app_id is not None:
         app = {"actor_type": "Integration", "actor_id": app_id, "bypass_mode": "always"}
         rulesets.append(_tag_ruleset("tag create", ["creation"], [_admin_bypass(), app]))
@@ -750,8 +763,39 @@ def desired_rulesets(app_id: int | None) -> list[dict[str, Any]]:
     return rulesets
 
 
+def _holds(actual: Any, wanted: Any) -> bool:
+    """Whether a value GitHub returned holds everything a wanted value sets.
+
+    GitHub adds fields and defaults of its own to a ruleset, so extra keys in a dict are
+    allowed. A list must have the same length, and each wanted item must be held by some
+    item, in any order.
+
+    Args:
+        actual: The value GitHub returned.
+        wanted: The value this script sets.
+
+    Returns:
+        True when nothing the script sets is missing or different.
+    """
+    if isinstance(wanted, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and _holds(actual[key], value) for key, value in wanted.items()
+        )
+    if isinstance(wanted, list):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(wanted)
+            and all(any(_holds(item, value) for item in actual) for value in wanted)
+        )
+    return bool(actual == wanted)
+
+
 def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
-    """Create the rulesets that are missing; leave every other ruleset alone.
+    """Create the rulesets that are missing and update the ones that differ.
+
+    Only the rulesets this script owns, found by name, are read or changed. An owned ruleset
+    is updated when it lacks a setting this script makes, such as a new App in its bypass
+    list. Every other ruleset is left alone.
 
     Args:
         gh: The GitHub client.
@@ -766,12 +810,19 @@ def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
             return ["rulesets skipped: private repos on GitHub Free have none"]
         return ["rulesets skipped: plan not confirmed, so rulesets may not be available"]
     path = f"/repos/{repo.full_name}/rulesets"
-    existing = {item["name"] for item in _pages(gh, path)}
+    # The list holds no rules or bypass list; the details of each owned ruleset do.
+    existing = {item["name"]: item["id"] for item in _pages(gh, path)}
     lines = []
     for ruleset in desired_rulesets(app_id):
-        if ruleset["name"] not in existing:
+        name = ruleset["name"]
+        if name not in existing:
             gh.api("POST", path, ruleset)
-            lines.append(f"created ruleset '{ruleset['name']}'")
+            lines.append(f"created ruleset '{name}'")
+            continue
+        url = f"{path}/{existing[name]}"
+        if not _holds(gh.api("GET", url), ruleset):
+            gh.api("PUT", url, ruleset)
+            lines.append(f"updated ruleset '{name}'")
     return lines
 
 

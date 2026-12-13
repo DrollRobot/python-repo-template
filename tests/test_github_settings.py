@@ -363,7 +363,13 @@ def test_desired_rulesets_branch_rules() -> None:
         pull = next(r for r in ruleset["rules"] if r["type"] == "pull_request")
         assert pull["parameters"]["required_approving_review_count"] == 0
         checks = next(r for r in ruleset["rules"] if r["type"] == "required_status_checks")
-        assert checks["parameters"]["strict_required_status_checks_policy"] is False
+        # Only GitHub Actions may report the check, so no other app can fake a pass.
+        assert checks["parameters"]["required_status_checks"] == [
+            {"context": "CI summary", "integration_id": 15368}
+        ]
+        # main takes a change only once it is tested on top of main.
+        strict = checks["parameters"]["strict_required_status_checks_policy"]
+        assert strict is (branch == "main")
 
 
 @pytest.mark.unit
@@ -383,10 +389,27 @@ def test_desired_rulesets_tags() -> None:
     assert protect["bypass_actors"] == []
 
 
+def serve_rulesets(
+    rulesets: list[dict[str, Any]], **extra: Any
+) -> tuple[list[dict[str, Any]], dict[Key, Any]]:
+    """The list GitHub gives for these rulesets, and the routes for each one's details.
+
+    The list holds no rules, conditions or bypass list; GitHub adds fields of its own to the
+    details, which ``extra`` stands for.
+    """
+    listed, routes = [], {}
+    for number, ruleset in enumerate(rulesets, start=1):
+        listed.append({"id": number, "name": ruleset["name"], "source_type": "Repository"})
+        routes[("GET", f"/repos/o/r/rulesets/{number}")] = {"id": number, **ruleset, **extra}
+    return listed, routes
+
+
 @pytest.mark.unit
 def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
-    existing = [{"id": 1, "name": "security-automerge: main"}, {"id": 2, "name": "someone else's"}]
-    gh = FakeGh({("GET", RULESETS_URL): existing})
+    main = by_name(gs.desired_rulesets(7))["security-automerge: main"]
+    other = {"name": "someone else's", "bypass_actors": []}
+    existing, details = serve_rulesets([main, other])
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
     lines = gs.ensure_rulesets(gh, a_repo(), 7)
     posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
     assert posted == [
@@ -400,9 +423,42 @@ def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
 
 @pytest.mark.unit
 def test_ensure_rulesets_changes_nothing_when_all_exist() -> None:
-    existing = [{"id": i, "name": r["name"]} for i, r in enumerate(gs.desired_rulesets(7))]
-    gh = FakeGh({("GET", RULESETS_URL): existing})
+    # GitHub fills in fields and defaults of its own; those are no reason to update.
+    existing, details = serve_rulesets(
+        gs.desired_rulesets(7), source="o/r", current_user_can_bypass="always"
+    )
+    pull = details[("GET", "/repos/o/r/rulesets/1")]["rules"][0]["parameters"]
+    pull["allowed_merge_methods"] = ["merge", "squash", "rebase"]
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
     assert gs.ensure_rulesets(gh, a_repo(), 7) == []
+    assert not [call for call in gh.calls if call[0] != "GET"]
+
+
+@pytest.mark.unit
+def test_ensure_rulesets_updates_an_owned_ruleset_that_differs() -> None:
+    wanted = gs.desired_rulesets(7)
+    old = [json.loads(json.dumps(ruleset)) for ruleset in wanted]
+    # An older App in the tag create bypass list, and main from before it was strict.
+    old[2]["bypass_actors"][1]["actor_id"] = 3
+    old[0]["rules"][1]["parameters"]["strict_required_status_checks_policy"] = False
+    existing, details = serve_rulesets(old)
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
+    lines = gs.ensure_rulesets(gh, a_repo(), 7)
+    puts = [(path, body) for method, path, body in gh.calls if method == "PUT"]
+    assert puts == [("/repos/o/r/rulesets/1", wanted[0]), ("/repos/o/r/rulesets/3", wanted[2])]
+    assert lines == [
+        "updated ruleset 'security-automerge: main'",
+        "updated ruleset 'security-automerge: tag create'",
+    ]
+    assert not [call for call in gh.calls if call[0] == "POST"]
+
+
+@pytest.mark.unit
+def test_ensure_rulesets_never_reads_or_changes_other_rulesets() -> None:
+    existing, details = serve_rulesets([*gs.desired_rulesets(7), {"name": "someone else's"}])
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
+    assert gs.ensure_rulesets(gh, a_repo(), 7) == []
+    assert gh.count("GET", f"/repos/o/r/rulesets/{len(existing)}") == 0
 
 
 @pytest.mark.unit
@@ -498,13 +554,17 @@ def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free() -> None:
 
 @pytest.mark.unit
 def test_ensure_rulesets_reads_every_page_of_existing_rulesets() -> None:
-    first = [{"name": f"other {i}"} for i in range(99)] + [{"name": "security-automerge: main"}]
+    wanted = by_name(gs.desired_rulesets(None))
+    first = [{"id": 1000 + i, "name": f"other {i}"} for i in range(99)]
+    first.append({"id": 1, "name": "security-automerge: main"})
     gh = FakeGh(
         {
             ("GET", RULESETS_URL): first,
             ("GET", "/repos/o/r/rulesets?per_page=100&page=2"): [
-                {"name": "security-automerge: develop"}
+                {"id": 2, "name": "security-automerge: develop"}
             ],
+            ("GET", "/repos/o/r/rulesets/1"): wanted["security-automerge: main"],
+            ("GET", "/repos/o/r/rulesets/2"): wanted["security-automerge: develop"],
         }
     )
     gs.ensure_rulesets(gh, a_repo(), None)

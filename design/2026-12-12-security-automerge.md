@@ -170,9 +170,12 @@ GitHub repo match what the feature needs, using the maintainer's own `gh` login:
    missing (design call: an App registration should not start unasked in the
    middle of a sync or release).
 4. Public repos only, rulesets owned by the script and found by name. The
-   script creates them if missing and leaves other rulesets alone:
-   - `main`: changes need a pull request and a passing CI summary check. Repo
-     admins may bypass, so `new_release.py` keeps working. The App may not.
+   script creates them if missing, updates them when they differ from what it
+   sets (such as a new App in the bypass list), and leaves other rulesets
+   alone. Only GitHub Actions may report the CI summary check:
+   - `main`: changes need a pull request, up to date with `main`, and a passing
+     CI summary check. Repo admins may bypass, so `new_release.py` keeps
+     working. The App may not.
    - `develop`: changes need a pull request and a passing CI summary check.
      Repo admins may bypass. The App may not.
    - `v*` tags, creating: only repo admins and the App.
