@@ -21,6 +21,10 @@ changes (see the [README](README.md)).
 - `AGENTS.TESTING.md` has agents skip `slow` tests before each commit, and run
   only the `live` tests that cover their change. The full suite runs before a
   push or a release.
+- Unaudited detect-secrets findings block the push, not the commit. The new
+  `secrets-push-check` pre-push hook checks every unpushed commit, so a finding
+  added and then removed before the push is also refused. Audit labels must be
+  committed before the push.
 
 ### Fixed
 

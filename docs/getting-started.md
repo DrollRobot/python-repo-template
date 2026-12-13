@@ -66,7 +66,7 @@ git commit
 git switch -c develop                            # work lands here; main takes releases
 ```
 
-The pre-commit hooks refuse the commit until every baseline entry is audited.
+The pre-commit hooks refuse a push until every finding in the commits being pushed is audited.
 Pull requests and Dependabot target `develop`; a release merges it into `main`.
 
 Then write some code. To bring in the template's later changes, see

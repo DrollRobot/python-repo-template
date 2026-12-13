@@ -31,12 +31,6 @@
 #                        update the baseline on Windows the way CI does.
 #                        Requires a baseline file; create it once with:
 #                          uv run detect-secrets scan > .secrets.baseline
-#   secrets-baseline-audited
-#                     -- fails the commit if any .secrets.baseline entry has
-#                        not been audited as a false positive (blocks blindly
-#                        regenerated baselines from smuggling a real secret
-#                        past the detect-secrets hook); fix with:
-#                          uv run detect-secrets audit .secrets.baseline
 #   no-inline-secret-suppressions
 #                     -- fails the commit if any file in the repo contains an
 #                        inline detect-secrets suppression pragma (runs the
@@ -51,6 +45,14 @@
 # Pre-push hooks (run once on `git push`, slower whole-repo gates):
 #   uv-lock-check     -- fails if uv.lock is out of sync with pyproject.toml
 #   uv-audit          -- fails on known-vulnerable dependencies (needs network)
+#   secrets-push-check
+#                     -- fails the push if any detect-secrets finding in the
+#                        commits being pushed has not been audited as a false
+#                        positive, or if an unpushed commit adds a finding a
+#                        later one removes (blocks blindly regenerated
+#                        baselines from smuggling a real secret out, without
+#                        stopping every commit for an audit); fix with:
+#                          uv run detect-secrets audit .secrets.baseline
 #   vulture           -- fails on dead code (unused functions, classes,
 #                        variables); paths and ignored names are set in
 #                        pyproject.toml [tool.vulture]
@@ -117,14 +119,17 @@ repos:
         language: system
         require_serial: true
 
-      # The hook above only checks that findings are *in* the baseline; this
-      # gate requires every entry to be an audited false positive, so a
-      # blindly regenerated baseline cannot smuggle a real secret into a
-      # commit (and therefore into pushed history).
-      - id: secrets-baseline-audited
-        name: secrets baseline audited
-        entry: uv run pytest tests/test_secrets_baseline_audited.py --no-cov -q -n 0
+      # The hook above only checks that findings are *in* the baseline. This
+      # gate requires every finding in the commits being pushed to be audited
+      # as a false positive, so no unaudited finding reaches a remote. It runs
+      # at push time, so commits do not wait for an audit, and it reads every
+      # unpushed commit, so a finding added and removed between pushes is
+      # caught too.
+      - id: secrets-push-check
+        name: secrets audited before push
+        entry: uv run python tests/secrets_push_check.py --baseline .secrets.baseline
         language: system
+        stages: [pre-push]
         pass_filenames: false
         always_run: true
 
