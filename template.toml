@@ -255,6 +255,7 @@ managed = [
     "tests/test_security_release.py",
     "tests/test_security_release_integration.py",
 ]
+merge = [".github/workflows/security-merge.yml"]
 
 [features.security_autorelease]
 description = "cut a patch release with each security fix that reaches users"

@@ -105,9 +105,31 @@ jobs:
         env:
           REGISTRY: ${{ vars.ACR_NAME }}
           VERSION: ${{ steps.version.outputs.version }}
+          NAME: ${{ github.event.repository.name }}
         run: |
           az acr login --name "$REGISTRY"
-          repository="$REGISTRY.azurecr.io/${{ github.event.repository.name }}"
+          repository="$REGISTRY.azurecr.io/$NAME"
+          # A push to main with no release (a security fix merged without one, for
+          # example) has the version of an image already in the registry. Push
+          # nothing then, and point the jobs at that released image, so a merge
+          # that changes no packages leaves the image and the jobs alone.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            digest=""
+            if digest=$(az acr manifest show-metadata --registry "$REGISTRY" \
+                --name "$NAME:$VERSION" --query digest -o tsv 2>"$RUNNER_TEMP/acr-error.txt") \
+                && [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "The registry already has $NAME:$VERSION ($digest). Pushing nothing."
+              echo "image=$repository@$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # A missing tag is the normal case. Any other failure is worth a look,
+            # but the image is still published.
+            if ! grep -qiE 'not found|does not exist|MANIFEST_UNKNOWN|NAME_UNKNOWN' \
+                "$RUNNER_TEMP/acr-error.txt"; then
+              echo "::warning::Could not look up $NAME:$VERSION in the registry; publishing the image."
+              cat "$RUNNER_TEMP/acr-error.txt"
+            fi
+          fi
           # The image tags are for people looking an image up. A rebuild keeps the
           # release's version and commit image tags on the release build.
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
