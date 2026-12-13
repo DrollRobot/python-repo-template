@@ -1426,3 +1426,253 @@ def test_publish_commit_release_looks_at_the_pull_request_again_before_it_commit
     assert gh.graphql_calls == []
     # The start, the look before the commit, and the look that tells a moved head.
     assert len(looks) == 3
+
+
+# --- two release pull requests: the first merges, the second is undone and released again ---
+
+TWO_PYPROJECT = PYPROJECT.replace(
+    "[dependency-groups]",
+    '[project.optional-dependencies]\ncli = ["bar>=1"]\n\n[dependency-groups]',
+)
+
+
+def _two_lock(foo: str = "1.0.0", bar: str = "1.0.0", version: str = "1.2.3") -> str:
+    bar_block = (
+        f'[[package]]\nname = "bar"\nversion = "{bar}"\n'
+        'source = { registry = "https://pypi.org/simple" }\n\n'
+    )
+    return _lock(foo=foo, version=version).replace("[[package]]", bar_block + "[[package]]", 1)
+
+
+TWO_BRANCHES = {7: "dependabot/uv/foo-2", 8: "dependabot/uv/bar-2"}
+
+
+class TwoPulls:
+    """``main`` at v1.2.3 and two Dependabot branches, each in its own worktree.
+
+    Pull request 7 updates ``foo`` and pull request 8 updates ``bar``; both
+    change a ``[project]`` requirement, so both need a release.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.main = root / "main"
+        self.main.mkdir()
+        sh(self.main, "init", "-q", "-b", "main")
+        commit(
+            self.main,
+            "first",
+            pyproject_toml=TWO_PYPROJECT,
+            uv_lock=_two_lock(),
+            CHANGELOG_md=CHANGELOG,
+        )
+        sh(self.main, "tag", "-a", "-m", "v1.2.3", "v1.2.3")
+        self.dirs = {number: root / f"pr{number}" for number in TWO_BRANCHES}
+        for number, branch in TWO_BRANCHES.items():
+            sh(self.main, "worktree", "add", "-q", "-b", branch, str(self.dirs[number]), "main")
+        commit(
+            self.dirs[7],
+            "Bump foo",
+            pyproject_toml=TWO_PYPROJECT.replace("foo>=1", "foo>=2"),
+            uv_lock=_two_lock(foo="2.0.1"),
+        )
+        commit(
+            self.dirs[8],
+            "Bump bar",
+            pyproject_toml=TWO_PYPROJECT.replace("bar>=1", "bar>=2"),
+            uv_lock=_two_lock(bar="2.0.1"),
+        )
+
+    def head(self, number: int) -> str:
+        return sh(self.dirs[number], "rev-parse", "HEAD").strip()
+
+    def prepare(self, number: int) -> Any:
+        """Run prepare for a pull request against main's current commit."""
+        return sr.prepare(
+            self.main,
+            self.dirs[number],
+            self.root / "out",
+            pr=number,
+            head_sha=self.head(number),
+            main_sha=sh(self.main, "rev-parse", "HEAD").strip(),
+            head_ref=TWO_BRANCHES[number],
+            main_clean=True,
+            autorelease=True,
+            container=False,
+            repo=REPO_NAME,
+            today=date(2026, 12, 12),
+            run_audit=fake_audit,
+        )
+
+    def commit_release(self, number: int, version: str) -> None:
+        """Commit prepare's release files on the branch, as the App's release commit."""
+        files = {
+            name.replace(".", "_"): (self.root / "out" / name).read_text(encoding="utf-8")
+            for name in sr.RELEASE_FILES
+        }
+        commit(self.dirs[number], f"Release v{version} (#{number})", **files)
+
+    def squash_into_main(self, number: int, version: str) -> None:
+        """Squash-merge a branch into main and tag it, as GitHub and the tag job do."""
+        sh(self.main, "merge", "-q", "--squash", TWO_BRANCHES[number])
+        sh(self.main, "commit", "-q", "-m", f"Release v{version} (#{number})")
+        sh(self.main, "tag", "-a", "-m", f"v{version}", f"v{version}")
+
+
+class GitHubOverGit(RecordingGh):
+    """Answers the calls for one pull request by reading and writing its worktree.
+
+    The App's commits are those whose subject starts with ``Release v``, ``Revert``
+    or ``Merge main``; Dependabot wrote the rest.
+    """
+
+    def __init__(self, world: TwoPulls, number: int) -> None:
+        super().__init__()
+        self.world, self.number = world, number
+        self.checkout = world.dirs[number]
+        self.writes: list[str] = []
+
+    def _pull_request(self, body: Any) -> dict[str, Any]:
+        head = {
+            "sha": self.world.head(self.number),
+            "ref": TWO_BRANCHES[self.number],
+            "repo": {"full_name": REPO_NAME},
+        }
+        user = {"login": "dependabot[bot]"}
+        return {"state": "open", "user": user, "base": {"ref": "main"}, "head": head}
+
+    def api(self, method: str, path: str, body: Any = None) -> Any:
+        if (method, path) == ("GET", f"/repos/{REPO_NAME}/pulls/{self.number}"):
+            self.calls.append(f"{method} {path}")
+            return self._pull_request(body)
+        if (method, path) == ("POST", f"/repos/{REPO_NAME}/merges"):
+            self.calls.append(f"{method} {path}")
+            assert body["base"] == TWO_BRANCHES[self.number]
+            merged = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+                [GIT, "-C", str(self.checkout), "merge", "-q", "--no-edit", "main"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if merged.returncode != 0:
+                sh(self.checkout, "merge", "--abort")
+                raise sr.GhError("Merge conflict (HTTP 409)", 409)
+            self.writes.append("merge")
+            return {"sha": self.world.head(self.number)}
+        return super().api(method, path, body)
+
+    def api_list(self, path: str, key: str | None = None) -> list[Any]:
+        if path != f"/repos/{REPO_NAME}/pulls/{self.number}/commits":
+            return super().api_list(path, key)
+        self.calls.append(f"LIST {path}")
+        log = sh(self.checkout, "log", "--reverse", "--format=%H%x00%B%x01", "main..HEAD")
+        items = []
+        for entry in log.split("\x01"):
+            if not entry.strip():
+                continue
+            sha, message = entry.strip().split("\x00", 1)
+            app = message.startswith(("Release v", "Revert", "Merge main"))
+            login = f"{APP}[bot]" if app else "dependabot[bot]"
+            items.append({"sha": sha, "author": {"login": login}, "commit": {"message": message}})
+        return items
+
+    def graphql(self, query: str, variables: Any) -> Any:
+        assert "createCommitOnBranch" in query
+        given = variables["input"]
+        assert given["expectedHeadOid"] == self.world.head(self.number)
+        assert sh(self.checkout, "status", "--porcelain") == ""
+        for item in given["fileChanges"].get("additions", []):
+            target = self.checkout / item["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(base64.b64decode(item["contents"]))
+        for item in given["fileChanges"].get("deletions", []):
+            (self.checkout / item["path"]).unlink()
+        message = given["message"]["headline"] + "\n\n" + given["message"].get("body", "")
+        sh(self.checkout, "add", "-A")
+        sh(self.checkout, "commit", "-q", "-m", message)
+        self.writes.append(given["message"]["headline"])
+        self.graphql_calls.append(dict(variables))
+        return {"data": {"createCommitOnBranch": {"commit": {"oid": self.world.head(self.number)}}}}
+
+
+def _two_releases_then_the_first_merges(root: Path) -> TwoPulls:
+    """Give both pull requests a release commit for v1.2.4, then merge the first."""
+    world = TwoPulls(root)
+    for number in (7, 8):
+        plan = world.prepare(number)
+        assert (plan.action, plan.version) == ("commit_release", "1.2.4")
+        world.commit_release(number, "1.2.4")
+    world.squash_into_main(7, "1.2.4")
+    return world
+
+
+def _assert_released_again(world: TwoPulls, gh: GitHubOverGit) -> None:
+    """Check that the second pull request was undone, merged with main and can release 1.2.5."""
+    release = sh(world.dirs[8], "log", "--format=%H", "--grep=^Release v1.2.4 (#8)").split()
+    assert gh.writes == ['Revert "Release v1.2.4 (#8)"', "merge"]
+    reverted = sh(world.dirs[8], "log", "-1", "--format=%B", "HEAD^1")
+    assert f"This reverts commit {release[0]}." in reverted
+    assert _is_ancestor(world.dirs[8], sh(world.main, "rev-parse", "HEAD").strip(), "HEAD")
+    plan = world.prepare(8)
+    assert (plan.action, plan.version) == ("commit_release", "1.2.5")
+    changelog = (world.root / "out" / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert (
+        changelog.index("## [1.2.5]")
+        < changelog.index("- Requires bar>=2")
+        < (changelog.index("## [1.2.4]"))
+    )
+    world.commit_release(8, "1.2.5")
+    assert world.prepare(8).action == "merge"
+
+
+@pytest.mark.integration
+def test_publish_undoes_the_release_commit_before_it_merges_main(tmp_path: Path) -> None:
+    world = _two_releases_then_the_first_merges(tmp_path)
+    plan = world.prepare(8)
+    assert plan.action == "merge_main"
+    gh = GitHubOverGit(world, 8)
+    sr.publish(gh, REPO_NAME, plan, tmp_path / "out", world.dirs[8], APP)
+    _assert_released_again(world, gh)
+
+
+@pytest.mark.integration
+def test_refresh_undoes_the_release_commit_before_it_merges_main(tmp_path: Path) -> None:
+    world = _two_releases_then_the_first_merges(tmp_path)
+    work = tmp_path / "work"
+    sh(tmp_path, "clone", "-q", str(world.main), str(work))
+    gh = GitHubOverGit(world, 8)
+    sr.refresh(gh, REPO_NAME, [8], APP, work)
+    _assert_released_again(world, gh)
+
+
+@pytest.mark.integration
+def test_a_release_commit_already_undone_is_not_undone_again(tmp_path: Path) -> None:
+    world = _two_releases_then_the_first_merges(tmp_path)
+    gh = GitHubOverGit(world, 8)
+    sr.publish(gh, REPO_NAME, world.prepare(8), tmp_path / "out", world.dirs[8], APP)
+    world.prepare(8)
+    world.commit_release(8, "1.2.5")
+    commit(world.main, "manual change", README_md="hi\n")
+    plan = world.prepare(8)
+    assert plan.action == "merge_main"
+    gh = GitHubOverGit(world, 8)
+    sr.publish(gh, REPO_NAME, plan, tmp_path / "out", world.dirs[8], APP)
+    assert gh.writes == ['Revert "Release v1.2.5 (#8)"', "merge"]
+
+
+@pytest.mark.integration
+def test_an_undo_that_conflicts_needs_the_maintainer(tmp_path: Path) -> None:
+    world = _two_releases_then_the_first_merges(tmp_path)
+    # A later commit on the branch changes the lines the release commit wrote.
+    changelog = (world.dirs[8] / "CHANGELOG.md").read_text(encoding="utf-8")
+    commit(world.dirs[8], "Bump bar again", CHANGELOG_md=changelog.replace("bar>=2", "bar>=3"))
+    plan = world.prepare(8)
+    gh = GitHubOverGit(world, 8)
+    gh.routes[f"GET /repos/{REPO_NAME}/issues/8/comments"] = []
+    gh.routes[f"POST /repos/{REPO_NAME}/issues/8/comments"] = {}
+    gh.lists[f"/repos/{REPO_NAME}/issues/8/comments"] = []
+    with pytest.raises(sr.ReleaseError, match="conflicts"):
+        sr.publish(gh, REPO_NAME, plan, tmp_path / "out", world.dirs[8], APP)
+    assert gh.writes == []
+    assert f"POST /repos/{REPO_NAME}/issues/8/comments" in gh.calls
+    assert sh(world.dirs[8], "status", "--porcelain") == ""

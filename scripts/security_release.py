@@ -1632,6 +1632,10 @@ mutation($input: CreateCommitOnBranchInput!) {
   createCommitOnBranch(input: $input) { commit { oid } }
 }
 """
+# The subject of the App's release commit starts with this; its revert commit names the
+# commit it undoes, as ``git revert`` does.
+_RELEASE_SUBJECT = "Release v"
+_REVERTS = re.compile(r"^This reverts commit ([0-9a-f]{40})\.", re.MULTILINE)
 # A git credential helper that reads the token from the environment when git asks,
 # so the token never appears in a command line or a file.
 _CREDENTIAL_HELPER = "!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f"
@@ -2088,24 +2092,14 @@ def _commit_release(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path)
     added, deleted = _changed_paths(pr_dir)
     if not added and not deleted:
         raise ReleaseError("The release commit would change nothing")
-    changes: dict[str, Any] = {
-        "additions": [
-            {
-                "path": path,
-                "contents": base64.b64encode((pr_dir / path).read_bytes()).decode("ascii"),
-            }
-            for path in added
-        ]
-    }
-    if deleted:
-        changes["deletions"] = [{"path": path} for path in deleted]
+    changes = _file_changes(pr_dir, added, deleted)
     _require_pull_request(gh, repo, plan)
     reply = gh.graphql(
         _CREATE_COMMIT,
         {
             "input": {
                 "branch": {"repositoryNameWithOwner": repo, "branchName": plan.head_ref},
-                "message": {"headline": f"Release v{plan.version} (#{plan.pr})"},
+                "message": {"headline": f"{_RELEASE_SUBJECT}{plan.version} (#{plan.pr})"},
                 "fileChanges": changes,
                 "expectedHeadOid": plan.head_sha,
             }
@@ -2113,6 +2107,155 @@ def _commit_release(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path)
     )
     if reply.get("errors"):
         raise ReleaseError(f"GitHub refused the release commit: {reply['errors']}")
+
+
+def _file_changes(checkout: Path, added: Sequence[str], deleted: Sequence[str]) -> dict[str, Any]:
+    """Write a checkout's changed files as ``fileChanges`` for ``createCommitOnBranch``.
+
+    Args:
+        checkout: The checkout.
+        added: Files to add or change, as ``_changed_paths`` lists them.
+        deleted: Files to delete.
+
+    Returns:
+        The ``additions`` (with base64 contents) and, when there are any, ``deletions``.
+    """
+    changes: dict[str, Any] = {
+        "additions": [
+            {
+                "path": path,
+                "contents": base64.b64encode((checkout / path).read_bytes()).decode("ascii"),
+            }
+            for path in added
+        ]
+    }
+    if deleted:
+        changes["deletions"] = [{"path": path} for path in deleted]
+    return changes
+
+
+def _release_to_undo(gh: Gh, repo: str, number: int, app_slug: str) -> tuple[str, str] | None:
+    """Find the App's release commit on a pull request that no revert has undone yet.
+
+    Only commits GitHub shows as the App's count. A release commit's subject
+    starts with ``Release v``; the App's revert commit names the commit it undoes.
+
+    Args:
+        gh: GitHub.
+        repo: ``owner/name``.
+        number: The pull request.
+        app_slug: The GitHub App's slug.
+
+    Returns:
+        The release commit and its subject, or None when there is none left to undo.
+
+    Raises:
+        ReleaseError: If more than one is left, which the workflow never makes.
+    """
+    author = f"{app_slug}[bot]"
+    released: dict[str, str] = {}
+    undone: set[str] = set()
+    for item in gh.api_list(f"/repos/{repo}/pulls/{number}/commits"):
+        if (item.get("author") or {}).get("login") != author:
+            continue
+        message = (item.get("commit") or {}).get("message") or ""
+        subject = message.partition("\n")[0].strip()
+        if subject.startswith(_RELEASE_SUBJECT):
+            released[str(item["sha"])] = subject
+        undone.update(_REVERTS.findall(message))
+    left = [sha for sha in released if sha not in undone]
+    if len(left) > 1:
+        raise ReleaseError(
+            f"#{number} holds {len(left)} release commits that are not undone, so it needs you"
+        )
+    return (left[0], released[left[0]]) if left else None
+
+
+def _revert_changes(checkout: Path, head_sha: str, release_sha: str) -> dict[str, Any] | None:
+    """Work out the file changes that undo a commit, with ``git revert --no-commit``.
+
+    The checkout is put at ``head_sha`` for this, and left there, clean.
+
+    Args:
+        checkout: A checkout that holds both commits.
+        head_sha: The pull request's head.
+        release_sha: The commit to undo.
+
+    Returns:
+        ``fileChanges`` for ``createCommitOnBranch``, or None when undoing conflicts.
+
+    Raises:
+        ReleaseError: If a commit is badly formed or missing from the checkout, or
+            undoing would change nothing or a file it may not change.
+    """
+    for sha in (head_sha, release_sha):
+        if _SHA.fullmatch(sha) is None:
+            raise ReleaseError(f"Bad commit: {sha!r}")
+    if _git(checkout, "checkout", "-q", "--detach", head_sha, check=False).returncode != 0:
+        raise ReleaseError(f"The checkout lacks {head_sha}, so its release commit stays")
+    try:
+        if _git(checkout, "revert", "--no-commit", release_sha, check=False).returncode != 0:
+            return None
+        added, deleted = _changed_paths(checkout)
+        if not added and not deleted:
+            raise ReleaseError(f"Undoing {release_sha} would change nothing")
+        return _file_changes(checkout, added, deleted)
+    finally:
+        _git(checkout, "reset", "-q", "--hard", head_sha, check=False)
+
+
+def _bring_main_in(
+    gh: Gh, repo: str, number: int, head_sha: str, head_ref: str, checkout: Path, app_slug: str
+) -> bool:
+    """Merge ``main`` into a pull request's branch, undoing the App's release commit first.
+
+    A release commit puts a changelog section and a version where ``main`` has put
+    its own, so a merge over it always conflicts. It is undone by a revert commit,
+    sent as the App through the API at ``head_sha``, so GitHub signs it and refuses
+    it if the branch moved. ``prepare`` then makes a new release commit with the
+    next version.
+
+    Args:
+        gh: GitHub, with the App's token.
+        repo: ``owner/name``.
+        number: The pull request.
+        head_sha: Its head, as just read from GitHub.
+        head_ref: Its branch.
+        checkout: A checkout that holds the head and its history.
+        app_slug: The GitHub App's slug.
+
+    Returns:
+        True when the branch has ``main`` now, False when undoing or merging conflicts.
+
+    Raises:
+        ReleaseError: If undoing the release commit is refused.
+        GhError: For a failed call other than a conflicting merge.
+    """
+    found = _release_to_undo(gh, repo, number, app_slug)
+    if found is not None:
+        release_sha, subject = found
+        changes = _revert_changes(checkout, head_sha, release_sha)
+        if changes is None:
+            return False
+        reply = gh.graphql(
+            _CREATE_COMMIT,
+            {
+                "input": {
+                    "branch": {"repositoryNameWithOwner": repo, "branchName": head_ref},
+                    "message": {
+                        "headline": f'Revert "{subject}"',
+                        "body": f"This reverts commit {release_sha}.",
+                    },
+                    "fileChanges": changes,
+                    "expectedHeadOid": head_sha,
+                }
+            },
+        )
+        if reply.get("errors"):
+            raise ReleaseError(
+                f"GitHub refused the commit that undoes {release_sha}: {reply['errors']}"
+            )
+    return _merge_main(gh, repo, head_ref)
 
 
 def publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_slug: str) -> None:
@@ -2176,9 +2319,9 @@ def _publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_sl
         comment_once(gh, repo, plan.pr, "wait", reason, author=author)
         return
     if plan.action == "merge_main":
-        if not _merge_main(gh, repo, plan.head_ref):
+        if not _bring_main_in(gh, repo, plan.pr, plan.head_sha, plan.head_ref, pr_dir, app_slug):
             _conflict_comment(gh, repo, plan.pr, author)
-            raise ReleaseError(f"Merging {_MAIN} into #{plan.pr} conflicts")
+            raise ReleaseError(f"Bringing {_MAIN} into #{plan.pr} conflicts")
         return
     if plan.release:
         _require_main_unmoved(gh, repo, plan.main_sha)
@@ -2194,24 +2337,26 @@ def _publish(gh: Gh, repo: str, plan: Plan, plan_dir: Path, pr_dir: Path, app_sl
             raise ReleaseError("A release needs a version")
         _require_checkout(pr_dir, plan.head_sha)
         run_release_script(pr_dir, "pre_tag", plan.version)
-        body["commit_title"] = f"Release v{plan.version} (#{plan.pr})"
+        body["commit_title"] = f"{_RELEASE_SUBJECT}{plan.version} (#{plan.pr})"
     _require_main_unmoved(gh, repo, plan.main_sha)
     _require_pull_request(gh, repo, plan)
     gh.api("PUT", f"/repos/{repo}/pulls/{plan.pr}/merge", body)
 
 
-def refresh(gh: Gh, repo: str, prs: Sequence[int], app_slug: str) -> None:
+def refresh(gh: Gh, repo: str, prs: Sequence[int], app_slug: str, work_dir: Path) -> None:
     """Merge ``main`` into Dependabot pull requests that lack its latest commit.
 
     A pull request that is not an open Dependabot pull request into ``main``
-    from this repo is skipped. A conflict gets a comment. Every pull request is
-    tried, and the failures are reported together.
+    from this repo is skipped. The App's release commit on a branch is undone
+    first (see ``_bring_main_in``). A conflict gets a comment. Every pull
+    request is tried, and the failures are reported together.
 
     Args:
         gh: GitHub.
         repo: ``owner/name``.
         prs: The pull requests' numbers.
         app_slug: The GitHub App's slug, whose comments count as its own.
+        work_dir: A clone with every branch, where a release commit is undone.
 
     Raises:
         ReleaseError: Naming every pull request that failed, with the reason.
@@ -2230,10 +2375,12 @@ def refresh(gh: Gh, repo: str, prs: Sequence[int], app_slug: str) -> None:
             ):
                 sys.stdout.write(f"#{number} skipped: not an open Dependabot pull request\n")
                 continue
-            if not _merge_main(gh, repo, head["ref"]):
+            if not _bring_main_in(
+                gh, repo, number, str(head.get("sha")), head["ref"], work_dir, app_slug
+            ):
                 _conflict_comment(gh, repo, number, author)
-                failures.append(f"#{number} (merging {_MAIN} conflicts)")
-        except GhError as error:
+                failures.append(f"#{number} (bringing {_MAIN} in conflicts)")
+        except (GhError, ReleaseError) as error:
             failures.append(f"#{number} ({error})")
     if failures:
         raise ReleaseError(f"Could not bring {_MAIN} into: {'; '.join(failures)}")
@@ -2608,7 +2755,7 @@ def _run_refresh(args: argparse.Namespace) -> int:
     """
     numbers = [int(word) for word in args.prs.split()]
     if numbers:
-        refresh(find_gh(), args.repo, numbers, args.app_slug)
+        refresh(find_gh(), args.repo, numbers, args.app_slug, args.work_dir)
     return 0
 
 
@@ -2720,6 +2867,7 @@ def _parser() -> argparse.ArgumentParser:
     stale.add_argument("--repo", required=True, help="OWNER/NAME")
     stale.add_argument("--app-slug", required=True)
     stale.add_argument("--prs", default="", help="space-separated pull request numbers")
+    stale.add_argument("--work-dir", required=True, type=_directory)
     stale.set_defaults(run=_run_refresh)
     tagging = commands.add_parser("tag", help="tag a release commit on main")
     for option in ("--repo", "--version", "--sha"):

@@ -1620,17 +1620,68 @@ def test_run_release_script_reports_a_failing_script(tmp_path: Path) -> None:
 
 
 def serve_stale(gh: FakeGh, number: int, **changes: Any) -> None:
+    sha = f"{number:x}" * 40
     pr: dict[str, Any] = {
         "state": "open",
         "user": BOT,
         "base": {"ref": "main"},
-        "head": {"ref": f"dependabot/uv/p{number}", "repo": {"full_name": REPO}},
+        "head": {"ref": f"dependabot/uv/p{number}", "sha": sha, "repo": {"full_name": REPO}},
     }
     for key, value in changes.items():
         pr[key] = {**pr[key], **value} if isinstance(value, dict) else value
     gh.routes[f"/repos/{REPO}/pulls/{number}"] = pr
+    gh.routes[f"/repos/{REPO}/pulls/{number}/commits"] = [
+        {"sha": sha, "author": BOT, "commit": {"message": "Bump foo"}}
+    ]
     gh.routes[f"/repos/{REPO}/issues/{number}/comments"] = []
     gh.routes[f"POST /repos/{REPO}/issues/{number}/comments"] = {}
+
+
+def an_app_commit(sha: str, message: str, login: str = "my-app[bot]") -> dict[str, Any]:
+    return {"sha": sha, "author": {"login": login}, "commit": {"message": message}}
+
+
+@pytest.mark.unit
+def test_release_to_undo_finds_the_apps_release_commit() -> None:
+    gh = FakeGh()
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"] = [
+        {"sha": DEP_OID, "author": BOT, "commit": {"message": "Bump foo"}},
+        an_app_commit(APP_OID, "Release v1.2.4 (#7)"),
+    ]
+    assert sr._release_to_undo(gh, REPO, 7, "my-app") == (APP_OID, "Release v1.2.4 (#7)")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "commits",
+    [
+        # Someone else's commit with the App's subject is not the App's release commit.
+        [an_app_commit(APP_OID, "Release v1.2.4 (#7)", login="someone")],
+        # The App's revert already undid it.
+        [
+            an_app_commit(APP_OID, "Release v1.2.4 (#7)"),
+            an_app_commit(
+                "e" * 40, f'Revert "Release v1.2.4 (#7)"\n\nThis reverts commit {APP_OID}.'
+            ),
+        ],
+        [an_app_commit(APP_OID, "Merge main into dependabot/uv/foo")],
+    ],
+)
+def test_release_to_undo_finds_nothing_to_undo(commits: list[dict[str, Any]]) -> None:
+    gh = FakeGh()
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"] = commits
+    assert sr._release_to_undo(gh, REPO, 7, "my-app") is None
+
+
+@pytest.mark.unit
+def test_release_to_undo_refuses_two_release_commits_left() -> None:
+    gh = FakeGh()
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"] = [
+        an_app_commit(APP_OID, "Release v1.2.4 (#7)"),
+        an_app_commit("e" * 40, "Release v1.2.5 (#7)"),
+    ]
+    with pytest.raises(sr.ReleaseError, match="release commits"):
+        sr._release_to_undo(gh, REPO, 7, "my-app")
 
 
 @pytest.mark.unit
@@ -1639,7 +1690,7 @@ def test_refresh_merges_main_into_each_branch() -> None:
     serve_stale(gh, 5)
     serve_stale(gh, 6)
     gh.routes[f"POST {MERGES}"] = None
-    sr.refresh(gh, REPO, [5, 6], "my-app")
+    sr.refresh(gh, REPO, [5, 6], "my-app", Path("."))
     bases = [body["base"] for method, path, body in gh.bodies if path == MERGES and body]
     assert bases == ["dependabot/uv/p5", "dependabot/uv/p6"]
 
@@ -1657,7 +1708,7 @@ def test_refresh_merges_main_into_each_branch() -> None:
 def test_refresh_skips_what_it_must_not_touch(change: dict[str, Any]) -> None:
     gh = FakeGh()
     serve_stale(gh, 5, **change)
-    sr.refresh(gh, REPO, [5], "my-app")
+    sr.refresh(gh, REPO, [5], "my-app", Path("."))
     assert f"POST {MERGES}" not in gh.calls
 
 
@@ -1673,7 +1724,7 @@ def test_refresh_carries_on_after_a_conflict_then_raises() -> None:
 
     gh.routes[f"POST {MERGES}"] = merge
     with pytest.raises(sr.ReleaseError, match="#5"):
-        sr.refresh(gh, REPO, [5, 6], "my-app")
+        sr.refresh(gh, REPO, [5, 6], "my-app", Path("."))
     assert gh.calls.count(f"POST {MERGES}") == 2
     comment = gh.body_of("POST", f"/repos/{REPO}/issues/5/comments")
     assert comment is not None
@@ -1946,7 +1997,7 @@ def test_refresh_records_every_failure_and_names_each() -> None:
 
     gh.routes[f"POST {MERGES}"] = merge
     with pytest.raises(sr.ReleaseError) as raised:
-        sr.refresh(gh, REPO, [5, 6, 7], "my-app")
+        sr.refresh(gh, REPO, [5, 6, 7], "my-app", Path("."))
     assert "#5" in str(raised.value)
     assert "boom" in str(raised.value)
     assert "#6" in str(raised.value)
@@ -1962,7 +2013,7 @@ def test_refresh_comments_as_the_app_only() -> None:
     marker = "<!-- security-merge:conflict -->"
     gh.routes[f"/repos/{REPO}/issues/5/comments"] = [{"body": marker, "user": {"login": "someone"}}]
     with pytest.raises(sr.ReleaseError):
-        sr.refresh(gh, REPO, [5], "my-app")
+        sr.refresh(gh, REPO, [5], "my-app", Path("."))
     assert f"POST /repos/{REPO}/issues/5/comments" in gh.calls
 
 

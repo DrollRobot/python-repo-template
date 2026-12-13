@@ -75,8 +75,10 @@ release leaves the released image alone.
 ### When main moves
 
 When `main` changes (a manual release, or another security merge), the
-workflow merges `main` into each open security pull request itself and redoes
-the version bump. This is how two fixes in a row get two different versions.
+workflow merges `main` into each open security pull request itself. If the pull
+request already holds its release commit, the workflow first undoes that commit
+with a revert commit, then merges `main`, then adds a new release commit with
+the next version. This is how two fixes in a row get two different versions.
 
 A run can stop quietly: its pull request moved on, or `main` moved, or the
 pull request closed. That is not a failure. The newer run does the work.

@@ -207,6 +207,16 @@ jobs:
           path: main
           persist-credentials: false
 
+      # Every branch, as data: the script undoes a pull request's release commit
+      # here (git revert) before it merges main in, and sends the result through
+      # the API.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select.outputs.main_sha }}
+          fetch-depth: 0
+          path: work
+          persist-credentials: false
+
       - name: Mint the App's token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -226,7 +236,8 @@ jobs:
           python3 main/scripts/security_release.py refresh \
             --repo "$GITHUB_REPOSITORY" \
             --prs "$STALE_PRS" \
-            --app-slug "$APP_SLUG"
+            --app-slug "$APP_SLUG" \
+            --work-dir work
 
   tag:
     needs: select

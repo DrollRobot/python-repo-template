@@ -284,9 +284,11 @@ changelog together.
 
 **When `main` moves** while a pull request with a release commit is open (for
 example, a manual release or another security merge), Dependabot no longer
-rebases it. The `push` trigger makes the workflow merge `main` into the pull
-request branch and redo the version bump and changelog. This is also how two
-security fixes in a row get two different versions.
+rebases it. The `push` trigger makes the workflow undo the release commit with a
+revert commit first, since a merge over it always conflicts, then merge `main`
+into the pull request branch and make a new release commit with the next version
+and changelog. This is also how two security fixes in a row get two different
+versions.
 
 **Concurrency:** one run per pull request at a time. A newer run for the same
 pull request cancels the older one. Publishing and merging back run one at a
