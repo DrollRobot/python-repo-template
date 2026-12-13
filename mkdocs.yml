@@ -6,6 +6,7 @@ repo_url: https://github.com/DrollRobot/python_repo_template
 
 theme:
   name: material
+  font: false                 # system fonts: no font requests to Google
   features:
     - navigation.sections     # collapsible sections in left nav
     - navigation.expand       # expand all by default

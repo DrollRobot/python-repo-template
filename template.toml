@@ -162,7 +162,7 @@ seed = [
 ]
 
 [features.mkdocs]
-description = "MkDocs docs site, built locally (github_pages publishes it)"
+description = "Zensical docs site, built locally (github_pages publishes it)"
 merge = ["child/mkdocs.yml"]
 seed = ["child/docs/index.md", "child/docs/reference/python_repo_template.md"]
 

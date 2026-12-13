@@ -23,7 +23,8 @@ tools in the Python ecosystem.
 - **mypy** for static type checking.
 - **vulture** for dead code detection.
 - **pytest** for testing. Runs tests in parallel with **pytest-xdist**.
-- **mkdocs** for documentation, with optional publishing to GitHub Pages (`github_pages`).
+- **Zensical** for documentation (`mkdocs` feature), with optional publishing to GitHub
+   Pages (`github_pages`).
 - **keyring** for local credential storage (optional backend). Cross-platform. Allows
    never keeping secrets in the repo.
 - **Azure Keyvault** for remote secret storage (optional backend).

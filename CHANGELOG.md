@@ -33,6 +33,11 @@ changes (see the [README](README.md)).
   the repo's Pages source to "GitHub Actions" (Settings, Pages), then delete the
   `gh-pages` branch. To stop publishing, leave it off and delete
   `.github/workflows/docs.yml`: `update` does not remove it.
+- `mkdocs`: the docs site builds with Zensical instead of MkDocs and Material
+  for MkDocs, which reaches end of life on May 5, 2027. `mkdocs.yml` stays.
+  Build with `uv run zensical build --strict`, and preview with
+  `uv run zensical serve`. The site has Zensical's new look and loads no fonts
+  from Google.
 
 ### Fixed
 

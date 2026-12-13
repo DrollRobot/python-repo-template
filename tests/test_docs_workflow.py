@@ -97,6 +97,13 @@ def test_docs_build_keeps_no_token_and_no_cache() -> None:
 
 
 @pytest.mark.unit
+def test_docs_build_uses_zensical_in_strict_mode() -> None:
+    """The site is built with Zensical, and a broken link or anchor stops the publish."""
+    runs = [step.get("run", "") for step in _steps("build")]
+    assert "uv run zensical build --strict" in runs
+
+
+@pytest.mark.unit
 def test_docs_workflow_runs_on_every_push_to_main_or_by_hand() -> None:
     """Every push to main republishes the site, with no path filter, and a person can run it."""
     triggers = load()[True]
