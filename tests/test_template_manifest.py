@@ -106,13 +106,6 @@ PROJECT_VALUES = (
 # Integration tests skip the bootstrap ([new] in template.toml): it needs uv and
 # the network. The live e2e test runs it.
 NO_BOOTSTRAP = "--no-bootstrap"
-# Tests that need the user to audit the .secrets.baseline `new` creates.
-NEEDS_BASELINE = (
-    "--deselect",
-    "tests/test_secrets_baseline_audited.py::test_baseline_is_fully_audited",
-    "--deselect",
-    "tests/test_secrets_guards_under_hook_env.py::test_secrets_guards_pass_under_a_hook_environment",
-)
 # A Python version literal (3.10 .. 3.19) that isn't part of a longer version.
 PYTHON_VERSION = re.compile(r"(?<![\d.])3\.1\d(?!\d)")
 
@@ -388,7 +381,7 @@ def test_real_template_new_project_passes_its_gates(
         ["run", "ruff", "format", "--check", "."],
         ["run", "mypy"],
         ["run", "vulture"],
-        ["run", "pytest", "-m", "not live", "-q", "-rs", "-p", "no:cacheprovider", *NEEDS_BASELINE],
+        ["run", "pytest", "-m", "not live", "-q", "-rs", "-p", "no:cacheprovider"],
     ):
         proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
             [uv, *args], cwd=project, capture_output=True, text=True, check=False

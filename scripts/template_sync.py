@@ -1527,11 +1527,13 @@ def render_child_config(
         "# Edit [values], [features] and [overrides] by hand.",
         "#",
         "# To bring in the template's later changes, commit your work, then run its sync",
-        "# tool from a checkout of the template (here, ../template):",
+        "# tool from a checkout of the template (here, ../python_repo_template):",
         "#",
-        "#   git -C ../template pull",
-        "#   uv run ../template/scripts/template_sync.py check .     # what would change",
-        "#   uv run ../template/scripts/template_sync.py update .    # apply it, then review",
+        "#   git -C ../python_repo_template pull",
+        "#   uv run ../python_repo_template/scripts/template_sync.py check .     "
+        "# what would change",
+        "#   uv run ../python_repo_template/scripts/template_sync.py update .    "
+        "# apply it, then review",
         "#",
         "# To keep this file out of the project's history, `git rm --cached` it and move",
         "# it to .local/, which .gitignore ignores; a fresh clone then needs its own copy.",

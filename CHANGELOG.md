@@ -23,6 +23,17 @@ changes (see the [README](README.md)).
 - `AGENTS.TESTING.md` has agents skip `slow` tests before each commit, and run
   only the `live` tests that cover their change. The full suite runs before a
   push or a release.
+- Unaudited detect-secrets findings block the push, not the commit. The new
+  `secrets-push-check` pre-push hook checks every unpushed commit, so a finding
+  added and then removed before the push is also refused. Audit labels must be
+  committed before the push.
+
+### Fixed
+
+- The sync steps in a new project's `.template.toml` name the template's
+  checkout `../python_repo_template`, the folder `git clone` makes, not
+  `../template`. In an existing project, change the four lines by hand: `update`
+  does not rewrite them.
 
 ## [2.1.0] - 2026-12-12 - Releases, multi-job containers and optional secrets
 

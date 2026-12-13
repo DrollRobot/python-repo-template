@@ -32,7 +32,9 @@ The full list of lint, format, type-check, test, and pre-commit commands lives
 in [AGENTS.TESTING.md](AGENTS.TESTING.md). Run those before opening a PR.
 
 Pre-commit also runs lint, format, type check, and secret detection
-automatically on every commit.
+automatically on every commit. Before each push, a person must audit every
+possible secret in the commits being pushed:
+`uv run detect-secrets audit .secrets.baseline`.
 
 ### Code structure
 <!-- FIXME: update paths and descriptions to match your project layout -->
