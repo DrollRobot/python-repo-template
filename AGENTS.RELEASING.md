@@ -8,6 +8,16 @@
 - Read before committing: [CONTRIBUTING.md, Commits](CONTRIBUTING.md#commits).
 - Commit all untracked files.
 
+<!-- <template-only feature="security_automerge"> -->
+## Before a manual release
+
+The security auto-merge workflow may have merged or released since your last
+pull. Pull `main` and `develop`, and check for an open `security-merge-back/*`
+pull request. Merge or resolve it before you release, and before you change
+`CHANGELOG.md` or `uv.lock` below, so the merge-back cannot conflict with your
+changes.
+
+<!-- </template-only> -->
 ## Refresh and audit dependencies
 
 Use only the commands below for this section. Do not run other audit tools.
@@ -100,23 +110,16 @@ security issue.
      `v<version>` (first release: link the `v<version>` tag).
    - Do not edit any earlier release's section.
 
-<!-- <template-only feature="security_automerge"> -->
-## Before a manual release
-
-The security auto-merge workflow may have merged or released since your last
-pull. Pull `main` and `develop`, and check for an open `security-merge-back/*`
-pull request. Merge or resolve it before you release.
-
-<!-- </template-only> -->
 <!-- <template-only feature="security_autorelease"> -->
 ## Release scripts
 
 The security auto-merge workflow runs the scripts in `scripts/release/` with
-the runner's plain Python, in a job that holds a GitHub App token. It removes
-`GH_TOKEN` and `GITHUB_TOKEN` from the script's environment. The scripts stay
-standard-library only, so no third-party package runs in that job. They use
-only the standard library and the project's own `scripts/` helpers. They never
-call `uv`, `pip` or anything that installs or builds dependencies.
+the runner's plain Python, in a job that holds a GitHub App token. Release
+scripts run no third-party package: they use only the standard library and the
+project's own `scripts/` helpers, and never call `uv`, `pip` or anything that
+installs or builds dependencies. The runner's Python is not pinned, so they
+also parse on Python 3.11, the oldest Python the template supports, and use
+only its standard library. `tests/test_release_scripts_stdlib.py` checks both.
 
 <!-- </template-only> -->
 ## Commit any remaining files.
