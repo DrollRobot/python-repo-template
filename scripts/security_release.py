@@ -857,20 +857,21 @@ def _project_version(git_dir: Path, rev: str) -> str | None:
     return version if isinstance(version, str) else None
 
 
-def _dependabot_files(gh: Gh, repo: str, number: int, expected: int) -> set[str] | None:
+def _dependabot_files(
+    gh: Gh, repo: str, commits: Sequence[Mapping[str, Any]], expected: int
+) -> set[str] | None:
     """List the files that Dependabot's own commits on a pull request change.
 
     Args:
         gh: GitHub.
         repo: ``owner/name``.
-        number: The pull request.
+        commits: The pull request's commits, as GitHub's REST list shows them.
         expected: The number of commits the pull request has, as GitHub counts them.
 
     Returns:
         The file names, or None when GitHub cut a list short: the commit list
         (it holds at most 250) or one commit's file list.
     """
-    commits = gh.api_list(f"/repos/{repo}/pulls/{number}/commits")
     if len(commits) != expected or len(commits) >= _COMMIT_LIST_LIMIT:
         return None
     files: set[str] = set()
@@ -909,9 +910,20 @@ def why_not(gh: Gh, repo: str, pr: Mapping[str, Any], git_dir: Path, project: st
         return "GitHub Actions updates wait for the maintainer"
     if pr.get("draft"):
         return "it is a draft"
-    files = _dependabot_files(gh, repo, pr["number"], int(pr["commits"]))
+    commits = gh.api_list(f"/repos/{repo}/pulls/{pr['number']}/commits")
+    files = _dependabot_files(gh, repo, commits, int(pr["commits"]))
     if files is None:
         return "GitHub's list of its commits or files is cut short, so it cannot be checked"
+    # A person cannot have a [bot] login; other bots still fail verify_commits.
+    people = sorted(
+        {
+            login if isinstance(login, str) else "unknown"
+            for login in ((commit.get("author") or {}).get("login") for commit in commits)
+            if not (isinstance(login, str) and login.endswith("[bot]"))
+        }
+    )
+    if people:
+        return f"a person pushed commits to it ({', '.join(people)})"
     outside = sorted(files - ALLOWED_DEPENDABOT_FILES)
     if outside:
         return f"Dependabot changed files other than pyproject.toml and uv.lock: {outside}"

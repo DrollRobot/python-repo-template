@@ -678,6 +678,22 @@ def test_why_not_ignores_commits_by_others(main_repo: Path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("author", "named"), [({"login": "someone"}, "someone"), (None, "unknown")]
+)
+def test_why_not_waits_for_a_commit_a_person_pushed(
+    main_repo: Path, author: dict[str, str] | None, named: str
+) -> None:
+    gh, pr = FakeGh(), a_pr(commits=2)
+    serve_pr(gh, pr)
+    gh.routes[f"/repos/{REPO}/pulls/7/commits"].append({"sha": "b" * 40, "author": author})
+    reason = sr.why_not(gh, REPO, pr, main_repo, "my-proj")
+    assert reason is not None
+    assert "person" in reason
+    assert named in reason
+
+
+@pytest.mark.unit
 def test_why_not_refuses_a_major_update(main_repo: Path) -> None:
     gh, pr = FakeGh(), a_pr()
     serve_pr(gh, pr, head_lock=a_lock("2.0.0"))

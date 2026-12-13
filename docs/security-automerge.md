@@ -25,8 +25,9 @@ The workflow merges a pull request only when all of this holds:
 - Dependabot opened it.
 - It changes only `pyproject.toml` and `uv.lock`.
 - Every commit on it is Dependabot's or the App's, and signed by GitHub. A
-  commit from a person, or an unsigned one, stops the run with a failure
-  notice (see [When something fails](#when-something-fails)).
+  commit from a person makes it wait for you (below). A commit from another
+  bot, or one GitHub did not sign, stops the run with a failure notice (see
+  [When something fails](#when-something-fails)).
 - Every update in it is a minor or patch update.
 - The `CI summary` job passed on its last commit. The audit workflow is not
   counted: it fails while any package in `uv.lock` is vulnerable, and that
@@ -37,6 +38,7 @@ These wait for you, and the pull request is left assigned to you:
 - Major updates.
 - GitHub Actions updates.
 - Draft pull requests.
+- Pull requests that a person pushed a commit to.
 - Pull requests that change a file other than `pyproject.toml` and `uv.lock`.
 - A package that `uv.lock` lists more than once and that the pull request
   changes.
@@ -212,7 +214,7 @@ What the common causes mean:
   tests, or the `CI summary` job did not report within 30 minutes. Fix it on
   the pull request branch, or close it. Once a person pushes a commit, the
   workflow no longer merges that pull request. Merge it yourself.
-- **A commit from a person, or not signed by GitHub.** The publish step
+- **A commit from another bot, or not signed by GitHub.** The publish step
   refuses to merge a pull request with such a commit, and the run fails. Read
   the pull request yourself. Merge it by hand, or close it and let Dependabot
   open a new one.
