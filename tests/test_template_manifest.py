@@ -252,6 +252,24 @@ def test_real_template_agent_docs_match_the_features(real_template: Path, choice
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("on", [True, False])
+def test_real_template_publishes_docs_only_with_github_pages(real_template: Path, on: bool) -> None:
+    # Every mkdocs project builds a docs site. Only github_pages publishes it, so
+    # only then does the project get the workflow and link to the Pages URL.
+    project = real_template.parent / f"pages-{'on' if on else 'off'}"
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES,
+        "--feature", "mkdocs=true", "--feature", f"github_pages={'true' if on else 'false'}",
+    )  # fmt: skip
+    assert code == 0, err
+    assert (project / "mkdocs.yml").is_file()
+    assert (project / ".github/workflows/docs.yml").is_file() is on
+    assert (project / "tests/test_docs_workflow.py").is_file() is on
+    for rel in ("README.md", ".github/ISSUE_TEMPLATE/config.yml"):
+        assert ("github.io" in (project / rel).read_text()) is on, rel
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("license_answer", "license_keys"),
     [

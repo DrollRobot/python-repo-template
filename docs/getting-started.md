@@ -72,17 +72,18 @@ Pull requests and Dependabot target `develop`; a release merges it into `main`.
 Then write some code. To bring in the template's later changes, see
 [Staying in sync](staying-in-sync.md).
 
-## If you kept mkdocs
+## If you turned on github_pages
 
-Enable GitHub Pages for the project's docs: in the GitHub repo's settings, set
-the Pages source to the `gh-pages` branch. Then deploy:
+The docs site is public on the internet, even if the repo is private. In the
+GitHub repo's settings, open Pages and set the source to "GitHub Actions".
+Once `main` is on GitHub, publish the site:
 
 ```bash
-uv run mkdocs gh-deploy --force
+gh workflow run docs.yml --ref main
 ```
 
-The workflow in `.github/workflows/docs.yml` keeps the site updated on later
-pushes to `main`.
+The workflow in `.github/workflows/docs.yml` republishes the site on every
+push to `main`.
 
 ## If the project has private git dependencies
 

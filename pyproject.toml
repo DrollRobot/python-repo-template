@@ -49,6 +49,7 @@ docs = [
     "pygments>=2.20.0",  # added by audit-dependencies
     "pymdown-extensions>=11.0.1",  # added by audit-dependencies
     "pyyaml>=5.4",  # added by audit-dependencies
+    "types-pyyaml>=6.0,<7",
 ]
 # </template-only>
 test = [
