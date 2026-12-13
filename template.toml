@@ -14,7 +14,7 @@
 # A `<template-only python="3.15|all-supported">` block reaches only projects
 # whose python value is one of those listed; any [tokens] key works.
 
-manifest_format = 5
+manifest_format = 6
 
 exclude = [
   "template.toml",
@@ -247,6 +247,25 @@ merge = [
   "Dockerfile",                   # projects add system packages and build args
   ".github/workflows/image.yml",  # projects list their private git deps
 ]
+
+[features.security_automerge]
+description = "merge Dependabot security fixes on their own once CI passes"
+default = false
+managed = [
+    "scripts/github_settings.py",
+    "scripts/security_release.py",
+    "tests/test_github_settings.py",
+    "tests/test_security_release.py",
+    "tests/test_security_release_integration.py",
+]
+merge = [".github/workflows/security-merge.yml"]
+after_sync = [{ run = ["uv", "run", "--no-project", "scripts/github_settings.py"] }]
+
+[features.security_autorelease]
+description = "cut a patch release with each security fix that reaches users"
+default = false
+requires = ["security_automerge"]
+managed = ["tests/test_release_scripts_stdlib.py"]
 
 # One license, chosen at `new`, or none (no LICENSE file). Each option selects
 # its block of child/LICENSE.

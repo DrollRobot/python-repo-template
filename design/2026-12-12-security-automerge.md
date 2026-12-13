@@ -152,7 +152,8 @@ The repo holds the App's client id as the Actions variable
 `RELEASE_APP_PRIVATE_KEY`. These names differ from the private-dependency App's,
 so that each App holds only the permissions it needs. Workflows mint a
 short-lived token with `actions/create-github-app-token`, pinned to a commit as
-`ci.yml` does. The workflow does nothing while the variable is unset.
+`ci.yml` does. Each job's token asks only for the permissions that job's
+commands need. The workflow does nothing while the variable is unset.
 
 ### Settings script (`security_automerge`)
 
@@ -160,7 +161,8 @@ A managed script in the project, `scripts/github_settings.py`. It makes the
 GitHub repo match what the feature needs, using the maintainer's own `gh` login:
 
 1. Dependency graph, Dependabot alerts and Dependabot security updates: on.
-2. Squash merges and merge commits: both allowed.
+2. Squash merges and merge commits: both allowed. Issues: on, since the
+   failure notices are issues.
 3. The App: if the variable or the secret is missing, it registers a new App
    from a manifest (user or organization, whichever owns the repo), with the
    permissions above and the webhook turned off. It writes the private key
@@ -170,9 +172,12 @@ GitHub repo match what the feature needs, using the maintainer's own `gh` login:
    missing (design call: an App registration should not start unasked in the
    middle of a sync or release).
 4. Public repos only, rulesets owned by the script and found by name. The
-   script creates them if missing and leaves other rulesets alone:
-   - `main`: changes need a pull request and a passing CI summary check. Repo
-     admins may bypass, so `new_release.py` keeps working. The App may not.
+   script creates them if missing, updates them when they differ from what it
+   sets (such as a new App in the bypass list), and leaves other rulesets
+   alone. Only GitHub Actions may report the CI summary check:
+   - `main`: changes need a pull request, up to date with `main`, and a passing
+     CI summary check. Repo admins may bypass, so `new_release.py` keeps
+     working. The App may not.
    - `develop`: changes need a pull request and a passing CI summary check.
      Repo admins may bypass. The App may not.
    - `v*` tags, creating: only repo admins and the App.
@@ -284,9 +289,11 @@ changelog together.
 
 **When `main` moves** while a pull request with a release commit is open (for
 example, a manual release or another security merge), Dependabot no longer
-rebases it. The `push` trigger makes the workflow merge `main` into the pull
-request branch and redo the version bump and changelog. This is also how two
-security fixes in a row get two different versions.
+rebases it. The `push` trigger makes the workflow undo the release commit with a
+revert commit first, since a merge over it always conflicts, then merge `main`
+into the pull request branch and make a new release commit with the next version
+and changelog. This is also how two security fixes in a row get two different
+versions.
 
 **Concurrency:** one run per pull request at a time. A newer run for the same
 pull request cancels the older one. Publishing and merging back run one at a
@@ -340,10 +347,13 @@ notice.
 
 ### Container image (`container_job`)
 
-`image.yml` skips publishing on a push to `main` when the registry already has
-an image tagged with that version. A merge with no release then leaves the
-released image and the jobs alone. With the release rule above, a merge with no
-release never changes the packages in the image, so nothing is lost.
+`image.yml` never moves a version tag on a push to `main` when the registry
+already has an image tagged with that version. With `security_autorelease`, it
+skips publishing: a merge with no release then leaves the released image and the
+jobs alone. With the release rule above, a merge with no release never changes
+the packages in the image, so nothing is lost. With only `security_automerge`, a
+merge can change the image's packages without a release, so it pushes the new
+image under its commit tag only and points the jobs at it.
 
 ### Failure notices
 

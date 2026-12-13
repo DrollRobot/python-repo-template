@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -390,3 +391,133 @@ def test_real_template_new_project_passes_its_gates(
     # storage is missing. proc is the pytest run; -rs lists each skip's reason.
     skips = [line for line in proc.stdout.splitlines() if line.startswith("SKIPPED")]
     assert [line for line in skips if "secret" in line.split(": ", 1)[-1].lower()] == []
+
+
+# --- image.yml: a security merge with no release never moves a version tag ---
+
+IMAGE_WORKFLOW = ROOT / ".github" / "workflows" / "image.yml"
+BASH = shutil.which("bash")
+_DIGEST = "sha256:" + "1" * 64
+_FAKE_AZ = f"""#!/bin/sh
+echo "az $*" >> "$LOG"
+case "$*" in
+  *"manifest show-metadata"*)
+    [ "$EXISTS" = 1 ] && echo "{_DIGEST}" && exit 0
+    echo "ERROR: manifest not found" >&2
+    exit 1;;
+esac
+"""
+_FAKE_DOCKER = f"""#!/bin/sh
+echo "docker $*" >> "$LOG"
+case "$*" in
+  "image inspect"*) echo "$REGISTRY.azurecr.io/$NAME@{_DIGEST}";;
+esac
+"""
+
+
+def push_step(features: frozenset[str]) -> tuple[str, dict[str, str]]:
+    """Read the "Push the image" step as a project with these features gets it.
+
+    Returns:
+        The step's script, and the environment values it sets that are not
+        GitHub expressions.
+    """
+    text, _ = ts.apply_markers(
+        IMAGE_WORKFLOW.read_text(encoding="utf-8"), features, {}, where="image.yml"
+    )
+    lines = text.splitlines()
+    start = lines.index("        id: push")
+    run = next(i for i in range(start, len(lines)) if lines[i] == "        run: |")
+    env = {}
+    for line in lines[start:run]:
+        key, _, value = line.strip().partition(": ")
+        if value and not value.startswith("${{") and key.isupper():
+            env[key] = value.strip('"')
+    script = []
+    for line in lines[run + 1 :]:
+        if line.strip() and not line.startswith(" " * 10):
+            break
+        script.append(line[10:])
+    return "\n".join(script) + "\n", env
+
+
+def run_push_step(tmp_path: Path, features: frozenset[str], *, exists: bool) -> tuple[str, str]:
+    """Run the push step with fake ``az`` and ``docker`` on a push to main.
+
+    Returns:
+        What the fakes were asked to do, and what the step wrote to ``$GITHUB_OUTPUT``.
+    """
+    script, env = push_step(features)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("az", _FAKE_AZ), ("docker", _FAKE_DOCKER)):
+        (bin_dir / name).write_text(body, encoding="utf-8", newline="\n")
+        (bin_dir / name).chmod(0o755)
+    (tmp_path / "step.sh").write_text(script, encoding="utf-8", newline="\n")
+    output, log = tmp_path / "output", tmp_path / "log"
+    output.touch()
+    log.touch()
+    env.update(
+        {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "LOG": str(log),
+            "EXISTS": "1" if exists else "0",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_OUTPUT": str(output),
+            "RUNNER_TEMP": str(tmp_path),
+            "REGISTRY": "reg",
+            "VERSION": "1.2.4",
+            "NAME": "proj",
+            "IMAGE": "proj:ci",
+        }
+    )
+    assert BASH is not None
+    subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "step.sh"],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    return log.read_text(encoding="utf-8"), output.read_text(encoding="utf-8")
+
+
+def pushed_tags(log: str) -> list[str]:
+    return [line.rsplit(":", 1)[1] for line in log.splitlines() if line.startswith("docker push")]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize(
+    ("features", "exists", "tags", "points_jobs"),
+    [
+        # Released already, and releases are automatic: push nothing, leave the jobs.
+        ({"container_job", "security_automerge", "security_autorelease"}, True, [], False),
+        # Released already, no automatic releases: the fix reaches the jobs under
+        # its commit tag, and the version tag stays on the released image.
+        ({"container_job", "security_automerge"}, True, ["a" * 40], True),
+        # A new version is published under both tags.
+        ({"container_job", "security_automerge"}, False, ["1.2.4", "a" * 40], True),
+        ({"container_job", "security_automerge", "security_autorelease"}, False,
+         ["1.2.4", "a" * 40], True),
+        # Without security auto-merge the registry is not asked.
+        ({"container_job"}, True, ["1.2.4", "a" * 40], True),
+    ],
+)  # fmt: skip
+def test_image_push_never_moves_a_released_version_tag(
+    tmp_path: Path, features: set[str], exists: bool, tags: list[str], points_jobs: bool
+) -> None:
+    log, output = run_push_step(tmp_path, frozenset(features), exists=exists)
+    assert pushed_tags(log) == tags
+    assert ("image=" in output) is points_jobs
+    assert ("show-metadata" in log) is ("security_automerge" in features)
+
+
+@pytest.mark.unit
+def test_the_settings_script_runs_after_a_sync_without_syncing_the_project() -> None:
+    # It is standard library only; a sync could rewrite uv.lock in the middle of an update.
+    steps = ts.load_manifest(ROOT).features["security_automerge"].after_sync
+    assert [step.run for step in steps] == [
+        ("uv", "run", "--no-project", "scripts/github_settings.py")
+    ]

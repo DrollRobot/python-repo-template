@@ -13,6 +13,8 @@ in sync with it: the template's later changes reach them through
   private git dependencies.
 - [Container job](container-job.md): run the package as one or more scheduled
   Azure Container Apps jobs.
+- [Security auto-merge](security-automerge.md): merge, and optionally release,
+  Dependabot security fixes on their own.
 - [Changing the template](changing-the-template.md): for the template's
   maintainers.
 

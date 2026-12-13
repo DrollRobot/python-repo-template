@@ -529,6 +529,14 @@ def find_release_script(root: Path, name: str) -> Path | None:
     return relative if (root / relative).is_file() else None
 
 
+# <template-only feature="security_autorelease">
+# Release scripts also run in the security merge workflow, under the runner's
+# plain Python, in a job that holds a GitHub App token. The workflow removes
+# GH_TOKEN and GITHUB_TOKEN from their environment. They stay standard-library
+# only, with the project's own scripts/ helpers, and never call uv, pip or
+# anything that installs or builds dependencies, so no third-party package
+# runs in that job.
+# </template-only>
 def release_script_command(script: Path, version: str) -> list[str]:
     """Build the command that runs a release script.
 
@@ -560,6 +568,35 @@ def run_release_script(root: Path, script: Path, version: str, where_left: str) 
     result = subprocess.run(command, cwd=root)  # noqa: S603  (fixed argv list, no shell)
     if result.returncode != 0:
         die(f"{script.as_posix()} exited with code {result.returncode}. {where_left}")
+
+
+# The GitHub settings script, relative to the repo root. Only some projects have it.
+SETTINGS_SCRIPT = Path("scripts") / "github_settings.py"
+
+
+def apply_github_settings(root: Path) -> bool:
+    """Run the repo's GitHub settings script, if it has one.
+
+    A failure never stops the release: it prints a warning and the release
+    carries on. The script prints its own error before it exits non-zero.
+
+    Args:
+        root: The repository's top folder.
+
+    Returns:
+        ``True`` when there was no script or it exited 0; ``False`` when it
+        exited with any other code.
+    """
+    if not (root / SETTINGS_SCRIPT).is_file():
+        return True
+    # Standard library only: --no-project never syncs the project or rewrites uv.lock.
+    command = ["uv", "run", "--no-project", SETTINGS_SCRIPT.as_posix()]
+    echo(subprocess.list2cmdline(command))
+    result = subprocess.run(command, cwd=root)  # noqa: S603  (fixed argv list, no shell)
+    if result.returncode != 0:
+        warn("  GitHub settings were not applied (see the error above). The release carries on.")
+        return False
+    return True
 
 
 def changed_tracked_files() -> list[str]:
@@ -612,6 +649,14 @@ def main() -> None:
     info("Pre-tag script", pre_tag.as_posix() if pre_tag else "none")
     info("Build script", build.as_posix() if build else "none")
     info("Post-tag script", post_tag.as_posix() if post_tag else "none")
+
+    # --- GitHub settings -----------------------------------------------------
+
+    section("GitHub settings")
+    if args.no_remote:
+        info("GitHub settings", "skipped (--no-remote)")
+    else:
+        apply_github_settings(root)
 
     # --- working tree status -------------------------------------------------
 

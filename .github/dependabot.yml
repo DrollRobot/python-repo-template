@@ -72,6 +72,23 @@ updates:
       - dependency-name: "uv-build"
         update-types: ["version-update:semver-minor"]
 
+  # <template-only feature="security_automerge">
+  # This entry exists only so that security pull requests for main take its
+  # settings (assignee, private registry). GitHub sends them to the default
+  # branch and skips entries that set target-branch. It opens no version
+  # updates.
+  - package-ecosystem: "uv"
+    directory: "/"
+    assignees: ["DrollRobot"]
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    # If the project uses private git dependencies, add the github-private
+    # registry (type git, url https://github.com) to a top-level registries
+    # block, and uncomment:
+    # registries: [github-private]
+
+  # </template-only>
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "develop"

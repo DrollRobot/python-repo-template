@@ -91,6 +91,15 @@ uv run container_deploy/container_job.py
 ```
 <!-- </template-only> -->
 
+<!-- <template-only feature="security_automerge"> -->
+## Security updates
+
+Dependabot security fixes are merged automatically once CI passes.
+<!-- </template-only> -->
+<!-- <template-only feature="security_autorelease"> -->
+A fix that reaches users is released automatically as a new patch version.
+<!-- </template-only> -->
+
 <!-- <template-only feature="license"> -->
 ## License
 

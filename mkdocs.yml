@@ -19,6 +19,7 @@ nav:
   - Config system: config-system.md
   - Private dependencies: private-dependencies.md
   - Container job: container-job.md
+  - Security auto-merge: security-automerge.md
   - Changing the template: changing-the-template.md
 
 markdown_extensions:
