@@ -222,18 +222,18 @@ ignore_names = [
 
 [tool.audit-dependencies.transitive]
 azure-core = { safe-floor = "1.38.0", used-by = ["azure-identity", "azure-keyvault-secrets"] }
-certifi = { safe-floor = "2026.10.18", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets", "mkdocs-material"] }
+certifi = { safe-floor = "2026.10.18", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets"] }
 cryptography = { safe-floor = "50.0.0", used-by = ["azure-identity", "keyring"] }
 filelock = { safe-floor = "4.3.0", used-by = ["pre-commit"] }
-idna = { safe-floor = "3.15", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets", "mkdocs-material"] }
+idna = { safe-floor = "3.15", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets"] }
 jaraco-context = { safe-floor = "6.1.0", used-by = ["keyring"] }
-jinja2 = { safe-floor = "3.1.6", used-by = ["mkdocs", "mkdocs-material", "mkdocstrings"] }
-markdown = { safe-floor = "3.8.1", used-by = ["mkdocs", "mkdocs-material", "mkdocstrings"] }
-mkdocs = { safe-floor = "1.2.3", used-by = ["mkdocs-autorefs", "mkdocstrings"] }
-pygments = { safe-floor = "2.20.0", used-by = ["mkdocs-material", "pytest", "pytest-cov", "pytest-xdist"] }
+jinja2 = { safe-floor = "3.1.6", used-by = ["mkdocstrings-python", "zensical"] }
+markdown = { safe-floor = "3.8.1", used-by = ["mkdocstrings-python", "zensical"] }
+mkdocs = { safe-floor = "1.2.3", used-by = ["mkdocstrings-python"] }
+pygments = { safe-floor = "2.20.0", used-by = ["pytest", "pytest-cov", "pytest-xdist", "zensical"] }
 pyjwt = { safe-floor = "2.15.0", used-by = ["azure-identity"] }
-pymdown-extensions = { safe-floor = "11.0.1", used-by = ["mkdocs-material", "mkdocstrings"] }
-pyyaml = { safe-floor = "5.4", used-by = ["detect-secrets", "mkdocs", "mkdocs-material", "mkdocstrings", "pre-commit"] }
-requests = { safe-floor = "2.33.0", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets", "mkdocs-material"] }
-urllib3 = { safe-floor = "2.8.0", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets", "mkdocs-material"] }
+pymdown-extensions = { safe-floor = "11.0.1", used-by = ["mkdocstrings-python", "zensical"] }
+pyyaml = { safe-floor = "5.4", used-by = ["detect-secrets", "mkdocstrings-python", "pre-commit", "zensical"] }
+requests = { safe-floor = "2.33.0", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets"] }
+urllib3 = { safe-floor = "2.8.0", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets"] }
 virtualenv = { safe-floor = "21.14.13", used-by = ["pre-commit"] }

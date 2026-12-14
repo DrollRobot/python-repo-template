@@ -8,6 +8,8 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-13 - Security auto-merge, Zensical docs and push-time secret audits
+
 ### Added
 
 - `ascii_only`: a pre-commit hook runs the non-ASCII check on every commit.
@@ -18,18 +20,18 @@ changes (see the [README](README.md)).
 - `template.toml`: a token can be limited to some files with `files`.
   `validate` fails on its literal anywhere else, unless the text is listed in
   `exempt`.
+- `template.toml`: a feature can list `after_sync` commands, which `new` and
+  `update` run in the project.
 
 ### Changed
 
 - Tests run in parallel by default (`pytest-xdist`). Pass `-n 0` to run them
   in series.
-- `AGENTS.TESTING.md` has agents skip `slow` tests before each commit, and run
-  only the `live` tests that cover their change. The full suite runs before a
-  push or a release.
-- Unaudited detect-secrets findings block the push, not the commit. The new
-  `secrets-push-check` pre-push hook checks every unpushed commit, so a finding
-  added and then removed before the push is also refused. Audit labels must be
-  committed before the push.
+- Agents skip `slow` tests before each commit, and run the full suite before a
+  push or a release (`AGENTS.TESTING.md`).
+- Unaudited detect-secrets findings block the push instead of the commit, even
+  a finding that a later commit removed. Commit the audit labels before you
+  push.
 - **Breaking:** publishing the docs site is now the `github_pages` feature, off
   by default, and uses GitHub's Pages actions: no workflow job can push to the
   repo. To keep publishing an existing project, turn `github_pages` on when
@@ -581,7 +583,8 @@ Initial release: a Python project template scaffold.
   scaffolding for settings and keyring-backed credentials.
 - `AGENTS.md` agent instructions.
 
-[Unreleased]: https://github.com/DrollRobot/python_repo_template/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/DrollRobot/python_repo_template/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/DrollRobot/python_repo_template/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/DrollRobot/python_repo_template/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/DrollRobot/python_repo_template/compare/v1.16.0...v2.0.0
 [1.16.0]: https://github.com/DrollRobot/python_repo_template/compare/v1.15.0...v1.16.0
