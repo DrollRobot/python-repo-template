@@ -14,7 +14,7 @@
 # A `<template-only python="3.15|all-supported">` block reaches only projects
 # whose python value is one of those listed; any [tokens] key works.
 
-manifest_format = 6
+manifest_format = 7
 
 exclude = [
   "template.toml",
@@ -84,15 +84,36 @@ format = "cd {}"
 # own, always the newest. `python = "all-supported"` makes a library:
 # requires-python ">=" the oldest supported version, which is also the one it
 # develops and type-checks on, and CI on every supported version. When Python
-# ships a release (or one reaches end of life), move every literal and alias here.
+# ships a release (or one reaches end of life), move every literal and alias here,
+# and remove the exempt texts that no longer hold the new literal (the parse
+# error names them).
 [tokens."3.15"]
 key = "python"
 aliases = { all-supported = "3.11" }
+# A bare 3.15 is replaced only here. Elsewhere, write the version in a form a
+# longer token below covers. validate fails on any other bare 3.15, unless the
+# text around it is listed in exempt.
+files = [".python-version"]
+exempt = [
+  '"idna>=3.15"',                           # a security floor, not a Python version
+  'idna = { safe-floor = "3.15"',           # the same floor
+  "Oldest uv that can install Python 3.15", # true in every project
+]
 
 [tokens."==3.15.*"]
 key = "python"
 format = "=={}.*"
 aliases = { all-supported = ">=3.11" }
+
+[tokens.'python_version = "3.15"']
+key = "python"
+format = 'python_version = "{}"'
+aliases = { all-supported = 'python_version = "3.11"' }
+
+[tokens.'placeholder: "3.15"']
+key = "python"
+format = 'placeholder: "{}"'
+aliases = { all-supported = 'placeholder: "3.11"' }
 
 [tokens."Requires Python 3.15"]
 key = "python"

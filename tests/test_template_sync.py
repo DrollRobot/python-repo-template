@@ -829,7 +829,7 @@ def test_unknown_key(fx: Fixture) -> None:
 @pytest.mark.parametrize(
     ("value", "message"),
     [
-        ("7", "manifest_format = 7, but this tool reads formats up to 6"),
+        ("8", "manifest_format = 8, but this tool reads formats up to 7"),
         ("0", "positive integer"),
         ("true", "positive integer"),
         ('"2"', "positive integer"),
@@ -842,13 +842,13 @@ def test_bad_format(fx: Fixture, value: str, message: str) -> None:
 
 @pytest.mark.integration
 def test_newer_format_is_refused_before_its_keys(fx: Fixture) -> None:
-    # A format-7 manifest with a key this tool has never heard of: the number is what's reported.
+    # A format-8 manifest with a key this tool has never heard of: the number is what's reported.
     fx.set_manifest(
-        MANIFEST.replace("manifest_format = 2", "manifest_format = 7") + "\n[future]\nx = 1\n"
+        MANIFEST.replace("manifest_format = 2", "manifest_format = 8") + "\n[future]\nx = 1\n"
     )
     code, _out, err = fx.validate()
     assert code == 2, err
-    assert "reads formats up to 6" in err
+    assert "reads formats up to 7" in err
     assert "unknown key" not in err
 
 
@@ -1965,6 +1965,279 @@ def test_new_asks_for_a_key_only_a_value_marker_names(
     assert code == 0, err
     assert [c.args[0].split(" ", 1)[0] for c in ask.call_args_list] == ["holder", "python"]
     assert fx.read("notes.txt") == "top\n"
+
+
+# ---------------------------------------------------------------------------
+# Tokens limited to files (format 7)
+# ---------------------------------------------------------------------------
+
+# The bare version is replaced only in .python-version. Elsewhere it means the
+# Python version only in a longer form that has its own token.
+LIMITED_TOKENS = """\
+[tokens."3.14"]
+key = "python"
+aliases = { all-supported = "3.11" }
+files = [".python-version"]
+exempt = ['"idna>=3.14"']
+
+[tokens."==3.14.*"]
+key = "python"
+format = "=={}.*"
+aliases = { all-supported = ">=3.11" }
+
+[tokens.'python_version = "3.14"']
+key = "python"
+format = 'python_version = "{}"'
+aliases = { all-supported = 'python_version = "3.11"' }
+"""
+MANIFEST_LIMITED = f"""\
+manifest_format = 7
+exclude = ["template.toml"]
+
+{LIMITED_TOKENS}
+[base]
+managed = [".python-version"]
+merge = ["pyproject.toml"]
+"""
+PYPROJECT_LIMITED = (
+    '[project]\nrequires-python = "==3.14.*"\ndependencies = [\n    "idna>=3.14",\n]\n\n'
+    '[tool.mypy]\npython_version = "3.14"\n'
+)
+FILES_LIMITED = {".python-version": "3.14\n", "pyproject.toml": PYPROJECT_LIMITED}
+
+
+@pytest.fixture
+def fxl(tmp_path: Path) -> Fixture:
+    return Fixture(tmp_path, MANIFEST_LIMITED, FILES_LIMITED)
+
+
+@pytest.mark.unit
+def test_limited_token_files_are_parsed() -> None:
+    manifest = ts.parse_manifest(MANIFEST_LIMITED, Path("."), where="t")
+    assert manifest.tokens["3.14"].files == (".python-version",)
+    assert manifest.tokens["==3.14.*"].files == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("fmt", "files", "message"),
+    [
+        (6, '[".python-version"]', "files needs manifest_format = 7"),
+        (7, "[]", "files must be a non-empty list of non-empty strings"),
+        (7, '[""]', "files must be a non-empty list of non-empty strings"),
+        (7, '".python-version"', "files must be a non-empty list of non-empty strings"),
+    ],
+)
+def test_limited_token_files_rejects_mistakes(fmt: int, files: str, message: str) -> None:
+    text = f'manifest_format = {fmt}\n[tokens."3.14"]\nkey = "python"\nfiles = {files}\n'
+    with pytest.raises(ts.ConfigError, match=re.escape(message)):
+        ts.parse_manifest(text, Path("."), where="t")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("files", "path", "applies"),
+    [
+        ((), "any/file.txt", True),
+        ((".python-version",), ".python-version", True),
+        ((".python-version",), "pyproject.toml", False),
+        ((".python-version",), "sub/.python-version", False),
+        (("docs/*.md",), "docs/a.md", True),
+        (("docs/*.md",), "docs/sub/a.md", False),
+    ],
+)
+def test_limited_token_applies_in(files: tuple[str, ...], path: str, applies: bool) -> None:
+    assert ts.Token("python", files=files).applies_in(path) is applies
+
+
+@pytest.mark.unit
+def test_limited_token_replacements_in() -> None:
+    manifest = ts.parse_manifest(MANIFEST_LIMITED, Path("."), where="t")
+    replacements = manifest.replacements({"python": "3.12"})
+    assert manifest.replacements_in(replacements, ".python-version")["3.14"] == "3.12"
+    in_pyproject = manifest.replacements_in(replacements, "pyproject.toml")
+    assert "3.14" not in in_pyproject
+    assert in_pyproject["==3.14.*"] == "==3.12.*"
+
+
+@pytest.mark.unit
+def test_limited_token_never_renames_a_path() -> None:
+    manifest = ts.parse_manifest(MANIFEST_LIMITED, Path("."), where="t")
+    replacements = manifest.replacements({"python": "3.12"})
+    assert ts.map_path("notes/3.14/a.txt", manifest, replacements) == "notes/3.14/a.txt"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("value", "dev", "requires"),
+    [
+        (None, "3.14", "==3.14.*"),
+        ("3.12", "3.12", "==3.12.*"),
+        ("all-supported", "3.11", ">=3.11"),
+    ],
+)
+def test_limited_token_new(fxl: Fixture, value: str | None, dev: str, requires: str) -> None:
+    extra = ("--set", f"python={value}") if value else ()
+    code, _out, err = run("--template", fxl.template, "new", fxl.child, "-y", *extra)
+    assert code == 0, err
+    assert fxl.read(".python-version") == f"{dev}\n"
+    # The idna floor holds the bare literal outside .python-version: left as written.
+    assert fxl.read("pyproject.toml") == PYPROJECT_LIMITED.replace(
+        '"==3.14.*"', f'"{requires}"'
+    ).replace('python_version = "3.14"', f'python_version = "{dev}"')
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("hand_fixed", [False, True])
+def test_limited_token_update_restores_what_an_unlimited_token_rewrote(
+    tmp_path: Path, hand_fixed: bool
+) -> None:
+    # A project made while the bare literal was replaced in every file got the
+    # wrong floor. Once the template limits the token, the project's next update
+    # brings the floor back, whether its copy is untouched or was fixed by hand.
+    unlimited = re.sub(r"^(files|exempt) = .*\n", "", MANIFEST_LIMITED, flags=re.MULTILINE)
+    fx = Fixture(
+        tmp_path, unlimited.replace("manifest_format = 7", "manifest_format = 6"), FILES_LIMITED
+    )
+    code, _out, err = run("--template", fx.template, "new", fx.child, "-y", "--set", "python=3.12")
+    assert code == 0, err
+    assert '"idna>=3.12"' in fx.read("pyproject.toml")
+    fx.child_commit()
+    if hand_fixed:
+        fixed = fx.read("pyproject.toml").replace('"idna>=3.12"', '"idna>=3.14"')
+        fx.edit_child("pyproject.toml", fixed)
+    fx.set_manifest(MANIFEST_LIMITED)
+    code, _out, err = fx.update()
+    assert code == 0, err
+    text = fx.read("pyproject.toml")
+    assert '"idna>=3.14"' in text
+    assert 'python_version = "3.12"' in text
+    assert "<<<<<<<" not in text
+    assert fx.read(".python-version") == "3.12\n"
+
+
+@pytest.mark.unit
+def test_limited_token_exempt_is_parsed() -> None:
+    manifest = ts.parse_manifest(MANIFEST_LIMITED, Path("."), where="t")
+    assert manifest.tokens["3.14"].exempt == ('"idna>=3.14"',)
+    assert manifest.tokens["==3.14.*"].exempt == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("fmt", "lines", "message"),
+    [
+        (6, "exempt = ['x 3.14']", "exempt needs manifest_format = 7"),
+        (7, "exempt = ['x 3.14']", "exempt needs files"),
+        (
+            7,
+            'files = [".python-version"]\nexempt = "x 3.14"',
+            "exempt must be a list of non-empty strings",
+        ),
+        # After a Python bump renames the token, an exempt text still on the old
+        # version is stale: it no longer holds the literal.
+        (
+            7,
+            'files = [".python-version"]\nexempt = [\'"idna>=3.13"\']',
+            "exempt text '\"idna>=3.13\"' does not hold the literal",
+        ),
+    ],
+)
+def test_limited_token_exempt_rejects_mistakes(fmt: int, lines: str, message: str) -> None:
+    text = f'manifest_format = {fmt}\n[tokens."3.14"]\nkey = "python"\n{lines}\n'
+    with pytest.raises(ts.ConfigError, match=re.escape(message)):
+        ts.parse_manifest(text, Path("."), where="t")
+
+
+@pytest.mark.unit
+def test_shippable_lines() -> None:
+    text = (
+        "a\n# <template-only>\nb\n# </template-only>\n"
+        '# <template-only feature="x">\nc\n# </template-only>\nd'
+    )
+    assert ts.shippable_lines(text) == [(1, "a"), (6, "c"), (8, "d")]
+
+
+@pytest.mark.integration
+def test_limited_token_validate_ok(fxl: Fixture) -> None:
+    code, out, err = fxl.validate()
+    assert code == 0, err
+    assert "warning:" not in out
+
+
+@pytest.mark.integration
+def test_limited_token_validate_rejects_a_stray_literal(fxl: Fixture) -> None:
+    stray = PYPROJECT_LIMITED.replace(
+        '    "idna>=3.14",\n', '    "idna>=3.14",\n    "foo>=3.14",\n'
+    )
+    fxl.edit_template("pyproject.toml", stray)
+    assert_rejected(fxl, "pyproject.toml:5: '3.14' is replaced only in .python-version")
+
+
+@pytest.mark.integration
+def test_limited_token_validate_skips_text_no_project_gets(fxl: Fixture) -> None:
+    # A value marker holds the literal, and so does an untagged block: no project
+    # gets either line.
+    fxl.edit_template(
+        "pyproject.toml",
+        PYPROJECT_LIMITED
+        + '\n# <template-only python="3.14|all-supported">\n[tool.build]\n# </template-only>\n'
+        "# <template-only>\n# moved to 3.14\n# </template-only>\n",
+    )
+    code, _out, err = fxl.validate()
+    assert code == 0, err
+
+
+@pytest.mark.integration
+def test_limited_token_validate_rejects_a_literal_in_a_feature_block(fxl: Fixture) -> None:
+    # A feature block reaches the projects that keep the feature.
+    write(fxl.template, "template.toml", MANIFEST_LIMITED + '\n[features.x]\ndescription = "x"\n')
+    write(
+        fxl.template,
+        "pyproject.toml",
+        PYPROJECT_LIMITED + '# <template-only feature="x">\n# needs 3.14\n# </template-only>\n',
+    )
+    fxl.template_commit("feature block")
+    assert_rejected(fxl, "pyproject.toml:10: '3.14' is replaced only in .python-version")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("old", "new", "token"),
+    [
+        # A shorter token matches inside the exempt text.
+        (
+            "[base]",
+            '[tokens.">=3.14"]\nkey = "python"\nformat = ">={}"\n'
+            'aliases = { all-supported = ">=3.11" }\n\n[base]',
+            ">=3.14",
+        ),
+        # The exempt text sits in a file the limited token itself applies in.
+        ('files = [".python-version"]', 'files = [".python-version", "pyproject.toml"]', "3.14"),
+    ],
+)
+def test_limited_token_validate_rejects_an_exempt_text_a_token_rewrites(
+    fxl: Fixture, old: str, new: str, token: str
+) -> None:
+    # An exempt text must reach projects as written, or the floor it holds is lowered.
+    fxl.set_manifest(MANIFEST_LIMITED.replace(old, new))
+    assert_rejected(
+        fxl,
+        f"pyproject.toml:4: exempt text '\"idna>=3.14\"' would be rewritten by the token {token!r}",
+    )
+
+
+@pytest.mark.integration
+def test_limited_token_validate_warns_about_unused_entries(fxl: Fixture) -> None:
+    fxl.set_manifest(
+        MANIFEST_LIMITED.replace(
+            'files = [".python-version"]', 'files = [".python-version", "missing/*"]'
+        ).replace("exempt = ['\"idna>=3.14\"']", "exempt = ['\"idna>=3.14\"', 'gone 3.14']")
+    )
+    code, out, err = fxl.validate()
+    assert code == 0, err
+    assert "[tokens] '3.14': exempt text 'gone 3.14' appears in no shipped file" in out
+    assert "[tokens] '3.14': files pattern 'missing/*' matches no shipped file" in out
 
 
 # ---------------------------------------------------------------------------

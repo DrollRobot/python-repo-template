@@ -51,6 +51,12 @@ from it and keeps them in sync, as `template.toml` directs.
   `DrollRobot/python_repo_template`,
   `DrollRobot.github.io/python_repo_template` or `cd python_repo_template`.
   A bare `DrollRobot` is the project's GitHub user, never the repo owner.
+- `validate` fails on a token's literal outside the files that token lists in
+  `files`, such as a bare `3.15` outside `.python-version`. Decide what the
+  text means. If it is the project's value, write it in a form a longer token
+  covers. If not, add the text around it to that token's `exempt` list. Never
+  exempt a real Python version. Never change a version floor to get past the
+  check.
 - Run `uv run scripts/template_sync.py validate` after changing
   `template.toml` or any marker. The `template-validate` pre-commit hook runs
   it too.

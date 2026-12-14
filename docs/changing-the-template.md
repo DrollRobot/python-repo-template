@@ -56,13 +56,46 @@ clone as `cd python_repo_template`: these take the repository's owner and
 name. Anywhere else, `DrollRobot` is the project's GitHub user and
 `python_repo_template` is the package name.
 
+## Tokens that match other text
+
+A token's literal is replaced wherever it appears. A short literal, such as the
+Python version `3.15`, also appears in text that means something else, such as
+a dependency's version floor. Limit such a token to the files where the bare
+literal is its value (needs `manifest_format = 7`):
+
+```toml
+[tokens."3.15"]
+key = "python"
+files = [".python-version"]
+```
+
+`files` holds globs over template paths, like `[base]`. Outside those files the
+literal is left as written, and it never renames a path. Write the value there
+in a longer form that has its own token, such as `python_version = "3.15"`.
+
+`validate` fails on the bare literal anywhere outside `files`, unless the text
+around it is in the token's `exempt` list. Marker lines and untagged blocks do
+not count, because no project gets them. When `validate` reports one, decide
+what the text means. If it is the project's value, give it a longer token. If
+it is not, such as a dependency's version floor, add the text around it to
+`exempt`:
+
+```toml
+exempt = ['"idna>=3.15"']
+```
+
+An exempt text reaches projects as written. `validate` also fails when another
+token, or the limited token in its own files, would rewrite part of one.
+
 ## Moving to a new Python release
 
 When Python ships a release (in October, when the oldest version also reaches
 end of life), move the version tokens in `template.toml` and their literals in
 the files together: `.python-version`, `pyproject.toml`, the CI matrix, the
 badges and `CONTRIBUTING.md`. The `all-supported` aliases list the maintained
-versions. `tests/test_template_manifest.py` fails on any literal left behind.
+versions. The bare version token's `exempt` list moves too: an exempt text that
+no longer holds the new literal fails to parse, and the error names it.
+`tests/test_template_manifest.py` fails on any literal left behind.
 
 ## Checking your changes
 
