@@ -53,7 +53,7 @@ docs = [
 ]
 # </template-only>
 test = [
-    "pytest>=9.0.3,<10",  # GHSA-6w46-j5rx-g56g
+    "pytest>=9.0.3,<10",
     "pytest-cov>=7.1,<8",
     "pygments>=2.20.0",  # added by audit-dependencies
     "pytest-xdist>=3.8,<4",
@@ -81,10 +81,6 @@ dev = [
 [tool.uv]
 # Oldest uv that can install Python 3.15
 required-version = ">=0.13.7"
-constraint-dependencies = [
-    "cryptography>=50.0.0",  # prune when upstream requires it
-    "virtualenv>=21.14.9",  # prune when upstream requires it
-]
 
 # <template-only python="3.15|all-supported">
 [tool.uv.extra-build-variables]
@@ -234,7 +230,7 @@ jaraco-context = { safe-floor = "6.1.0", used-by = ["keyring"] }
 jinja2 = { safe-floor = "3.1.6", used-by = ["mkdocs", "mkdocs-material", "mkdocstrings"] }
 markdown = { safe-floor = "3.8.1", used-by = ["mkdocs", "mkdocs-material", "mkdocstrings"] }
 mkdocs = { safe-floor = "1.2.3", used-by = ["mkdocs-autorefs", "mkdocstrings"] }
-pygments = { safe-floor = "2.20.0", used-by = ["mkdocs-material", "pytest", "pytest-cov"] }
+pygments = { safe-floor = "2.20.0", used-by = ["mkdocs-material", "pytest", "pytest-cov", "pytest-xdist"] }
 pyjwt = { safe-floor = "2.15.0", used-by = ["azure-identity"] }
 pymdown-extensions = { safe-floor = "11.0.1", used-by = ["mkdocs-material", "mkdocstrings"] }
 pyyaml = { safe-floor = "5.4", used-by = ["detect-secrets", "mkdocs", "mkdocs-material", "mkdocstrings", "pre-commit"] }
