@@ -183,12 +183,16 @@ seed = [
 ]
 
 [features.mkdocs]
-description = "MkDocs site published to GitHub Pages"
-merge = [
-  "child/mkdocs.yml",
-  ".github/workflows/docs.yml",  # projects list their private git deps
-]
+description = "Zensical docs site, built locally (github_pages publishes it)"
+merge = ["child/mkdocs.yml"]
 seed = ["child/docs/index.md", "child/docs/reference/python_repo_template.md"]
+
+[features.github_pages]
+description = "publish the docs site to GitHub Pages: public, even for a private repo"
+requires = ["mkdocs"]
+default = false
+merge = [".github/workflows/docs.yml"]  # projects list their private git deps
+managed = ["tests/test_docs_workflow.py"]
 
 [features.config_system]
 description = "per-user config.toml package: schema, config CLI, resolver"

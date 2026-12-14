@@ -4,7 +4,7 @@
 TEMPLATE SETUP NOTES -- template-only: scripts/template_sync.py never ships it
 =============================================================================
 This docs/index.md is part of a starter repo scaffold.
-It becomes the homepage of your MkDocs site.
+It becomes the homepage of your docs site.
 - Fill in the overview, installation, and quick-start sections.
 =============================================================================
 -->

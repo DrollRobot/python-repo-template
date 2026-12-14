@@ -14,7 +14,7 @@
 <!-- </template-only> -->
 
 <!-- FIXME: one paragraph -- what this package does, and who should use it -->
-<!-- <template-only feature="mkdocs"> -->
+<!-- <template-only feature="github_pages"> -->
 
 Documentation: https://DrollRobot.github.io/python_repo_template/
 <!-- </template-only> -->

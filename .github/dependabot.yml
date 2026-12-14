@@ -71,6 +71,10 @@ updates:
       # </template-only>
       - dependency-name: "uv-build"
         update-types: ["version-update:semver-minor"]
+      # <template-only feature="mkdocs">
+      - dependency-name: "zensical"
+        update-types: ["version-update:semver-minor"]
+      # </template-only>
 
   # <template-only feature="security_automerge">
   # This entry exists only so that security pull requests for main take its

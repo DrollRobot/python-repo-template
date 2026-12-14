@@ -104,4 +104,4 @@ no longer holds the new literal fails to parse, and the error names it.
 - CI also makes four projects from the template (defaults, every feature off,
   every feature on, a library) and runs each one's gates. Run the same check
   locally with `uv run pytest tests/test_template_manifest.py -m live`.
-- `uv run mkdocs build --strict` builds this site.
+- `uv run zensical build --strict` builds this site.

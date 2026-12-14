@@ -41,7 +41,7 @@ possible secret in the commits being pushed:
 - `src/python_repo_template/` -- library source (src layout)
 - `tests/` -- pytest test suite
 <!-- <template-only feature="mkdocs"> -->
-- `docs/` -- MkDocs documentation source
+- `docs/` -- documentation source, built with Zensical
 <!-- </template-only> -->
 
 ### Naming and module conventions
@@ -55,10 +55,10 @@ Export new public symbols from `src/python_repo_template/__init__.py`.
 ### Docs
 ```shell
 # build HTML
-uv run mkdocs build --strict
+uv run zensical build --strict
 
-# live preview at http://127.0.0.1:8000
-uv run mkdocs serve
+# live preview at http://localhost:8000
+uv run zensical serve
 ```
 <!-- </template-only> -->
 

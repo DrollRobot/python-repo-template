@@ -160,7 +160,7 @@ venv.bak/
 .ropeproject
 
 # <template-only feature="mkdocs">
-# mkdocs documentation
+# docs site built by Zensical
 /site
 # </template-only>
 

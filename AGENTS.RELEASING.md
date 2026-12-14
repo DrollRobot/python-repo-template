@@ -55,10 +55,10 @@ Use only the commands below for this section. Do not run other audit tools.
 <!-- <template-only feature="mkdocs"> -->
 - Review the README.md and if it exists, documentation in docs/. Consult the user
    if anything should be added/removed/updated.
-- Don't review or modify files in docs/reference. (built by mkdocs)
+- Don't review or modify files in docs/reference. (filled in by mkdocstrings)
 - Build the docs and fix any warnings:
    ```
-   uv run mkdocs build --strict          # build docs, fail on warnings
+   uv run zensical build --strict        # build docs, fail on warnings
    ```
 <!-- </template-only> -->
 <!-- <template-only feature="!mkdocs"> -->
