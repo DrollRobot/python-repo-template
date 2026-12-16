@@ -139,6 +139,93 @@ def make_formatter(spec: str) -> logging.Formatter:
     )
 
 
+LEVEL_COLORS: dict[int, str] = {
+    logging.INFO: "\x1b[36m",  # cyan
+    logging.WARNING: "\x1b[33m",  # yellow
+    logging.ERROR: "\x1b[31m",  # red
+    logging.CRITICAL: "\x1b[91m",  # bright red
+}
+"""ANSI color of the level word on the terminal, by level. DEBUG has none."""
+
+RESET = "\x1b[0m"
+"""ANSI code that ends a color."""
+
+
+class _ColorFormatter(logging.Formatter):
+    """Wrap a formatter and color the level word of each line it formats."""
+
+    def __init__(self, inner: logging.Formatter) -> None:
+        """Wrap ``inner``.
+
+        Args:
+            inner: The formatter that builds the line.
+        """
+        super().__init__()
+        self.inner = inner
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Format ``record`` with ``inner``, with its level word in the level's color.
+
+        The level name is swapped for a placeholder of the same length before formatting, so
+        padding such as ``%(levelname)-8s`` stays right and a level name inside the message is
+        left alone.
+
+        Args:
+            record: The record.
+
+        Returns:
+            The line.
+        """
+        color = LEVEL_COLORS.get(record.levelno)
+        if color is None:
+            return self.inner.format(record)
+        placeholder = "\x00" * len(record.levelname)
+        stand_in = copy.copy(record)
+        stand_in.levelname = placeholder
+        line = self.inner.format(stand_in)
+        return line.replace(placeholder, f"{color}{record.levelname}{RESET}")
+
+
+def _console_supports_ansi() -> bool:
+    """Say whether the console shows ANSI color, turning it on in a Windows console.
+
+    Returns:
+        True outside Windows. On Windows, True when standard error is a console and its ANSI
+        processing is on or could be turned on.
+    """
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    enable_virtual_terminal_processing = 0x0004
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetStdHandle(-12)  # STD_ERROR_HANDLE
+    mode = wintypes.DWORD()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return False
+    if mode.value & enable_virtual_terminal_processing:
+        return True
+    return bool(kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal_processing))
+
+
+def _use_color(stream: object, spec: str) -> bool:
+    """Say whether lines written to ``stream`` in format ``spec`` get color.
+
+    Args:
+        stream: Where the lines go.
+        spec: The output's format. JSON is never colored, so it stays valid JSON.
+
+    Returns:
+        True when ``stream`` is a terminal that shows color, ``NO_COLOR`` is unset or empty,
+        and ``spec`` is not ``json``.
+    """
+    isatty = getattr(stream, "isatty", None)
+    if spec == "json" or os.environ.get("NO_COLOR") or not (callable(isatty) and isatty()):
+        return False
+    return _console_supports_ansi()
+
+
 @dataclass(frozen=True)
 class TerminalOutput:
     """Settings for the terminal output, which writes to standard error.
@@ -358,14 +445,16 @@ class _StreamHandler(_Redacting, logging.StreamHandler):  # type: ignore[type-ar
 class _RecordBuffer(logging.Handler):
     """Keep copies of the records it receives, the newest ``max_records`` when one is set."""
 
-    def __init__(self, max_records: int | None = None) -> None:
+    def __init__(self, max_records: int | None = None, format_spec: str = "") -> None:
         """Create an empty buffer.
 
         Args:
             max_records: Most records kept, or None for no limit.
+            format_spec: The output's format, which decides whether its lines get color.
         """
         super().__init__()
         self.records: deque[logging.LogRecord] = deque(maxlen=max_records)
+        self.format_spec = format_spec
 
     def emit(self, record: logging.LogRecord) -> None:
         """Keep a copy of ``record``, with the registered secrets replaced.
@@ -495,6 +584,8 @@ def configure_logging(
             changed.
     """
     terminal_formatter = make_formatter(terminal.format) if terminal else None
+    if terminal_formatter and terminal and _use_color(sys.stderr, terminal.format):
+        terminal_formatter = _ColorFormatter(terminal_formatter)
     file_formatter = make_formatter(file.format) if file else None
     end_of_run_formatter = make_formatter(end_of_run.format) if end_of_run else None
 
@@ -543,7 +634,7 @@ def configure_logging(
         )
     if end_of_run is not None:
         _install(
-            _RecordBuffer(),
+            _RecordBuffer(format_spec=end_of_run.format),
             "end_of_run",
             end_of_run.level,
             end_of_run_formatter,
@@ -602,7 +693,10 @@ def print_end_of_run() -> None:
     if buffer is None or not buffer.records:
         return
     lines = [f"{len(buffer.records)} problem(s) logged during this run:"]
-    lines += [buffer.format(record) for record in buffer.records]
+    formatter = buffer.formatter or logging.Formatter()
+    if _use_color(sys.stderr, buffer.format_spec):
+        formatter = _ColorFormatter(formatter)
+    lines += [formatter.format(record) for record in buffer.records]
     buffer.records.clear()
     sys.stderr.write("\n".join(lines) + "\n")
     sys.stderr.flush()

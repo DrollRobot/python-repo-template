@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import io
 import json
 import logging
 import os
@@ -713,3 +714,152 @@ def test_a_secret_is_hidden_in_logged_json() -> None:
     log.register_secret(ESCAPED)
     logging.getLogger(OWN).info("body %s", json.dumps({"pw": ESCAPED}))
     assert log.memory_records()[0].getMessage() == 'body {"pw": "***"}'
+
+
+# ---------------------------------------------------------------------------
+# Color
+# ---------------------------------------------------------------------------
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class _Tty(io.StringIO):
+    """A text stream that says it is a terminal."""
+
+    def isatty(self) -> bool:
+        """Say this stream is a terminal."""
+        return True
+
+
+def _tty(monkeypatch: pytest.MonkeyPatch) -> _Tty:
+    """Replace standard error with a fake terminal that supports ANSI color.
+
+    Call it in the test body: pytest puts its own standard error back when the body starts,
+    which would undo a fixture's replacement.
+    """
+    stream = _Tty()
+    monkeypatch.setattr(sys, "stderr", stream)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(log, "_console_supports_ansi", lambda: True)
+    return stream
+
+
+def test_the_colors_are_the_spec_values() -> None:
+    assert log.LEVEL_COLORS == {
+        logging.INFO: "\x1b[36m",
+        logging.WARNING: "\x1b[33m",
+        logging.ERROR: "\x1b[31m",
+        logging.CRITICAL: "\x1b[91m",
+    }
+    assert log.RESET == "\x1b[0m"
+
+
+def test_only_the_info_level_word_is_cyan(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).info("hello")
+    text = tty.getvalue()
+    assert "\x1b[36mINFO\x1b[0m" in text
+    assert text.endswith("\x1b[0m     hello\n")
+
+
+@pytest.mark.parametrize(
+    ("level", "code"),
+    [(logging.WARNING, "33"), (logging.ERROR, "31"), (logging.CRITICAL, "91")],
+)
+def test_each_level_has_its_color(monkeypatch: pytest.MonkeyPatch, level: int, code: str) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).log(level, "hello")
+    assert f"\x1b[{code}m{logging.getLevelName(level)}\x1b[0m" in tty.getvalue()
+
+
+def test_debug_has_no_color(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(terminal=log.TerminalOutput(level=logging.DEBUG), file=None)
+    logging.getLogger(OWN).debug("hello")
+    assert not ANSI.search(tty.getvalue())
+
+
+def test_color_keeps_the_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).info("hello")
+    assert re.fullmatch(r"\d\d:\d\d:\d\d INFO     hello\n", ANSI.sub("", tty.getvalue()))
+
+
+def test_a_level_name_inside_the_message_is_not_colored(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(terminal=log.TerminalOutput(format="message"), file=None)
+    logging.getLogger(OWN).info("INFO about the run")
+    logging.getLogger(OWN).warning("WARNING again")
+    assert tty.getvalue() == "INFO about the run\n\x1b[33mWARNING\x1b[0m: WARNING again\n"
+
+
+def test_json_is_never_colored(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(terminal=log.TerminalOutput(format="json"), file=None)
+    logging.getLogger(OWN).warning("hello")
+    assert not ANSI.search(tty.getvalue())
+    assert json.loads(tty.getvalue())["level"] == "WARNING"
+
+
+def test_no_color_when_not_a_tty(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("hello")
+    assert not ANSI.search(capsys.readouterr().err)
+
+
+def test_no_color_when_no_color_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    monkeypatch.setenv("NO_COLOR", "1")
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("hello")
+    assert not ANSI.search(tty.getvalue())
+
+
+def test_an_empty_no_color_does_not_turn_color_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    monkeypatch.setenv("NO_COLOR", "")
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("hello")
+    assert ANSI.search(tty.getvalue())
+
+
+def test_no_color_when_the_console_cannot_show_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    monkeypatch.setattr(log, "_console_supports_ansi", lambda: False)
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("hello")
+    assert not ANSI.search(tty.getvalue())
+
+
+@pytest.mark.integration
+def test_the_file_never_gets_color(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _tty(monkeypatch)
+    path = log.configure_logging(file=_file(tmp_path))
+    logging.getLogger(OWN).warning("hello")
+    assert path is not None
+    assert not ANSI.search(path.read_text(encoding="utf-8"))
+
+
+def test_memory_records_never_get_color(monkeypatch: pytest.MonkeyPatch) -> None:
+    _tty(monkeypatch)
+    log.configure_logging(file=None, memory=log.MemoryOutput())
+    logging.getLogger(OWN).warning("hello")
+    assert log.memory_records()[0].levelname == "WARNING"
+
+
+def test_end_of_run_is_colored_on_a_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    logging.getLogger(OWN).error("broken")
+    log.print_end_of_run()
+    assert "\x1b[31mERROR\x1b[0m" in tty.getvalue()
+
+
+def test_end_of_run_is_not_colored_off_a_tty(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    logging.getLogger(OWN).error("broken")
+    log.print_end_of_run()
+    assert not ANSI.search(capsys.readouterr().err)
