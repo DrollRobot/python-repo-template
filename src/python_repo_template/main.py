@@ -46,7 +46,17 @@ def main() -> None:
         help="FIXME: describe this argument (default: 1)",
     )
 
+    # <template-only feature="logging">
+    from python_repo_template import log
+
+    log.add_verbosity_arguments(parser)
+    # </template-only>
+
     args = parser.parse_args()
+    # <template-only feature="logging">
+    # Before anything else, so every later message and error is logged.
+    log.configure_logging(terminal=log.TerminalOutput(level=log.terminal_level(args)))
+    # </template-only>
     # <template-only feature="config_system">
 
     from python_repo_template.config import load_settings

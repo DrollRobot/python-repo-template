@@ -9,6 +9,7 @@ Only the entry point (``main()``) configures logging. Other modules get their lo
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import contextlib
 import copy
@@ -769,3 +770,36 @@ def print_end_of_run() -> None:
     buffer.records.clear()
     sys.stderr.write("\n".join(lines) + "\n")
     sys.stderr.flush()
+
+
+def add_verbosity_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add ``-v/--verbose`` and ``-q/--quiet`` to ``parser``. They cannot be used together.
+
+    Pass the parsed arguments to :func:`terminal_level`.
+
+    Args:
+        parser: The command's argument parser.
+    """
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "-v", "--verbose", action="store_true", help="Show debug messages on the terminal."
+    )
+    group.add_argument(
+        "-q", "--quiet", action="store_true", help="Show only warnings and errors on the terminal."
+    )
+
+
+def terminal_level(args: argparse.Namespace) -> int:
+    """Return the terminal output's level for the parsed ``-v`` and ``-q`` flags.
+
+    Args:
+        args: Arguments parsed by a parser that :func:`add_verbosity_arguments` set up.
+
+    Returns:
+        DEBUG for ``-v``, WARNING for ``-q``, and INFO otherwise.
+    """
+    if args.verbose:
+        return logging.DEBUG
+    if args.quiet:
+        return logging.WARNING
+    return logging.INFO

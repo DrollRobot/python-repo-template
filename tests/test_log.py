@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import io
 import json
@@ -958,3 +959,35 @@ def test_a_hook_installed_before_setup_still_runs(
     log.configure_logging(terminal=None, file=None)
     _crash(RuntimeError("boom"))
     assert seen == ["boom"]
+
+
+# ---------------------------------------------------------------------------
+# Command-line flags
+# ---------------------------------------------------------------------------
+
+
+def _parser() -> argparse.ArgumentParser:
+    """Return a parser with the verbosity flags."""
+    parser = argparse.ArgumentParser()
+    log.add_verbosity_arguments(parser)
+    return parser
+
+
+@pytest.mark.parametrize(
+    ("argv", "level"),
+    [
+        ([], logging.INFO),
+        (["-v"], logging.DEBUG),
+        (["--verbose"], logging.DEBUG),
+        (["-q"], logging.WARNING),
+        (["--quiet"], logging.WARNING),
+    ],
+)
+def test_terminal_level_from_flags(argv: list[str], level: int) -> None:
+    assert log.terminal_level(_parser().parse_args(argv)) == level
+
+
+def test_verbose_and_quiet_together_is_an_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        _parser().parse_args(["-v", "-q"])
+    assert "not allowed with argument" in capsys.readouterr().err
