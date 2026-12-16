@@ -9,11 +9,14 @@ Only the entry point (``main()``) configures logging. Other modules get their lo
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import copy
 import json
 import logging
 import os
 import sys
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -167,6 +170,42 @@ class FileOutput:
     path: Path | None = None
 
 
+@dataclass(frozen=True)
+class MemoryOutput:
+    """Settings for the memory output, which keeps the run's records for the program to read.
+
+    Read them with :func:`memory_records`.
+
+    Attributes:
+        level: Lowest level kept.
+        hide_library_info: Drop records below WARNING from loggers outside the package.
+        max_records: Keep only the newest this many records. None keeps every record, which
+            can use a lot of memory in a long run at DEBUG.
+    """
+
+    level: int = logging.DEBUG
+    hide_library_info: bool = False
+    max_records: int | None = None
+
+
+@dataclass(frozen=True)
+class EndOfRunOutput:
+    """Settings for the end-of-run output.
+
+    It collects records during the run and prints them again on standard error when the run
+    ends, so warnings and errors are not lost in the scroll.
+
+    Attributes:
+        level: Lowest level collected.
+        format: A name from :data:`FORMAT_ALIASES`, or a ``%``-style format string.
+        hide_library_info: Drop records below WARNING from loggers outside the package.
+    """
+
+    level: int = logging.WARNING
+    format: str = "short"
+    hide_library_info: bool = False
+
+
 DEFAULT_TERMINAL = TerminalOutput()
 DEFAULT_FILE = FileOutput()
 
@@ -203,6 +242,31 @@ class _OwnRecordsFilter(logging.Filter):
         name = record.name
         own = name in (PACKAGE, "__main__") or name.startswith(f"{PACKAGE}.")
         return own or record.levelno >= logging.WARNING
+
+
+class _RecordBuffer(logging.Handler):
+    """Keep copies of the records it receives, the newest ``max_records`` when one is set."""
+
+    def __init__(self, max_records: int | None = None) -> None:
+        """Create an empty buffer.
+
+        Args:
+            max_records: Most records kept, or None for no limit.
+        """
+        super().__init__()
+        self.records: deque[logging.LogRecord] = deque(maxlen=max_records)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Keep a copy of ``record``.
+
+        Args:
+            record: The record.
+        """
+        self.records.append(copy.copy(record))
+
+
+_end_of_run_registered = False
+"""Whether :func:`print_end_of_run` is registered with :mod:`atexit` yet."""
 
 
 def default_log_file() -> Path:
@@ -294,6 +358,8 @@ def configure_logging(
     *,
     terminal: TerminalOutput | None = DEFAULT_TERMINAL,
     file: FileOutput | None = DEFAULT_FILE,
+    memory: MemoryOutput | None = None,
+    end_of_run: EndOfRunOutput | None = None,
     limit_sensitive_loggers: bool = True,
 ) -> Path | None:
     """Set up logging for the run. Call it once, from the entry point.
@@ -304,6 +370,8 @@ def configure_logging(
     Args:
         terminal: Terminal output settings, or None for no terminal output.
         file: File output settings, or None for no log file.
+        memory: Memory output settings, or None to keep no records in memory.
+        end_of_run: End-of-run output settings, or None to print nothing again at the end.
         limit_sensitive_loggers: Hold the :data:`LIMITED_LOGGERS` at INFO and above. When
             False, their levels are left as they are.
 
@@ -317,9 +385,11 @@ def configure_logging(
     """
     terminal_formatter = make_formatter(terminal.format) if terminal else None
     file_formatter = make_formatter(file.format) if file else None
+    end_of_run_formatter = make_formatter(end_of_run.format) if end_of_run else None
 
     remove_managed_handlers()
-    levels = [output.level for output in (terminal, file) if output is not None]
+    outputs = (terminal, file, memory, end_of_run)
+    levels = [output.level for output in outputs if output is not None]
     logging.getLogger().setLevel(min(levels, default=logging.WARNING))
     if limit_sensitive_loggers:
         for name in LIMITED_LOGGERS:
@@ -352,8 +422,76 @@ def configure_logging(
             terminal_formatter,
             terminal.hide_library_info,
         )
+    if memory is not None:
+        _install(
+            _RecordBuffer(memory.max_records),
+            "memory",
+            memory.level,
+            None,
+            memory.hide_library_info,
+        )
+    if end_of_run is not None:
+        _install(
+            _RecordBuffer(),
+            "end_of_run",
+            end_of_run.level,
+            end_of_run_formatter,
+            end_of_run.hide_library_info,
+        )
+        global _end_of_run_registered  # one registration per process
+        if not _end_of_run_registered:
+            atexit.register(print_end_of_run)
+            _end_of_run_registered = True
 
     logger = logging.getLogger(PACKAGE)
     for level, message, args in notes:
         logger.log(level, message, *args)
     return log_file
+
+
+def _buffer(name: str) -> _RecordBuffer | None:
+    """Return a managed record buffer on the root logger.
+
+    Args:
+        name: ``memory`` or ``end_of_run``.
+
+    Returns:
+        The buffer, or None when that output is off.
+    """
+    for handler in logging.getLogger().handlers:
+        if handler.name == HANDLER_PREFIX + name and isinstance(handler, _RecordBuffer):
+            return handler
+    return None
+
+
+def memory_records(min_level: int = logging.NOTSET) -> list[logging.LogRecord]:
+    """Return the records the memory output has kept, oldest first.
+
+    Args:
+        min_level: Return only records at this level or above.
+
+    Returns:
+        A new list. It is empty when the memory output is off.
+    """
+    buffer = _buffer("memory")
+    if buffer is None:
+        return []
+    return [record for record in buffer.records if record.levelno >= min_level]
+
+
+def print_end_of_run() -> None:
+    """Print the end-of-run output's records on standard error, then forget them.
+
+    :func:`configure_logging` registers this with :mod:`atexit`, so it runs when the program
+    ends, also after an uncaught exception. Call it yourself to print the records earlier. A
+    later call prints only records logged since. It prints nothing when there are no records,
+    or when the end-of-run output is off.
+    """
+    buffer = _buffer("end_of_run")
+    if buffer is None or not buffer.records:
+        return
+    lines = [f"{len(buffer.records)} problem(s) logged during this run:"]
+    lines += [buffer.format(record) for record in buffer.records]
+    buffer.records.clear()
+    sys.stderr.write("\n".join(lines) + "\n")
+    sys.stderr.flush()

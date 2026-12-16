@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -395,3 +396,160 @@ def test_hide_library_info_is_per_output(
     assert "lib info" not in capsys.readouterr().err
     assert path is not None
     assert "lib info" in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Memory and end-of-run outputs
+# ---------------------------------------------------------------------------
+
+
+def _messages(records: list[logging.LogRecord]) -> list[str]:
+    """Return each record's message."""
+    return [record.getMessage() for record in records]
+
+
+def test_memory_and_end_of_run_defaults_are_the_spec_values() -> None:
+    assert log.MemoryOutput(logging.DEBUG, False, None) == log.MemoryOutput()
+    assert log.EndOfRunOutput(logging.WARNING, "short", False) == log.EndOfRunOutput()
+
+
+def test_memory_is_off_by_default() -> None:
+    log.configure_logging(terminal=None, file=None)
+    logging.getLogger(OWN).error("not kept")
+    assert log.memory_records() == []
+
+
+def test_memory_keeps_records_at_its_level() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput(level=logging.INFO))
+    logger = logging.getLogger(OWN)
+    logger.debug("d")
+    logger.info("i")
+    logger.error("e")
+    assert _messages(log.memory_records()) == ["i", "e"]
+
+
+def test_memory_records_filters_by_level() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    logging.getLogger(OWN).info("i")
+    logging.getLogger(OWN).error("e")
+    assert _messages(log.memory_records(logging.ERROR)) == ["e"]
+
+
+def test_memory_keeps_debug_by_default() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    logging.getLogger(OWN).debug("d")
+    assert _messages(log.memory_records()) == ["d"]
+
+
+def test_memory_max_records_keeps_the_newest() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput(max_records=2))
+    for number in range(5):
+        logging.getLogger(OWN).info("n%d", number)
+    assert _messages(log.memory_records()) == ["n3", "n4"]
+
+
+def test_memory_hide_library_info() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput(hide_library_info=True))
+    logging.getLogger("urllib3").info("lib info")
+    logging.getLogger(OWN).info("own info")
+    assert _messages(log.memory_records()) == ["own info"]
+
+
+def test_reconfiguring_starts_an_empty_memory() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    logging.getLogger(OWN).info("first run")
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    assert log.memory_records() == []
+
+
+def test_memory_records_returns_a_copy() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    logging.getLogger(OWN).info("kept")
+    log.memory_records().clear()
+    assert _messages(log.memory_records()) == ["kept"]
+
+
+def test_end_of_run_prints_problems_again(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(file=None, end_of_run=log.EndOfRunOutput())
+    logger = logging.getLogger(OWN)
+    logger.info("fine")
+    logger.warning("careful")
+    logger.error("broken")
+    capsys.readouterr()
+    log.print_end_of_run()
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[0] == "2 problem(s) logged during this run:"
+    assert re.fullmatch(r"\d\d:\d\d:\d\d WARNING  careful", lines[1])
+    assert re.fullmatch(r"\d\d:\d\d:\d\d ERROR    broken", lines[2])
+    assert len(lines) == 3
+
+
+def test_end_of_run_takes_its_own_level_and_format(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(
+        terminal=None,
+        file=None,
+        end_of_run=log.EndOfRunOutput(level=logging.ERROR, format="message"),
+    )
+    logging.getLogger(OWN).warning("careful")
+    logging.getLogger(OWN).error("broken")
+    log.print_end_of_run()
+    assert capsys.readouterr().err == "1 problem(s) logged during this run:\nERROR: broken\n"
+
+
+def test_end_of_run_works_with_the_terminal_off(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    logging.getLogger(OWN).warning("careful")
+    assert capsys.readouterr().err == ""
+    log.print_end_of_run()
+    assert "careful" in capsys.readouterr().err
+
+
+def test_end_of_run_prints_once(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    logging.getLogger(OWN).warning("careful")
+    log.print_end_of_run()
+    capsys.readouterr()
+    log.print_end_of_run()
+    assert capsys.readouterr().err == ""
+
+
+def test_end_of_run_prints_nothing_without_problems(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    logging.getLogger(OWN).info("fine")
+    log.print_end_of_run()
+    assert capsys.readouterr().err == ""
+
+
+def test_print_end_of_run_without_the_output_does_nothing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log.configure_logging(terminal=None, file=None)
+    logging.getLogger(OWN).warning("careful")
+    log.print_end_of_run()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.integration
+def test_the_end_of_run_header_never_reaches_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = log.configure_logging(
+        terminal=None, file=_file(tmp_path), end_of_run=log.EndOfRunOutput()
+    )
+    logging.getLogger(OWN).warning("careful")
+    log.print_end_of_run()
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert "problem(s) logged" not in text
+    assert text.count("careful") == 1
+
+
+def test_end_of_run_is_registered_with_atexit_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    registered: list[object] = []
+    monkeypatch.setattr(atexit, "register", registered.append)
+    monkeypatch.setattr(log, "_end_of_run_registered", False)
+    log.configure_logging(terminal=None, file=None)
+    assert registered == []
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
+    assert registered == [log.print_end_of_run]

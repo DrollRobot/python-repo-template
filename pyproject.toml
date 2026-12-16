@@ -219,6 +219,7 @@ ignore_names = [
     # <template-only feature="logging">
     # log.py's public interface, for projects to call
     "configure_logging",
+    "memory_records",
     # </template-only>
     # <template-only feature="security_automerge">
     "do_GET",  # called by http.server in github_settings.py
