@@ -20,6 +20,7 @@ nav:
   - Usage: usage.md
   - Development: development.md
   - Config system: config-system.md
+  - Logging: logging.md
   - Private dependencies: private-dependencies.md
   - Container job: container-job.md
   - Security auto-merge: security-automerge.md

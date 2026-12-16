@@ -8,6 +8,12 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+### Added
+
+- `logging`: a managed logging module with terminal, file, memory and
+  end-of-run outputs, format aliases, colored levels, secret redaction and
+  `-v`/`-q`.
+
 ## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
 
 ### Changed
