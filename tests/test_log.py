@@ -4,14 +4,41 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
+import threading
+from collections.abc import Iterator
+from pathlib import Path
 
+import platformdirs
 import pytest
 
 from python_repo_template import log
 
 pytestmark = pytest.mark.unit
+
+OWN = f"{log.PACKAGE}.tests"
+"""A logger name inside the project's package."""
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging() -> Iterator[None]:
+    """Undo everything configure_logging changed, so tests do not leak handlers or hooks."""
+    excepthook, thread_hook = sys.excepthook, threading.excepthook
+    root_level = logging.getLogger().level
+    yield
+    log.remove_managed_handlers()
+    logging.getLogger().setLevel(root_level)
+    for name in log.LIMITED_LOGGERS:
+        logging.getLogger(name).setLevel(logging.NOTSET)
+    sys.excepthook, threading.excepthook = excepthook, thread_hook
+
+
+def _file(tmp_path: Path, **kwargs: object) -> log.FileOutput:
+    """Return a file output writing to ``tmp_path/x.log``, never the real log folder."""
+    return log.FileOutput(path=tmp_path / "x.log", **kwargs)  # type: ignore[arg-type]
+
 
 # 2026-12-15 10:42:07.123 UTC.
 FIXED_TIME = 1797331327.123
@@ -97,3 +124,274 @@ def test_a_format_string_uses_iso_time() -> None:
 def test_an_unknown_alias_raises_naming_the_aliases() -> None:
     with pytest.raises(ValueError, match="full, short, message, json"):
         log.make_formatter("fancy")
+
+
+# ---------------------------------------------------------------------------
+# configure_logging: terminal and file outputs
+# ---------------------------------------------------------------------------
+
+
+def test_default_log_file_is_in_the_user_log_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[object, ...]] = []
+
+    def fake_user_log_dir(*args: object, **kwargs: object) -> str:
+        calls.append((*args, kwargs))
+        return str(tmp_path)
+
+    monkeypatch.setattr(platformdirs, "user_log_dir", fake_user_log_dir)
+    assert log.default_log_file() == tmp_path / f"{log.PACKAGE}.log"
+    assert calls == [(log.PACKAGE, {"appauthor": False})]
+
+
+def test_the_defaults_are_the_spec_values() -> None:
+    assert log.TerminalOutput(logging.INFO, "short", False) == log.DEFAULT_TERMINAL
+    assert log.FileOutput(logging.DEBUG, "full", False, None) == log.DEFAULT_FILE
+
+
+def test_terminal_writes_short_lines_to_stderr_at_info(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    log.configure_logging(file=_file(tmp_path))
+    logging.getLogger(OWN).debug("hidden")
+    logging.getLogger(OWN).info("shown")
+    captured = capsys.readouterr()
+    assert re.fullmatch(r"\d\d:\d\d:\d\d INFO     shown\n", captured.err)
+    assert captured.out == ""
+
+
+@pytest.mark.integration
+def test_file_gets_debug_lines_in_full_format(tmp_path: Path) -> None:
+    path = log.configure_logging(terminal=None, file=_file(tmp_path))
+    logging.getLogger(OWN).debug("deep")
+    assert path == tmp_path / "x.log"
+    assert "| DEBUG    | " in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.integration
+def test_the_default_file_is_used_when_no_path_is_given(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(platformdirs, "user_log_dir", lambda *a, **k: str(tmp_path / "Logs"))
+    path = log.configure_logging(terminal=None)
+    logging.getLogger(OWN).info("in the default file")
+    assert path == tmp_path / "Logs" / f"{log.PACKAGE}.log"
+    assert "in the default file" in path.read_text(encoding="utf-8")
+
+
+def test_each_output_takes_its_own_level_and_format(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = log.configure_logging(
+        terminal=log.TerminalOutput(level=logging.WARNING, format="message"),
+        file=_file(tmp_path, level=logging.INFO, format="%(levelname)s/%(message)s"),
+    )
+    logging.getLogger(OWN).debug("d")
+    logging.getLogger(OWN).info("i")
+    logging.getLogger(OWN).warning("w")
+    assert capsys.readouterr().err == "WARNING: w\n"
+    assert path is not None
+    assert path.read_text(encoding="utf-8") == "INFO/i\nWARNING/w\n"
+
+
+def test_none_turns_an_output_off(capsys: pytest.CaptureFixture[str]) -> None:
+    assert log.configure_logging(terminal=None, file=None) is None
+    logging.getLogger(OWN).warning("nowhere")
+    assert capsys.readouterr().err == ""
+
+
+def test_root_level_is_the_lowest_output_level(tmp_path: Path) -> None:
+    log.configure_logging(terminal=log.TerminalOutput(level=logging.ERROR), file=None)
+    assert logging.getLogger().level == logging.ERROR
+    log.configure_logging(file=_file(tmp_path))
+    assert logging.getLogger().level == logging.DEBUG
+
+
+def test_an_unknown_format_fails_before_anything_changes(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unknown log format"):
+        log.configure_logging(terminal=log.TerminalOutput(format="fancy"), file=_file(tmp_path))
+    assert not (tmp_path / "x.log").exists()
+
+
+@pytest.mark.integration
+def test_a_second_call_replaces_the_first(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    log.configure_logging(file=log.FileOutput(path=tmp_path / "a.log"))
+    log.configure_logging(file=log.FileOutput(path=tmp_path / "b.log"))
+    logging.getLogger(OWN).info("once")
+    assert capsys.readouterr().err.count("once") == 1
+    assert "once" not in (tmp_path / "a.log").read_text(encoding="utf-8")
+    assert "once" in (tmp_path / "b.log").read_text(encoding="utf-8")
+
+
+def test_other_handlers_are_left_alone(caplog: pytest.LogCaptureFixture, tmp_path: Path) -> None:
+    log.configure_logging(terminal=None, file=_file(tmp_path))
+    log.configure_logging(terminal=None, file=_file(tmp_path))
+    logging.getLogger(OWN).warning("seen by caplog")
+    assert [r.getMessage() for r in caplog.records] == ["seen by caplog"]
+
+
+@pytest.mark.integration
+def test_an_unwritable_file_is_skipped_with_a_warning(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("", encoding="utf-8")
+    assert log.configure_logging(file=log.FileOutput(path=blocker / "x.log")) is None
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert "Not writing a log file: could not open" in err
+    assert str(blocker / "x.log") in err
+
+
+@pytest.mark.integration
+def test_the_file_is_utf8(tmp_path: Path) -> None:
+    path = log.configure_logging(terminal=None, file=_file(tmp_path))
+    logging.getLogger(OWN).info("caf\u00e9 \u2713")
+    assert path is not None
+    assert "caf\u00e9 \u2713" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.integration
+def test_the_file_is_appended_to(tmp_path: Path) -> None:
+    (tmp_path / "x.log").write_text("earlier run\n", encoding="utf-8")
+    log.configure_logging(terminal=None, file=_file(tmp_path))
+    logging.getLogger(OWN).info("this run")
+    text = (tmp_path / "x.log").read_text(encoding="utf-8")
+    assert text.startswith("earlier run\n")
+    assert "this run" in text
+
+
+MAX_BYTES = 5 * 1024 * 1024
+
+
+@pytest.mark.integration
+def test_rotation_happens_at_setup(tmp_path: Path) -> None:
+    path = tmp_path / "x.log"
+    path.write_bytes(b"x" * (MAX_BYTES + 1))
+    log.configure_logging(terminal=None, file=log.FileOutput(path=path))
+    assert (tmp_path / "x.log.1").stat().st_size == MAX_BYTES + 1
+    assert path.stat().st_size < 1024
+
+
+@pytest.mark.integration
+def test_a_file_at_the_limit_is_not_rotated(tmp_path: Path) -> None:
+    path = tmp_path / "x.log"
+    path.write_bytes(b"x" * MAX_BYTES)
+    log.configure_logging(terminal=None, file=log.FileOutput(path=path))
+    assert not (tmp_path / "x.log.1").exists()
+
+
+@pytest.mark.integration
+def test_rotation_keeps_three_backups(tmp_path: Path) -> None:
+    path = tmp_path / "x.log"
+    for name in ("x.log.1", "x.log.2", "x.log.3"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    path.write_bytes(b"x" * (MAX_BYTES + 1))
+    log.configure_logging(terminal=None, file=log.FileOutput(path=path))
+    assert (tmp_path / "x.log.2").read_text(encoding="utf-8") == "x.log.1"
+    assert (tmp_path / "x.log.3").read_text(encoding="utf-8") == "x.log.2"
+    assert not (tmp_path / "x.log.4").exists()
+
+
+@pytest.mark.integration
+def test_rotation_in_use_is_skipped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "x.log"
+    path.write_bytes(b"x" * (MAX_BYTES + 1))
+
+    def in_use(src: object, dst: object) -> None:
+        raise PermissionError("The process cannot access the file")
+
+    monkeypatch.setattr(os, "replace", in_use)
+    assert log.configure_logging(terminal=None, file=log.FileOutput(path=path)) == path
+    logging.getLogger(OWN).info("appended")
+    text = path.read_text(encoding="utf-8")
+    assert "Log rotation skipped" in text
+    assert "appended" in text
+
+
+@pytest.mark.integration
+def test_rotation_in_use_keeps_every_backup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "x.log"
+    for name in ("x.log.1", "x.log.2", "x.log.3"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    path.write_bytes(b"x" * (MAX_BYTES + 1))
+    real_replace = os.replace
+
+    def live_file_in_use(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(src) == path:
+            raise PermissionError("The process cannot access the file")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", live_file_in_use)
+    log.configure_logging(terminal=None, file=log.FileOutput(path=path))
+    for name in ("x.log.1", "x.log.2", "x.log.3"):
+        assert (tmp_path / name).read_text(encoding="utf-8") == name
+
+
+def test_limited_loggers_are_held_at_info() -> None:
+    assert log.LIMITED_LOGGERS == ("azure", "msal")
+    log.configure_logging(terminal=None, file=None)
+    assert logging.getLogger("azure").level == logging.INFO
+    assert logging.getLogger("msal").level == logging.INFO
+
+
+def test_limited_loggers_drop_debug_before_any_output(tmp_path: Path) -> None:
+    path = log.configure_logging(terminal=None, file=_file(tmp_path))
+    logging.getLogger("azure.core.pipeline").debug("request body")
+    logging.getLogger("azure.core.pipeline").info("request sent")
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert "request body" not in text
+    assert "request sent" in text
+
+
+def test_turning_the_limit_off_leaves_their_levels_alone() -> None:
+    logging.getLogger("azure").setLevel(logging.DEBUG)
+    log.configure_logging(terminal=None, file=None, limit_sensitive_loggers=False)
+    assert logging.getLogger("azure").level == logging.DEBUG
+
+
+def test_hide_library_info_drops_other_loggers_below_warning(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log.configure_logging(
+        terminal=log.TerminalOutput(format="message", hide_library_info=True), file=None
+    )
+    logging.getLogger("urllib3").info("lib info")
+    logging.getLogger("urllib3").warning("lib warning")
+    logging.getLogger(OWN).info("own info")
+    logging.getLogger(log.PACKAGE).info("package info")
+    logging.getLogger("__main__").info("main info")
+    assert capsys.readouterr().err.splitlines() == [
+        "WARNING: lib warning",
+        "own info",
+        "package info",
+        "main info",
+    ]
+
+
+def test_hide_library_info_does_not_match_a_longer_package_name(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log.configure_logging(
+        terminal=log.TerminalOutput(format="message", hide_library_info=True), file=None
+    )
+    logging.getLogger(f"{log.PACKAGE}_extras").info("other package")
+    assert capsys.readouterr().err == ""
+
+
+def test_hide_library_info_is_per_output(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = log.configure_logging(
+        terminal=log.TerminalOutput(hide_library_info=True), file=_file(tmp_path)
+    )
+    logging.getLogger("urllib3").info("lib info")
+    assert "lib info" not in capsys.readouterr().err
+    assert path is not None
+    assert "lib info" in path.read_text(encoding="utf-8")

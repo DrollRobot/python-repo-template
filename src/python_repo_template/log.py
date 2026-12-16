@@ -9,9 +9,16 @@ Only the entry point (``main()``) configures logging. Other modules get their lo
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
+import sys
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+
+import platformdirs
 
 PACKAGE = __name__.rpartition(".")[0]
 """The package's import name. Loggers named after its modules are the project's own."""
@@ -126,3 +133,227 @@ def make_formatter(spec: str) -> logging.Formatter:
         f"Unknown log format {spec!r}. Use one of {', '.join(FORMAT_ALIASES)}, "
         "or a format string such as '%(levelname)s %(message)s'."
     )
+
+
+@dataclass(frozen=True)
+class TerminalOutput:
+    """Settings for the terminal output, which writes to standard error.
+
+    Attributes:
+        level: Lowest level written.
+        format: A name from :data:`FORMAT_ALIASES`, or a ``%``-style format string.
+        hide_library_info: Drop records below WARNING from loggers outside the package.
+    """
+
+    level: int = logging.INFO
+    format: str = "short"
+    hide_library_info: bool = False
+
+
+@dataclass(frozen=True)
+class FileOutput:
+    """Settings for the file output.
+
+    Attributes:
+        level: Lowest level written.
+        format: A name from :data:`FORMAT_ALIASES`, or a ``%``-style format string.
+        hide_library_info: Drop records below WARNING from loggers outside the package.
+        path: The log file. None writes to :func:`default_log_file`.
+    """
+
+    level: int = logging.DEBUG
+    format: str = "full"
+    hide_library_info: bool = False
+    path: Path | None = None
+
+
+DEFAULT_TERMINAL = TerminalOutput()
+DEFAULT_FILE = FileOutput()
+
+LIMITED_LOGGERS: tuple[str, ...] = ("azure", "msal")
+"""Library loggers held at INFO and above while ``limit_sensitive_loggers`` is on.
+
+At DEBUG, azure-core writes whole requests and responses, and msal writes token responses. A
+DEBUG log file could then hold access tokens and Key Vault secrets.
+"""
+
+HANDLER_PREFIX = f"{PACKAGE}."
+"""Start of the name of every handler this module adds, so it can find and replace them."""
+
+MAX_LOG_BYTES = 5 * 1024 * 1024
+"""A log file larger than this is rotated when logging is set up."""
+
+LOG_BACKUPS = 3
+"""How many rotated files are kept: ``<name>.1`` (newest) to ``<name>.3``."""
+
+
+class _OwnRecordsFilter(logging.Filter):
+    """Pass the package's own records, and records at WARNING or above from any logger."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Say whether an output keeps ``record``.
+
+        Args:
+            record: The record.
+
+        Returns:
+            True for the package's loggers, ``__main__`` (``python -m``), and any WARNING or
+            above.
+        """
+        name = record.name
+        own = name in (PACKAGE, "__main__") or name.startswith(f"{PACKAGE}.")
+        return own or record.levelno >= logging.WARNING
+
+
+def default_log_file() -> Path:
+    r"""Return the default log file, in the OS per-user log folder.
+
+    Returns:
+        ``<user log folder>/<package>.log``, such as
+        ``%LOCALAPPDATA%\<package>\Logs\<package>.log`` on Windows.
+    """
+    return Path(platformdirs.user_log_dir(PACKAGE, appauthor=False)) / f"{PACKAGE}.log"
+
+
+def _rotate_at_start(
+    path: Path, max_bytes: int = MAX_LOG_BYTES, backups: int = LOG_BACKUPS
+) -> bool:
+    """Rotate ``path`` when it is larger than ``max_bytes``.
+
+    Rotation happens only here, when logging is set up, never while a run is writing. On
+    Windows a file another run has open cannot be renamed, so rotation is then skipped and the
+    new run adds to the same file. The live file is moved aside first, so the backups are only
+    shifted once the rotation is sure to succeed.
+
+    Args:
+        path: The log file.
+        max_bytes: Size above which the file is rotated.
+        backups: How many rotated files to keep.
+
+    Returns:
+        False when a rename failed, True otherwise.
+    """
+    aside = path.with_name(f"{path.name}.rotating")
+    try:
+        if not path.is_file() or path.stat().st_size <= max_bytes:
+            return True
+        os.replace(path, aside)  # fails here when another run has the file open
+    except OSError:
+        return False
+    try:
+        for number in range(backups - 1, 0, -1):
+            older = path.with_name(f"{path.name}.{number}")
+            if older.exists():
+                os.replace(older, path.with_name(f"{path.name}.{number + 1}"))
+        os.replace(aside, path.with_name(f"{path.name}.1"))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.replace(aside, path)  # put the run's file back
+        return False
+    return True
+
+
+def _install(
+    handler: logging.Handler,
+    name: str,
+    level: int,
+    formatter: logging.Formatter | None,
+    hide_library_info: bool,
+) -> None:
+    """Name, set up and add one managed handler to the root logger.
+
+    Args:
+        handler: The handler.
+        name: Its name after :data:`HANDLER_PREFIX`.
+        level: Its level.
+        formatter: Its formatter, or None to keep the handler's own.
+        hide_library_info: Add the filter that drops other loggers' records below WARNING.
+    """
+    handler.set_name(HANDLER_PREFIX + name)
+    handler.setLevel(level)
+    if formatter is not None:
+        handler.setFormatter(formatter)
+    if hide_library_info:
+        handler.addFilter(_OwnRecordsFilter())
+    logging.getLogger().addHandler(handler)
+
+
+def remove_managed_handlers() -> None:
+    """Remove and close the handlers :func:`configure_logging` added.
+
+    Handlers added by anything else, such as pytest's log capture, stay.
+    """
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if (handler.name or "").startswith(HANDLER_PREFIX):
+            root.removeHandler(handler)
+            handler.close()
+
+
+def configure_logging(
+    *,
+    terminal: TerminalOutput | None = DEFAULT_TERMINAL,
+    file: FileOutput | None = DEFAULT_FILE,
+    limit_sensitive_loggers: bool = True,
+) -> Path | None:
+    """Set up logging for the run. Call it once, from the entry point.
+
+    A second call replaces the handlers the first call added, and leaves every other handler
+    alone.
+
+    Args:
+        terminal: Terminal output settings, or None for no terminal output.
+        file: File output settings, or None for no log file.
+        limit_sensitive_loggers: Hold the :data:`LIMITED_LOGGERS` at INFO and above. When
+            False, their levels are left as they are.
+
+    Returns:
+        The log file in use, or None when there is none. There is none when ``file`` is None,
+        and when the file cannot be opened. In that case a WARNING goes to the other outputs.
+
+    Raises:
+        ValueError: If an output's ``format`` is not an alias or a format string. Nothing is
+            changed.
+    """
+    terminal_formatter = make_formatter(terminal.format) if terminal else None
+    file_formatter = make_formatter(file.format) if file else None
+
+    remove_managed_handlers()
+    levels = [output.level for output in (terminal, file) if output is not None]
+    logging.getLogger().setLevel(min(levels, default=logging.WARNING))
+    if limit_sensitive_loggers:
+        for name in LIMITED_LOGGERS:
+            logging.getLogger(name).setLevel(logging.INFO)
+
+    # Problems found while setting up are logged once the outputs exist.
+    notes: list[tuple[int, str, tuple[object, ...]]] = []
+    log_file = None
+    if file is not None:
+        target = file.path or default_log_file()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not _rotate_at_start(target):
+                notes.append(
+                    (logging.DEBUG, "Log rotation skipped: could not rename %s", (target,))
+                )
+            handler = logging.FileHandler(target, mode="a", encoding="utf-8")
+        except OSError as error:
+            notes.append(
+                (logging.WARNING, "Not writing a log file: could not open %s: %s", (target, error))
+            )
+        else:
+            _install(handler, "file", file.level, file_formatter, file.hide_library_info)
+            log_file = target
+    if terminal is not None:
+        _install(
+            logging.StreamHandler(sys.stderr),
+            "terminal",
+            terminal.level,
+            terminal_formatter,
+            terminal.hide_library_info,
+        )
+
+    logger = logging.getLogger(PACKAGE)
+    for level, message, args in notes:
+        logger.log(level, message, *args)
+    return log_file
