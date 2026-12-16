@@ -9,10 +9,13 @@ This module can also be run directly:
 # <template-only feature="config_system">
 
 Configuration comes from the config system (see
-``src/python_repo_template/config/``): non-secret values from the per-user
-config.toml, secrets from the user-selected credential backend, with env-var
-overrides for CI. The ``--profile`` flag below is the standard shape for
-multi-tenant use; keep it even if your project starts single-tenant.
+``src/python_repo_template/config/``): values from the per-user config.toml,
+with env-var overrides for CI. The ``--profile`` flag below is the standard
+shape for multi-tenant use; keep it even if your project starts
+single-tenant.
+# </template-only>
+# <template-only feature="secret_storage">
+Secrets come from the user-selected credential backend.
 # </template-only>
 """
 
@@ -67,7 +70,7 @@ def main() -> None:
 
     # FIXME: call your core logic here, e.g.
     # <template-only feature="config_system">
-    # client = ApiClient(settings.api_url, secret=settings.client_secret)
+    # client = ApiClient(settings.api_url)
     # </template-only>
     # <template-only feature="!config_system">
     # client = ApiClient(args.arg1)

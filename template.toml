@@ -231,9 +231,13 @@ merge = ["src/python_repo_template/config/schema.py"]  # the project's own field
 description = "secret backends behind the config system"
 requires = ["config_system"]
 managed = [
+  "src/python_repo_template/config/secret_cli.py",
+  "src/python_repo_template/config/secret_fields.py",
   "src/python_repo_template/config/secrets.py",
+  "tests/_secret_test_objects.py",
   "tests/test_config_cli_secrets.py",
   "tests/test_config_secrets.py",
+  "tests/test_secret_fields.py",
 ]
 
 [features.logging]

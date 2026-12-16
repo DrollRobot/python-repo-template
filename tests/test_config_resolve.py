@@ -4,18 +4,16 @@ All tests pass an explicit config_path under tmp_path and run against the
 fixed test objects (tests/_config_test_object.py), so nothing here touches the
 real user config directory or depends on the repo's FIXME example fields.
 
-The precedence, coercion, and profile tests use the secret-free test object,
-so they exercise the engine in a project without the secret-storage machinery
-too. Tests that need a secret field use SecretTestObject. Tests that also
-need the machinery itself are in test_config_secrets.py, which ships only
-with the secret_storage feature.
+# <template-only feature="secret_storage">
+The test object declares no secret field. The resolver tests for secret
+fields are in test_config_secrets.py, which ships only with the
+secret_storage feature.
+# </template-only>
 """
 
 from __future__ import annotations
 
 import os
-import typing
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,19 +22,9 @@ import pytest
 from python_repo_template.config import resolve
 from python_repo_template.config.resolve import PROFILE_ENV, resolve_settings
 from python_repo_template.config.schema import CLI_NAME, ENV_PREFIX, ConfigError
-from tests._config_test_object import (
-    ConfigTestObject,
-    SecretTestObject,
-    block_secrets_module,
-    pin_prompt_policy,
-)
+from tests._config_test_object import ConfigTestObject
 
 pytestmark = pytest.mark.unit
-
-# No test here configures a credential_backend, and _prompt_policy removes the
-# schema default, so the resolver never touches a real credential store: with
-# no backend selected the secret layer is skipped by design (the old autouse
-# get_secret stub is unnecessary).
 
 
 @pytest.fixture(autouse=True)
@@ -47,26 +35,14 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key)
 
 
-@pytest.fixture(autouse=True)
-def _prompt_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test the resolver, not the project's CREDENTIAL_BACKEND choice."""
-    pin_prompt_policy(monkeypatch)
-
-
 @pytest.fixture
 def config_path(tmp_path: Path) -> Path:
     return tmp_path / "config.toml"
 
 
 def _resolve(config_path: Path, **kwargs: Any) -> ConfigTestObject:
-    """Resolve the secret-free test object; the secret layer is never reached."""
+    """Resolve the test object."""
     result: ConfigTestObject = resolve_settings(ConfigTestObject, config_path=config_path, **kwargs)
-    return result
-
-
-def _resolve_secret(config_path: Path, **kwargs: Any) -> SecretTestObject:
-    """Resolve the test object carrying a required secret field."""
-    result: SecretTestObject = resolve_settings(SecretTestObject, config_path=config_path, **kwargs)
     return result
 
 
@@ -117,127 +93,6 @@ def test_missing_with_a_config_file_names_set_not_init(
     assert command in message
     assert ENV_PREFIX + "NAME" in message
     assert f"{CLI_NAME} init" not in message
-
-
-# --- schema validation ---------------------------------------------------------------
-
-
-def test_secret_field_with_default_value_is_rejected(config_path: Path) -> None:
-    """A secret default is a secret value in source; the schema is rejected outright."""
-
-    @dataclass(frozen=True)
-    class BadSchema:
-        token: str = field(default="oops", repr=False, metadata={"secret": True, "help": "h"})
-
-    with pytest.raises(ConfigError, match="secret value in source"):
-        resolve_settings(BadSchema, config_path=config_path)
-
-
-def test_secret_field_with_repr_enabled_is_rejected(config_path: Path) -> None:
-    @dataclass(frozen=True)
-    class BadSchema:
-        token: str = field(metadata={"secret": True, "help": "h"})
-
-    with pytest.raises(ConfigError, match="repr=False"):
-        resolve_settings(BadSchema, config_path=config_path)
-
-
-def test_non_secret_with_default_secret_name_is_rejected(config_path: Path) -> None:
-    @dataclass(frozen=True)
-    class BadSchema:
-        name: str = field(metadata={"help": "h", "default_secret_name": "kv-name"})
-
-    with pytest.raises(ConfigError, match="is not secret"):
-        resolve_settings(BadSchema, config_path=config_path)
-
-
-def test_optional_secret_with_value_default_is_rejected(config_path: Path) -> None:
-    """An optional secret's only legal default is None; the value is never echoed."""
-
-    @dataclass(frozen=True)
-    class BadSchema:
-        token: str | None = field(
-            default="oops-value",
-            repr=False,
-            metadata={"secret": True, "optional": True, "help": "h"},
-        )
-
-    with pytest.raises(ConfigError, match="secret value in source") as excinfo:
-        resolve_settings(BadSchema, config_path=config_path)
-    assert "oops-value" not in str(excinfo.value)
-
-
-def test_optional_secret_without_default_is_rejected(config_path: Path) -> None:
-    @dataclass(frozen=True)
-    class BadSchema:
-        token: str | None = field(
-            repr=False, metadata={"secret": True, "optional": True, "help": "h"}
-        )
-
-    with pytest.raises(ConfigError, match="must have the default None"):
-        resolve_settings(BadSchema, config_path=config_path)
-
-
-def test_optional_secret_must_be_annotated_optional_str(config_path: Path) -> None:
-    @dataclass(frozen=True)
-    class BadSchema:
-        token: str = field(
-            default=None,  # type: ignore[assignment]
-            repr=False,
-            metadata={"secret": True, "optional": True, "help": "h"},
-        )
-
-    with pytest.raises(ConfigError, match=r"must be annotated 'str \| None'"):
-        resolve_settings(BadSchema, config_path=config_path)
-
-
-@pytest.mark.parametrize(
-    ("tp", "expected"),
-    [
-        (str | None, True),
-        # The old spelling is the point: older Pythons build it as a distinct type.
-        (typing.Optional[str], True),  # noqa: UP045
-        (str, False),
-        (int | None, False),
-        (str | int | None, False),
-    ],
-)
-def test_is_optional_str(tp: Any, expected: bool) -> None:
-    assert resolve._is_optional_str(tp) is expected
-
-
-# --- optional secret machinery -------------------------------------------------------
-
-
-def test_no_secret_fields_resolves_without_secret_machinery(
-    monkeypatch: pytest.MonkeyPatch, config_path: Path
-) -> None:
-    """A schema with no secret fields runs with config/secrets.py deleted."""
-    block_secrets_module(monkeypatch)
-    _write(config_path, 'name = "n"\n')
-    settings = _resolve(config_path)
-    assert settings.name == "n"
-    assert settings.count == 3
-
-
-def test_secret_fields_with_machinery_removed_is_actionable(
-    monkeypatch: pytest.MonkeyPatch, config_path: Path
-) -> None:
-    """Secret fields left in the schema after removal fail loudly, not weirdly."""
-    block_secrets_module(monkeypatch)
-    _write(config_path, 'name = "n"\n')
-    with pytest.raises(ConfigError, match=r"secret-storage machinery.*removed"):
-        _resolve_secret(config_path)
-
-
-def test_backend_keys_rejected_when_machinery_removed(
-    monkeypatch: pytest.MonkeyPatch, config_path: Path
-) -> None:
-    """With secrets.py gone there are no reserved keys; leftovers fail loudly."""
-    block_secrets_module(monkeypatch)
-    _write(config_path, 'name = "n"\ncredential_backend = "keyring"\n')
-    with pytest.raises(ConfigError, match="Unknown key 'credential_backend'"):
-        _resolve(config_path)
 
 
 # --- precedence ----------------------------------------------------------------------
@@ -411,12 +266,6 @@ def test_file_int_fills_float_field(monkeypatch: pytest.MonkeyPatch, config_path
     settings = _resolve(config_path)
     assert settings.ratio == 1.0
     assert isinstance(settings.ratio, float)
-
-
-def test_secret_in_file_is_rejected(config_path: Path) -> None:
-    _write(config_path, 'token = "leaked"\n')
-    with pytest.raises(ConfigError, match=r"Secrets must never be stored"):
-        _resolve_secret(config_path)
 
 
 # --- inspect_settings ----------------------------------------------------------------

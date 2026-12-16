@@ -1,8 +1,8 @@
-"""Tests for the config CLI's secret handling with the secret-storage machinery present.
+"""Tests for the config CLI's secret handling (config/secret_cli.py).
 
 Ships with the secret_storage feature and is removed with it. The CLI tests
-that pass without the machinery are in tests/test_config_cli.py; both files
-share their setup, tests/_config_cli_support.py.
+that need no secret field are in tests/test_config_cli.py. Both files share
+their setup, tests/_config_cli_support.py.
 
 The credential backend is an in-memory fake: a module registered in
 ``sys.modules`` under the name the dispatcher imports, so the CLI reaches it
@@ -37,15 +37,25 @@ from tests._config_cli_support import (
     isolate_config_cli,
     use_schema,
 )
-from tests._config_test_object import OptionalSecretTestObject, SecretTestObject
+from tests._secret_test_objects import (
+    OptionalSecretTestObject,
+    SecretTestObject,
+    pin_prompt_policy,
+)
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
 def config_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """Run each test against a throwaway config directory and the secret-free test object."""
-    return isolate_config_cli(monkeypatch, tmp_path)
+    """Run each test against a throwaway config directory and the "prompt" policy.
+
+    The schema is the secret-free test object until a test asks for one of
+    the fixtures below.
+    """
+    config_dir = isolate_config_cli(monkeypatch, tmp_path)
+    pin_prompt_policy(monkeypatch)
+    return config_dir
 
 
 @pytest.fixture
@@ -266,6 +276,14 @@ def test_unset_credential_backend_removes_choice(
     assert "credential_backend" not in tomlkit.parse(config_text(config_dir))
 
 
+@pytest.mark.usefixtures("secret_schema")
+def test_set_rejects_secret_key(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["set", "token", "x"]) == 1
+    err = capsys.readouterr().err
+    assert "never be written to config.toml" in err
+    assert "set-secret token" in err
+
+
 # --- show ----------------------------------------------------------------------------
 
 
@@ -451,6 +469,12 @@ def test_set_secret_on_read_only_backend_names_the_manual_route(
     assert document["token_secret_name"] == "vault-token"  # noqa: S105  (a name, not a secret)
 
 
+@pytest.mark.usefixtures("secret_schema")
+def test_set_secret_rejects_non_secret_key(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["set-secret", "name"]) == 1
+    assert "not a secret" in capsys.readouterr().err
+
+
 # --- secret storage names ------------------------------------------------------------
 
 
@@ -526,7 +550,7 @@ def test_set_secret_honors_schema_default_secret_name(
     """A schema default_secret_name scopes storage without any config.toml override."""
     from dataclasses import dataclass, field
 
-    from python_repo_template.config.schema import secret
+    from python_repo_template.config.secret_fields import secret
 
     @dataclass(frozen=True)
     class NamedSecretObject:
@@ -593,6 +617,38 @@ def test_init_read_only_backend_prompts_name_only(
     assert "update the secret in the vault console" in out
     parsed = tomlkit.parse(config_text(config_dir))
     assert parsed["token_secret_name"] == "vault-token"  # noqa: S105  (a name, not a secret)
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("secret_schema")
+def test_init_none_policy_skips_secret_storage(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The 'none' policy prompts for nothing secret-related and stores nothing.
+
+    Nothing can be stored without a value, and no hidden value prompt may run.
+    """
+    monkeypatch.setattr("python_repo_template.config.schema.CREDENTIAL_BACKEND", "none")
+    feed_input(monkeypatch, ["n", "", "", "", ""])
+    forbid_getpass(monkeypatch)
+    assert cli.main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert "CREDENTIAL_BACKEND is 'none'" in out
+    assert "environment variables" in out
+    assert "credential_backend" not in tomlkit.parse(config_text(config_dir))
+
+
+@pytest.mark.usefixtures("secret_schema")
+def test_none_policy_unregisters_secret_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Secret fields but a 'none' policy: the secret commands stay unregistered."""
+    monkeypatch.setattr("python_repo_template.config.schema.CREDENTIAL_BACKEND", "none")
+    with pytest.raises(SystemExit):
+        cli.main(["set-secret", "token"])
+    assert "invalid choice: 'set-secret'" in capsys.readouterr().err
 
 
 # --- optional secrets ----------------------------------------------------------------
@@ -672,3 +728,57 @@ def test_show_unset_optional_secret_is_none_and_set_one_is_masked(
     assert "extra-sekrit-xyz" not in out
     extra_line = next(line for line in out.splitlines() if line.strip().startswith("extra"))
     assert extra_line.endswith("= '********'  <- fake")
+
+
+# --- call-time schema gates ----------------------------------------------------------
+
+
+def test_secret_commands_absent_without_secret_fields(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A schema with no secret fields gets no set-secret/delete-secret commands."""
+    with pytest.raises(SystemExit):
+        cli.main(["set-secret", "token"])
+    assert "invalid choice: 'set-secret'" in capsys.readouterr().err
+
+
+@pytest.mark.regression
+def test_secret_command_registration_follows_the_live_schema(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Swapping the schema mid-process changes which commands exist.
+
+    Guards against reintroducing an import-time snapshot of the schema: the
+    parser used to be built from flags computed once, at import, so a
+    downstream secret-free schema silently kept (or lost) the secret
+    commands regardless of what the tests installed.
+    """
+    with pytest.raises(SystemExit):  # secret-free schema: no such command
+        cli.main(["set-secret", "token"])
+    assert "invalid choice: 'set-secret'" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "Settings", SecretTestObject)
+    # Registered now: the command parses and reaches its own error path
+    # (no backend configured) instead of argparse's "invalid choice".
+    assert cli.main(["set-secret", "token"]) == 1
+    assert "invalid choice" not in capsys.readouterr().err
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_init_secret_handling_follows_the_live_schema(
+    monkeypatch: pytest.MonkeyPatch,
+    config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """init reads the schema at call time, so a mid-process swap is honored."""
+    monkeypatch.setattr("python_repo_template.config.schema.CREDENTIAL_BACKEND", "none")
+    forbid_getpass(monkeypatch)
+    feed_input(monkeypatch, ["n", "", "", "", ""])
+    assert cli.main(["init"]) == 0
+    assert "CREDENTIAL_BACKEND is 'none'" not in capsys.readouterr().out
+
+    monkeypatch.setattr(cli, "Settings", SecretTestObject)
+    feed_input(monkeypatch, ["n", "", "", "", ""])
+    assert cli.main(["init", "--profile", "p"]) == 0
+    assert "CREDENTIAL_BACKEND is 'none'" in capsys.readouterr().out

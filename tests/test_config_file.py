@@ -1,11 +1,11 @@
 """Unit tests for config.toml reading and validation in config/file.py.
 
-Independent of the secret-storage machinery: the validation rules themselves
-know nothing about it, so this file runs against the secret-free test object
-and passes in a project without the machinery. The cases about secret values
-in the file use SecretTestObject and need no machinery. The cases that need
-the reserved backend keys accepted (the machinery owns them) are in
+They run against the shared test object, ConfigTestObject.
+# <template-only feature="secret_storage">
+
+The cases about secret fields and the reserved backend keys are in
 test_config_secrets.py, which ships only with the secret_storage feature.
+# </template-only>
 """
 
 from __future__ import annotations
@@ -17,20 +17,9 @@ import pytest
 
 from python_repo_template.config import file as config_file
 from python_repo_template.config.schema import ConfigError
-from tests._config_test_object import (
-    ConfigTestObject,
-    SecretTestObject,
-    block_secrets_module,
-    pin_prompt_policy,
-)
+from tests._config_test_object import ConfigTestObject
 
 pytestmark = pytest.mark.unit
-
-
-@pytest.fixture(autouse=True)
-def _prompt_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test the validation rules, not the project's CREDENTIAL_BACKEND choice."""
-    pin_prompt_policy(monkeypatch)
 
 
 def _write(tmp_path: Path, text: str) -> Path:
@@ -77,35 +66,6 @@ def test_validate_accepts_full_valid_document(tmp_path: Path) -> None:
     config_file.validate_config(document, ConfigTestObject, path)
 
 
-def test_secret_reserved_keys_empty_when_machinery_removed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """With secrets.py gone, no backend keys are legal and none leak through."""
-    block_secrets_module(monkeypatch)
-    assert config_file.secret_reserved_keys() == frozenset()
-    document, path = _load(tmp_path, 'name = "top"\ncredential_backend = "keyring"\n')
-    with pytest.raises(ConfigError, match="Unknown key 'credential_backend'"):
-        config_file.validate_config(document, ConfigTestObject, path)
-
-
-def test_validate_rejects_secret_name_key_for_non_secret_field(tmp_path: Path) -> None:
-    """Only secret fields have storage names; 'name' is a plain option."""
-    document, path = _load(tmp_path, 'name_secret_name = "x"\n')
-    with pytest.raises(ConfigError, match="Unknown key 'name_secret_name'"):
-        config_file.validate_config(document, ConfigTestObject, path)
-
-
-def test_secret_name_keys_empty_when_machinery_removed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """With secrets.py gone, storage-name keys are unknown keys."""
-    block_secrets_module(monkeypatch)
-    assert config_file.secret_name_keys(frozenset({"token"})) == frozenset()
-    document, path = _load(tmp_path, 'name = "top"\ntoken_secret_name = "kv-token"\n')
-    with pytest.raises(ConfigError, match="Unknown key 'token_secret_name'"):
-        config_file.validate_config(document, ConfigTestObject, path)
-
-
 def test_validate_rejects_unknown_top_level_key(tmp_path: Path) -> None:
     document, path = _load(tmp_path, 'nmae = "typo"\n')
     with pytest.raises(ConfigError, match="Unknown key 'nmae'"):
@@ -118,28 +78,13 @@ def test_validate_rejects_unknown_profile_key(tmp_path: Path) -> None:
         config_file.validate_config(document, ConfigTestObject, path)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        'token = "leaked"\n',
-        '[profiles.a]\ntoken = "leaked"\n',
-    ],
-    ids=["top-level", "profile"],
-)
-def test_validate_rejects_secret_values_in_file(tmp_path: Path, text: str) -> None:
-    document, path = _load(tmp_path, text)
-    with pytest.raises(ConfigError, match=r"Secrets must never be stored in config.toml"):
-        config_file.validate_config(document, SecretTestObject, path)
-
-
 def test_validate_collects_every_key_problem(tmp_path: Path) -> None:
-    document, path = _load(tmp_path, 'nmae = "typo"\ntoken = "leaked"\n[profiles.a]\ncuont = 1\n')
+    document, path = _load(tmp_path, 'nmae = "typo"\n[profiles.a]\ncuont = 1\n')
     problems: list[str] = []
-    config_file.validate_config(document, SecretTestObject, path, problems)
-    assert len(problems) == 3
+    config_file.validate_config(document, ConfigTestObject, path, problems)
+    assert len(problems) == 2
     assert "Unknown key 'nmae' in the top level" in problems[0]
-    assert "Secrets must never be stored" in problems[1]
-    assert "Unknown key 'cuont' in profile 'profiles.a'" in problems[2]
+    assert "Unknown key 'cuont' in profile 'profiles.a'" in problems[1]
 
 
 def test_validate_collecting_still_raises_on_malformed_profiles(tmp_path: Path) -> None:

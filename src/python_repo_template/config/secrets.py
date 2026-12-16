@@ -28,10 +28,10 @@ the field name. A secret, optional or required, with nothing stored under
 its name is not set. Storage names are not secrets, so config.toml is a
 legal home for them.
 
-This module is itself optional. Nothing else in the config system imports it
-at module scope, so when the settings schema marks no field ``secret`` the
-whole secret-storage machinery -- this file plus every ``*_backend.py`` file
-and their tests -- can be deleted without touching the rest of the package.
+This module ships with the secret_storage feature, along with
+``secret_fields.py``, ``secret_cli.py`` and every ``*_backend.py`` file. The
+rest of the config system calls it only from code that ships with the same
+feature.
 
 Backend module contract (structural, checked at call time):
 

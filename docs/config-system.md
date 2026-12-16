@@ -35,6 +35,9 @@ installs. `my-widget-config path` prints where the file is.
   `str | None`. When no layer has it, it is `None`, not an error. Use it for a
   key the program can work without, such as one per optional provider.
 
+`secret()` is defined in `config/secret_fields.py`. `schema.py` imports it
+only in projects with `secret_storage` on.
+
 ```python
 api_key: str = secret(help="API key for the service")
 webhook_token: str | None = secret(help="Webhook token, if used", required=False)
@@ -166,7 +169,8 @@ they use: `pip install my-widget[keyring]`, or `uv sync --extra keyring`.
 Each part is a feature you can decline at `new`:
 
 - `config_system` off: no config package at all.
-- `secret_storage` off: settings without secrets. The secret machinery is left
-  out, and secret-related keys are illegal in `config.toml`.
+- `secret_storage` off: settings without secrets. The config package has no
+  secret code at all: no secret fields, no secret commands, and no backend
+  keys in `config.toml`.
 - `keyring` or `keyvault` off: that store is left out, with its optional
   dependencies.

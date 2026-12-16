@@ -16,25 +16,25 @@ required.
 # </template-only>
 # <template-only feature="!secret_storage">
 Values live in a per-user ``config.toml`` (see ``paths.py`` for the
-OS-specific location). This package stores no secrets: the secret-storage
-machinery has been removed, so ``credential_backend`` and the other reserved
-backend keys are no longer legal in the file. The config CLI creates and
-edits it; no hand-editing is required.
+OS-specific location). The config CLI creates and edits it; no hand-editing
+is required.
 # </template-only>
 
-Module map (each module's docstring carries its own removal instructions
-where applicable):
+Module map:
 
-- ``schema.py``  - the ``Settings`` dataclass: single source of truth for
-  option names, types, defaults, secret classification, and help text.
-- ``paths.py``   - config-directory resolution.
-- ``file.py``    - config.toml reading and validation.
-- ``resolve.py`` - the precedence engine behind :func:`load_settings`.
+- ``schema.py``   - the ``Settings`` dataclass: single source of truth for
+  option names, types, defaults, and help text.
+- ``paths.py``    - config-directory resolution.
+- ``file.py``     - config.toml reading and validation.
+- ``resolve.py``  - the precedence engine behind :func:`load_settings`.
+- ``document.py`` - comment-preserving edits to config.toml.
+- ``cli.py``      - the config CLI.
 # <template-only feature="secret_storage">
-- ``secrets.py`` + ``*_backend.py`` - optional secret-storage machinery:
-  the backend dispatcher and the individual credential backends. Only
-  consulted when the schema marks fields ``secret``; deletable as a unit
-  when it marks none.
+- ``secret_fields.py`` - declaring secret fields in the schema.
+- ``secret_cli.py`` - the config CLI's secret commands and prompts.
+- ``secrets.py`` + ``*_backend.py`` - the backend dispatcher and the
+  individual credential backends. Only consulted when the schema marks
+  fields ``secret``.
 # </template-only>
 """
 

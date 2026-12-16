@@ -2,26 +2,27 @@
 
 Precedence, highest wins:
 
-1. Explicit overrides passed by calling code (e.g. from CLI flags).
-2. Environment variables: ``<ENV_PREFIX><UPPER_FIELD_NAME>`` - the
-   CI/headless path; works with zero files and zero secret storage.
-3. Credential backend - secret fields only, and only when a backend is
-   selected: the profile's ``credential_backend`` key, else the schema's
-   ``CREDENTIAL_BACKEND`` default (never under the ``"none"``/``"prompt"``
-   policies). Secrets are looked up under the profile's
-   ``<field>_secret_name`` from config.toml, written by the config CLI, else
-   the schema's ``default_secret_name``, else the field name. Nothing stored
-   there means the secret is missing: an error for a required secret, unset
-   for an optional one.
-4. config.toml: the selected profile table, then bare top-level keys.
-5. Schema field defaults - non-secret fields only. Secret values never
-   live in source; a schema giving a secret field a default value is
-   rejected before resolution starts. An optional secret
-   (``secret(required=False)``) that no layer provides is None.
+- Explicit overrides passed by calling code (e.g. from CLI flags).
+- Environment variables: ``<ENV_PREFIX><UPPER_FIELD_NAME>``. This is the
+  CI/headless path, and it works with no config file.
+# <template-only feature="secret_storage">
+- Credential backend - secret fields only, and only when a backend is
+  selected: the profile's ``credential_backend`` key, else the schema's
+  ``CREDENTIAL_BACKEND`` default (never under the ``"none"``/``"prompt"``
+  policies). Secrets are looked up under the profile's
+  ``<field>_secret_name`` from config.toml, written by the config CLI, else
+  the schema's ``default_secret_name``, else the field name. Nothing stored
+  there means the secret is missing: an error for a required secret, unset
+  for an optional one. Secret fields skip the two layers below.
+# </template-only>
+- config.toml: the selected profile table, then bare top-level keys.
+- Schema field defaults.
+# <template-only feature="secret_storage">
 
-The secret layer is optional: ``secrets.py`` is imported lazily and only
-when the schema marks at least one field ``secret``, so a schema without
-secret fields runs with the secret-storage machinery deleted entirely.
+Secret values never live in source. A schema giving a secret field a
+default value is rejected before resolution starts. An optional secret
+(``secret(required=False)``) that no layer provides is None.
+# </template-only>
 
 Profile selection, first match wins: the explicit ``profile`` argument, the
 ``<ENV_PREFIX>PROFILE`` environment variable, the ``default_profile`` key in
@@ -39,11 +40,8 @@ problem alongside the values that did resolve, for the config CLI's ``show``.
 
 from __future__ import annotations
 
-import importlib
 import os
-import types
-import typing
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import Field, dataclass, fields
 from pathlib import Path
 from typing import Any, cast, get_args, get_origin, get_type_hints
@@ -55,13 +53,15 @@ from python_repo_template.config.schema import (
     ENV_PREFIX,
     ConfigError,
     Settings,
-    default_secret_name,
     field_default,
-    is_optional_secret,
     is_required,
-    is_secret,
 )
 
+# <template-only feature="secret_storage">
+from . import secrets
+from .secret_fields import default_secret_name, is_optional_secret, is_secret
+
+# </template-only>
 # Environment variable selecting the active profile.
 PROFILE_ENV = ENV_PREFIX + "PROFILE"
 
@@ -79,14 +79,17 @@ class SettingsReport:
 
     Attributes:
         values: Field name to resolved value, for every field that resolved,
-            defaults and an unset optional secret's None included. A field
-            that did not resolve is absent.
+            defaults included. A field that did not resolve is absent.
         sources: Field name to provenance label, for every field:
-            ``override``, ``env:<VAR>``, the backend name,
-            ``file:profiles.<name>``, ``file:top-level``, ``default``,
-            ``not set`` (an optional secret no layer provides), or, for a
-            field absent from *values*, :data:`MISSING` (a required value no
-            layer provides) or :data:`ERROR` (its value failed a check).
+            ``override``, ``env:<VAR>``, ``file:profiles.<name>``,
+            ``file:top-level``, ``default``, or, for a field absent from
+            *values*, :data:`MISSING` (a required value no layer provides)
+            or :data:`ERROR` (its value failed a check).
+            # <template-only feature="secret_storage">
+            A secret field's label can also be the backend name, or
+            ``not set`` for an optional secret no layer provides. Its value
+            is then None.
+            # </template-only>
         profile_name: The active profile, or None for bare top-level mode.
         problems: Every problem found, in order, each naming its fix. Empty
             when :func:`load_settings` would succeed.
@@ -184,9 +187,11 @@ def inspect_settings(
 
     Raises:
         ConfigError: Only when there is nothing to resolve against: the
-            schema itself is invalid, the file is not valid TOML, its
-            ``default_profile`` or ``profiles`` is malformed, or the selected
-            profile does not exist.
+            file is not valid TOML, its ``default_profile`` or ``profiles``
+            is malformed, or the selected profile does not exist.
+            # <template-only feature="secret_storage">
+            Also when the schema declares a secret field wrongly.
+            # </template-only>
     """
     problems: list[str] = []
     values, sources, profile_name = _resolve(schema, profile, overrides, config_path, problems)
@@ -223,7 +228,9 @@ def _resolve(
             the wrong type. Otherwise only as :func:`inspect_settings`
             documents.
     """
+    # <template-only feature="secret_storage">
     _validate_schema_secrets(schema)
+    # </template-only>
     path = config_path if config_path is not None else paths.config_path()
     overrides = overrides or {}
 
@@ -235,25 +242,37 @@ def _resolve(
     profile_values = config_file.profile_table(config, profile_name, path)
 
     hints = get_type_hints(schema)
-    secret_names = {f.name for f in fields(schema) if is_secret(f)}
-    secrets_module: Any = _secrets_module(secret_names) if secret_names else None
-    backend_config: dict[str, Any] = (
-        secrets_module.reserved_config(config, profile_values) if secrets_module else {}
+    # <template-only feature="secret_storage">
+    secret_names = frozenset(f.name for f in fields(schema) if is_secret(f))
+    backend_config = secrets.reserved_config(config, profile_values) if secret_names else {}
+    # </template-only>
+    layers = _Layers(
+        path=path,
+        config=config,
+        profile_name=profile_name,
+        profile_values=profile_values,
+        # <template-only feature="secret_storage">
+        secret_names=secret_names,
+        backend_config=backend_config,
+        # </template-only>
     )
-    layers = _Layers(path, config, profile_name, profile_values, secrets_module, backend_config)
     values: dict[str, Any] = {}
     sources: dict[str, str] = {}
     missing: list[str] = []
     for f in fields(schema):
-        # An optional secret is annotated 'str | None' (checked above): any
-        # value a layer provides is a str, and None only means "not set".
-        tp = str if is_optional_secret(f) else hints[f.name]
+        tp = hints[f.name]
+        # <template-only feature="secret_storage">
+        if is_optional_secret(f):
+            # Annotated 'str | None' (checked above): any value a layer
+            # provides is a str, and None only means "not set".
+            tp = str
+        # </template-only>
         try:
             found = _resolve_field(f, tp, overrides, layers)
         except ConfigError as exc:
             if problems is None:
                 raise
-            if str(exc) not in problems:  # e.g. one unusable backend, many secrets
+            if str(exc) not in problems:  # one cause can fail several fields
                 problems.append(str(exc))
             sources[f.name] = ERROR
             continue
@@ -264,35 +283,13 @@ def _resolve(
             sources[f.name] = MISSING
         else:
             values[f.name] = field_default(f)
-            sources[f.name] = "not set" if is_optional_secret(f) else "default"
+            sources[f.name] = "default"
 
     if missing:
-        missing_secrets = [name for name in missing if name in secret_names]
-        backend_hint = None
-        if missing_secrets and secrets_module.schema_backend_policy() == "none":
-            backend_hint = (
-                "schema.CREDENTIAL_BACKEND is 'none': secrets come from environment variables only."
-            )
-            missing_secrets = []  # there is no set-secret command to point at
-        elif missing_secrets and secrets_module.backend_name(backend_config) is None:
-            available = ", ".join(secrets_module.available_backends()) or "none"
-            backend_hint = (
-                f"No credential_backend is configured; choose one with "
-                f"'{CLI_NAME} set credential_backend <name>' (available: {available})."
-            )
         if profile_name is None and config.get("profiles"):
             message = _no_profile_message(path, sorted(config["profiles"]))
         else:
-            missing_plain = [name for name in missing if name not in secret_names]
-            message = _missing_message(
-                missing,
-                missing_plain,
-                missing_secrets,
-                document is not None,
-                path,
-                profile_name,
-                backend_hint,
-            )
+            message = _missing_message(missing, document is not None, layers)
         if problems is None:
             raise ConfigError(message)
         problems.append(message)
@@ -308,17 +305,21 @@ class _Layers:
         config: Parsed config document (empty when there is no file).
         profile_name: The active profile, or None for bare top-level mode.
         profile_values: The active profile's table (empty for None).
-        secrets_module: The secret machinery, or None when the schema has
-            no secret fields.
+        # <template-only feature="secret_storage">
+        secret_names: The schema's secret field names.
         backend_config: Merged reserved-key table for the active profile.
+            Empty when the schema has no secret fields.
+        # </template-only>
     """
 
     path: Path
     config: dict[str, Any]
     profile_name: str | None
     profile_values: dict[str, Any]
-    secrets_module: Any
+    # <template-only feature="secret_storage">
+    secret_names: frozenset[str]
     backend_config: dict[str, Any]
+    # </template-only>
 
 
 def _resolve_field(
@@ -326,21 +327,22 @@ def _resolve_field(
 ) -> tuple[Any, str] | None:
     """Return field *f*'s value and provenance from the first layer that has it.
 
-    Covers the overrides, environment, credential backend, and file layers;
-    the caller applies the default layer.
+    Covers every layer but the defaults, which the caller applies.
 
     Args:
         f: The schema field.
         tp: The type its value must have.
         overrides: Highest-precedence values keyed by field name.
-        layers: The run's config file, profile, and backend inputs.
+        layers: The run's per-run inputs.
 
     Returns:
         ``(value, source)``, or None when no layer provides the field.
 
     Raises:
-        ConfigError: When a layer's value has the wrong type, or the
-            credential backend fails or is misconfigured.
+        ConfigError: When a layer's value has the wrong type.
+            # <template-only feature="secret_storage">
+            Also when the credential backend fails or is misconfigured.
+            # </template-only>
     """
     if f.name in overrides:
         return _check_type(f.name, overrides[f.name], tp, "overrides"), "override"
@@ -348,14 +350,15 @@ def _resolve_field(
     env_raw = os.environ.get(env_name)
     if env_raw is not None:
         return coerce_string(env_name, env_raw, tp), f"env:{env_name}"
+    # <template-only feature="secret_storage">
     if is_secret(f):
-        secrets_module = layers.secrets_module
-        secret = secrets_module.get_secret(
+        secret = secrets.get_secret(
             f.name, layers.profile_name, layers.backend_config, default_name=default_secret_name(f)
         )
-        if secret is None:
-            return None
-        return secret, secrets_module.backend_name(layers.backend_config)
+        if secret is not None:
+            return secret, cast("str", secrets.backend_name(layers.backend_config))
+        return (None, "not set") if is_optional_secret(f) else None
+    # </template-only>
     if f.name in layers.profile_values:
         where = f"profile 'profiles.{layers.profile_name}' in {layers.path}"
         value = _check_type(f.name, layers.profile_values[f.name], tp, where)
@@ -366,6 +369,7 @@ def _resolve_field(
     return None
 
 
+# <template-only feature="secret_storage">
 def _validate_schema_secrets(schema: type[Any]) -> None:
     """Reject schemas that mishandle secret fields, before any resolution.
 
@@ -424,8 +428,9 @@ def _validate_schema_secrets(schema: type[Any]) -> None:
 def _is_optional_str(tp: Any) -> bool:
     """Return True if the type annotation *tp* is ``str | None``.
 
-    Accepts both spellings, ``str | None`` and ``Optional[str]``, which older
-    Python versions build as two distinct union types.
+    Accepts both spellings, ``str | None`` and ``Optional[str]``. Before
+    Python 3.14 they build two distinct union types, which compare equal
+    when they hold the same members, in any order.
 
     Args:
         tp: A resolved type annotation.
@@ -433,43 +438,10 @@ def _is_optional_str(tp: Any) -> bool:
     Returns:
         True when *tp* is a union of exactly ``str`` and ``None``.
     """
-    return get_origin(tp) in (types.UnionType, typing.Union) and set(get_args(tp)) == {
-        str,
-        type(None),
-    }
+    return bool(tp == (str | None))
 
 
-def _secrets_module(secret_fields: Iterable[str]) -> Any:
-    """Import and return the secret-machinery module (``secrets.py``), lazily.
-
-    Called only when the schema marks at least one field ``secret``, so a
-    schema without secret fields never touches -- and can be shipped
-    without -- the secret-storage machinery.
-
-    Args:
-        secret_fields: The schema's secret field names, for the error message.
-
-    Returns:
-        The imported ``secrets`` module.
-
-    Raises:
-        ConfigError: When ``secrets.py`` has been removed from the package
-            while the schema still declares secret fields.
-    """
-    module_name = f"{__package__}.secrets"
-    try:
-        return importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name:
-            raise
-        raise ConfigError(
-            f"The settings schema marks {', '.join(sorted(secret_fields))} as secret, but "
-            "the secret-storage machinery (secrets.py) has been removed from this package. "
-            "Restore it (plus at least one *_backend.py module), or remove the "
-            '"secret": True fields from the schema.'
-        ) from exc
-
-
+# </template-only>
 def select_profile_name(
     explicit: str | None,
     config: dict[str, Any],
@@ -608,31 +580,48 @@ def _no_profile_message(path: Path, profile_names: list[str]) -> str:
     )
 
 
-def _missing_message(
-    missing: list[str],
-    missing_plain: list[str],
-    missing_secrets: list[str],
-    file_exists: bool,
-    path: Path,
-    profile_name: str | None,
-    backend_hint: str | None,
-) -> str:
-    """Build the actionable error message for missing required values.
-
-    With no config file, it points at ``init``. With one, ``init`` would
-    refuse to run, so it names the ``set`` and ``set-secret`` commands that
-    fill each missing value instead.
+# <template-only feature="secret_storage">
+def _missing_secret_advice(missing: list[str], layers: _Layers) -> tuple[list[str], str | None]:
+    """Say how to provide the missing secrets.
 
     Args:
         missing: Field names that no layer provided.
-        missing_plain: The subset of *missing* that are not secret fields.
-        missing_secrets: The subset of *missing* that are secret fields the
-            config CLI can store (empty under the ``"none"`` policy).
+        layers: The run's inputs, with the schema's secret field names.
+
+    Returns:
+        ``(storable, hint)``. *storable* lists the missing secrets that
+        ``set-secret`` can store: none under the ``"none"`` policy. *hint*
+        is a sentence naming how to configure a credential backend, when
+        secrets are missing and none is usable, else None.
+    """
+    missing_secrets = [name for name in missing if name in layers.secret_names]
+    if not missing_secrets:
+        return [], None
+    if secrets.schema_backend_policy() == "none":
+        hint = "schema.CREDENTIAL_BACKEND is 'none': secrets come from environment variables only."
+        return [], hint  # there is no set-secret command to point at
+    if secrets.backend_name(layers.backend_config) is None:
+        available = ", ".join(secrets.available_backends()) or "none"
+        hint = (
+            f"No credential_backend is configured; choose one with "
+            f"'{CLI_NAME} set credential_backend <name>' (available: {available})."
+        )
+        return missing_secrets, hint
+    return missing_secrets, None
+
+
+# </template-only>
+def _missing_message(missing: list[str], file_exists: bool, layers: _Layers) -> str:
+    """Build the actionable error message for missing required values.
+
+    With no config file, it points at ``init``. With one, ``init`` would
+    refuse to run, so it names the command that fills each missing value
+    instead.
+
+    Args:
+        missing: Field names that no layer provided.
         file_exists: Whether the config file was found at all.
-        path: Config file path.
-        profile_name: The active profile, or None for bare top-level mode.
-        backend_hint: Extra sentence naming how to configure a credential
-            backend, when secrets are missing and none is configured.
+        layers: The run's config file and profile inputs.
 
     Returns:
         A single-string message naming every missing field, its env var, and
@@ -640,30 +629,41 @@ def _missing_message(
     """
     env_vars = ", ".join(ENV_PREFIX + name.upper() for name in missing)
     if file_exists:
-        source = f"config file {path} (profile: {profile_name or 'none - top-level keys'})"
+        profile = layers.profile_name or "none - top-level keys"
+        source = f"config file {layers.path} (profile: {profile})"
     else:
-        source = f"no config file found at {path}"
+        source = f"no config file found at {layers.path}"
+    searched = f"overrides, environment ({env_vars}), "
+    # <template-only feature="secret_storage">
+    searched += "credential backend (secret fields), "
+    # </template-only>
     message = (
         f"Missing required configuration value(s): {', '.join(missing)}. "
-        f"Searched overrides, environment ({env_vars}), credential backend (secret fields), "
-        f"and {source}."
+        f"Searched {searched}and {source}."
     )
-    if backend_hint:
-        message += f" {backend_hint}"
+    plain = list(missing)
+    # <template-only feature="secret_storage">
+    plain = [name for name in missing if name not in layers.secret_names]
+    storable, hint = _missing_secret_advice(missing, layers)
+    if hint:
+        message += f" {hint}"
+    # </template-only>
     if not file_exists:
         message += (
             f" Run '{CLI_NAME} init' to create the config interactively, or set the "
             "environment variable(s) above."
         )
-        if missing_secrets:
-            stores = " ".join(f"'{CLI_NAME} set-secret {name}'" for name in missing_secrets)
+        # <template-only feature="secret_storage">
+        if storable:
+            stores = " ".join(f"'{CLI_NAME} set-secret {name}'" for name in storable)
             message += f" Store missing secret(s) with: {stores}."
+        # </template-only>
         return message
-    flag = f" --profile {profile_name}" if profile_name else ""
-    commands = [f"'{CLI_NAME} set {name} <value>{flag}'" for name in missing_plain]
-    commands += [f"'{CLI_NAME} set-secret {name}{flag}'" for name in missing_secrets]
-    if commands:
-        message += f" Run: {', '.join(commands)}. Or set the environment variable(s) above."
-    else:
-        message += " Set the environment variable(s) above."
-    return message
+    flag = f" --profile {layers.profile_name}" if layers.profile_name else ""
+    commands = [f"'{CLI_NAME} set {name} <value>{flag}'" for name in plain]
+    # <template-only feature="secret_storage">
+    commands += [f"'{CLI_NAME} set-secret {name}{flag}'" for name in storable]
+    if not commands:  # only secrets the config CLI cannot store
+        return message + " Set the environment variable(s) above."
+    # </template-only>
+    return message + f" Run: {', '.join(commands)}. Or set the environment variable(s) above."

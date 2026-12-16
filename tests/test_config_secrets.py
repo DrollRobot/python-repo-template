@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import sys
 import types
+import typing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from typing import Any
 import pytest
 
 from python_repo_template.config import file as config_file
-from python_repo_template.config import schema, secrets
+from python_repo_template.config import resolve, schema, secrets
 from python_repo_template.config.resolve import (
     ERROR,
     MISSING,
@@ -35,8 +36,9 @@ from python_repo_template.config.resolve import (
     resolve_settings,
 )
 from python_repo_template.config.schema import APP_NAME, CLI_NAME, ENV_PREFIX, ConfigError
-from tests._config_test_object import (
-    ConfigTestObject,
+from python_repo_template.config.secret_fields import secret
+from tests._config_test_object import ConfigTestObject
+from tests._secret_test_objects import (
     OptionalSecretTestObject,
     SecretTestObject,
     pin_prompt_policy,
@@ -122,6 +124,93 @@ def test_credential_backend_policy_is_valid(monkeypatch: pytest.MonkeyPatch) -> 
     """
     monkeypatch.setattr("python_repo_template.config.schema.CREDENTIAL_BACKEND", _PROJECT_POLICY)
     assert secrets.schema_backend_policy() in {"none", "prompt", *secrets.available_backends()}
+
+
+# --- resolver: schema validation -----------------------------------------------------
+
+
+def test_secret_field_with_default_value_is_rejected(config_path: Path) -> None:
+    """A secret default is a secret value in source; the schema is rejected outright."""
+
+    @dataclass(frozen=True)
+    class BadSchema:
+        token: str = field(default="oops", repr=False, metadata={"secret": True, "help": "h"})
+
+    with pytest.raises(ConfigError, match="secret value in source"):
+        resolve_settings(BadSchema, config_path=config_path)
+
+
+def test_secret_field_with_repr_enabled_is_rejected(config_path: Path) -> None:
+    @dataclass(frozen=True)
+    class BadSchema:
+        token: str = field(metadata={"secret": True, "help": "h"})
+
+    with pytest.raises(ConfigError, match="repr=False"):
+        resolve_settings(BadSchema, config_path=config_path)
+
+
+def test_non_secret_with_default_secret_name_is_rejected(config_path: Path) -> None:
+    @dataclass(frozen=True)
+    class BadSchema:
+        name: str = field(metadata={"help": "h", "default_secret_name": "kv-name"})
+
+    with pytest.raises(ConfigError, match="is not secret"):
+        resolve_settings(BadSchema, config_path=config_path)
+
+
+def test_optional_secret_with_value_default_is_rejected(config_path: Path) -> None:
+    """An optional secret's only legal default is None; the value is never echoed."""
+
+    @dataclass(frozen=True)
+    class BadSchema:
+        token: str | None = field(
+            default="oops-value",
+            repr=False,
+            metadata={"secret": True, "optional": True, "help": "h"},
+        )
+
+    with pytest.raises(ConfigError, match="secret value in source") as excinfo:
+        resolve_settings(BadSchema, config_path=config_path)
+    assert "oops-value" not in str(excinfo.value)
+
+
+def test_optional_secret_without_default_is_rejected(config_path: Path) -> None:
+    @dataclass(frozen=True)
+    class BadSchema:
+        token: str | None = field(
+            repr=False, metadata={"secret": True, "optional": True, "help": "h"}
+        )
+
+    with pytest.raises(ConfigError, match="must have the default None"):
+        resolve_settings(BadSchema, config_path=config_path)
+
+
+def test_optional_secret_must_be_annotated_optional_str(config_path: Path) -> None:
+    @dataclass(frozen=True)
+    class BadSchema:
+        token: str = field(
+            default=None,  # type: ignore[assignment]
+            repr=False,
+            metadata={"secret": True, "optional": True, "help": "h"},
+        )
+
+    with pytest.raises(ConfigError, match=r"must be annotated 'str \| None'"):
+        resolve_settings(BadSchema, config_path=config_path)
+
+
+@pytest.mark.parametrize(
+    ("tp", "expected"),
+    [
+        (str | None, True),
+        # The old spelling is the point: older Pythons build it as a distinct type.
+        (typing.Optional[str], True),  # noqa: UP045
+        (str, False),
+        (int | None, False),
+        (str | int | None, False),
+    ],
+)
+def test_is_optional_str(tp: Any, expected: bool) -> None:
+    assert resolve._is_optional_str(tp) is expected
 
 
 # --- dispatcher ----------------------------------------------------------------------
@@ -469,6 +558,37 @@ def test_validate_rejects_bad_secret_name_value(tmp_path: Path, value: str) -> N
         config_file.validate_config(document, SecretTestObject, path)
 
 
+def test_validate_rejects_secret_name_key_for_non_secret_field(tmp_path: Path) -> None:
+    """Only secret fields have storage names; 'name' is a plain option."""
+    document, path = _load(tmp_path, 'name_secret_name = "x"\n')
+    with pytest.raises(ConfigError, match="Unknown key 'name_secret_name'"):
+        config_file.validate_config(document, ConfigTestObject, path)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'token = "leaked"\n',
+        '[profiles.a]\ntoken = "leaked"\n',
+    ],
+    ids=["top-level", "profile"],
+)
+def test_validate_rejects_secret_values_in_file(tmp_path: Path, text: str) -> None:
+    document, path = _load(tmp_path, text)
+    with pytest.raises(ConfigError, match=r"Secrets must never be stored in config.toml"):
+        config_file.validate_config(document, SecretTestObject, path)
+
+
+def test_validate_collects_every_key_problem(tmp_path: Path) -> None:
+    document, path = _load(tmp_path, 'nmae = "typo"\ntoken = "leaked"\n[profiles.a]\ncuont = 1\n')
+    problems: list[str] = []
+    config_file.validate_config(document, SecretTestObject, path, problems)
+    assert len(problems) == 3
+    assert "Unknown key 'nmae' in the top level" in problems[0]
+    assert "Secrets must never be stored" in problems[1]
+    assert "Unknown key 'cuont' in profile 'profiles.a'" in problems[2]
+
+
 # --- resolver: secret fields ---------------------------------------------------------
 
 
@@ -536,7 +656,7 @@ class _NamedSecretObject:
     """A required secret whose schema declares a default storage name."""
 
     name: str = field(metadata={"help": "Required plain string"})
-    token: str = schema.secret(
+    token: str = secret(
         help="Named secret",
         default_secret_name="kv-token",  # noqa: S106  (a name, not a secret)
     )
@@ -622,6 +742,12 @@ def test_missing_required_secret_still_fails_beside_optional_one(
     message = str(excinfo.value)
     assert "Missing required configuration value(s): token." in message
     assert ENV_PREFIX + "EXTRA" not in message
+
+
+def test_secret_in_file_is_rejected(config_path: Path) -> None:
+    config_path.write_text('token = "leaked"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"Secrets must never be stored"):
+        _resolve_secret(config_path)
 
 
 # --- resolver integration ------------------------------------------------------------

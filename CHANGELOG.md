@@ -14,6 +14,20 @@ changes (see the [README](README.md)).
   end-of-run outputs, format aliases, colored levels, secret redaction and
   `-v`/`-q`.
 
+### Changed
+
+- Projects without `secret_storage` get a config package with no secret code,
+  so code that can never run no longer lowers their coverage. Their
+  `schema.py` no longer has `CREDENTIAL_BACKEND`.
+- **Breaking:** `is_secret()`, `is_optional_secret()` and
+  `default_secret_name()` moved from `config/schema.py` to
+  `config/secret_fields.py`. Code that imports them from `schema` must import
+  them from `secret_fields`.
+- **Breaking:** `SecretTestObject`, `OptionalSecretTestObject` and
+  `pin_prompt_policy` moved from `tests/_config_test_object.py` to
+  `tests/_secret_test_objects.py`. `block_secrets_module` is gone, because the
+  config package no longer imports `secrets.py` lazily.
+
 ## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
 
 ### Changed

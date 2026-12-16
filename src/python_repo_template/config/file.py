@@ -14,76 +14,40 @@ File shape::
     [profiles.contoso]
     tenant_id = "..."
 
+# <template-only feature="secret_storage">
 Beyond the schema's own option names, the secret-backend machinery
 (``secrets.py`` and the ``*_backend.py`` modules) reserves keys of its own:
 ``credential_backend``, whatever each backend declares, and one
 ``<field>_secret_name`` per secret field (the backend storage-name override,
 a non-empty string). This module learns them from ``secrets.py`` at
-validation time and knows none of them itself. When the secret machinery has
-been deleted -- or the schema's ``CREDENTIAL_BACKEND`` policy is ``"none"``
--- no such keys are legal.
+validation time and knows none of them itself. When the schema's
+``CREDENTIAL_BACKEND`` policy is ``"none"``, no such keys are legal.
 
-Validation is strict and fails loudly (see AGENTS.md): unknown keys, secret
-values stored in the file, or malformed tables all raise
+# </template-only>
+Validation is strict and fails loudly (see AGENTS.md): unknown keys or
+malformed tables raise
 :class:`~python_repo_template.config.schema.ConfigError` naming the problem.
+# <template-only feature="secret_storage">
+So does a secret value stored in the file.
+# </template-only>
 """
 
 from __future__ import annotations
 
-import importlib
 import tomllib
 from dataclasses import fields
 from pathlib import Path
 from typing import Any, cast
 
-from python_repo_template.config.schema import ConfigError, is_secret
+from python_repo_template.config.schema import ConfigError
 
+# <template-only feature="secret_storage">
+from . import secrets
+from .secret_fields import is_secret
+
+# </template-only>
 # Keys legal only at the top level of the file.
 RESERVED_TOP_LEVEL_KEYS = frozenset({"default_profile", "profiles"})
-
-
-def secret_reserved_keys() -> frozenset[str]:
-    """Return the profile keys reserved by the secret-backend machinery.
-
-    Asks ``secrets.py`` (imported lazily, so this module never depends on it)
-    for ``credential_backend`` plus every available backend's declared keys.
-    When the secret machinery has been deleted from the package, there are no
-    reserved profile keys and any such key in config.toml fails validation.
-
-    Returns:
-        The reserved key names, or an empty set when ``secrets.py`` is absent.
-    """
-    module_name = f"{__package__}.secrets"
-    try:
-        secrets = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name:
-            raise  # secrets.py exists but something it imports is missing
-        return frozenset()
-    return cast("frozenset[str]", secrets.reserved_profile_keys())
-
-
-def secret_name_keys(secret_names: frozenset[str]) -> frozenset[str]:
-    """Return the legal ``<field>_secret_name`` keys for *secret_names*.
-
-    Asks ``secrets.py`` (imported lazily, like :func:`secret_reserved_keys`)
-    so this module never hardcodes the suffix. Empty when the machinery is
-    deleted or the schema's ``CREDENTIAL_BACKEND`` policy is ``"none"``.
-
-    Args:
-        secret_names: The schema's secret field names.
-
-    Returns:
-        The reserved storage-name key names, or an empty set.
-    """
-    module_name = f"{__package__}.secrets"
-    try:
-        secrets = importlib.import_module(module_name)
-    except ModuleNotFoundError as exc:
-        if exc.name != module_name:
-            raise  # secrets.py exists but something it imports is missing
-        return frozenset()
-    return cast("frozenset[str]", secrets.secret_name_keys(secret_names))
 
 
 def read_config(path: Path) -> dict[str, Any] | None:
@@ -118,14 +82,15 @@ def validate_config(
 
     Checks performed:
 
-    - Every top-level key is a known non-secret option, a reserved top-level
-      key, or a reserved profile key (the top level doubles as the unnamed
+    - Every top-level key is a known option, a reserved top-level key, or a
+      key a profile table may hold (the top level doubles as the unnamed
       profile in single-tenant mode).
-    - Every profile-table key is a known non-secret option or a reserved
-      profile key.
+    - Every profile-table key is a known option or a reserved profile key.
+    # <template-only feature="secret_storage">
     - No secret-classified field name appears anywhere in the file.
     - Every ``<field>_secret_name`` storage-name override is a non-empty
       string naming one of *schema*'s secret fields.
+    # </template-only>
     - ``default_profile`` is a string; ``profiles`` is a table of tables.
 
     Args:
@@ -133,19 +98,23 @@ def validate_config(
         schema: Settings dataclass whose fields define the known options.
         path: File path, used in error messages only.
         problems: None to raise on the first violation. A list to append
-            each key problem (unknown key, secret value, bad storage name)
-            to instead, so the config CLI's ``show`` can report them all. A
+            each key problem (such as an unknown key) to instead, so the
+            config CLI's ``show`` can report them all. A
             malformed ``default_profile`` or ``profiles`` still raises: the
             file then has no shape to resolve against.
 
     Raises:
         ConfigError: On the first violation found, naming the offending key.
     """
-    option_names = {f.name for f in fields(schema)}
+    plain_names = frozenset(f.name for f in fields(schema))
+    # Keys besides the options that a profile table may hold.
+    reserved_profile_keys: frozenset[str] = frozenset()
+    # <template-only feature="secret_storage">
     secret_names = frozenset(f.name for f in fields(schema) if is_secret(f))
-    plain_names = option_names - secret_names
-    name_keys = secret_name_keys(secret_names)
-    reserved_profile_keys = secret_reserved_keys() | name_keys
+    plain_names -= secret_names
+    name_keys = secrets.secret_name_keys(secret_names)
+    reserved_profile_keys = secrets.reserved_profile_keys() | name_keys
+    # </template-only>
 
     def report(message: str) -> None:
         if problems is None:
@@ -154,14 +123,18 @@ def validate_config(
 
     def check_keys(table: dict[str, Any], allowed: frozenset[str], where: str) -> None:
         for key in table:
+            # <template-only feature="secret_storage">
             if key in secret_names:
                 report(
                     f"Secret value {key!r} found in {where} of {path}. Secrets must never be "
                     "stored in config.toml; store them with the config CLI's set-secret command."
                 )
-            elif key not in plain_names and key not in allowed:
+                continue
+            # </template-only>
+            if key not in plain_names and key not in allowed:
                 valid = ", ".join(sorted(plain_names | allowed))
                 report(f"Unknown key {key!r} in {where} of {path}. Valid keys: {valid}.")
+            # <template-only feature="secret_storage">
             elif key in name_keys:
                 value = table[key]
                 if not isinstance(value, str) or not value:
@@ -169,6 +142,7 @@ def validate_config(
                         f"{key!r} in {where} of {path} must be a non-empty string "
                         f"(a backend storage name), got {value!r}."
                     )
+            # </template-only>
 
     check_keys(config, RESERVED_TOP_LEVEL_KEYS | reserved_profile_keys, "the top level")
 

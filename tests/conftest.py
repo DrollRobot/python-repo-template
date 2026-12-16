@@ -6,8 +6,8 @@ The dependency axis is what gates external resources:
 Live tests (marked @pytest.mark.live) require a real external resource --
 network, secrets, a live tenant, or a third-party API.
 # <template-only feature="config_system">
-They are configured through the config system (config.toml + the credential
-backend; see src/python_repo_template/config/).
+They are configured through the config system (see
+src/python_repo_template/config/).
 # </template-only>
 Select on that axis with:
 
@@ -173,9 +173,9 @@ def _require_disposable_remote(request: pytest.FixtureRequest) -> None:
 def settings() -> Settings:
     """Resolved configuration for live tests.
 
-    Resolves through the config system: env vars > credential backend >
-    config.toml > schema defaults. Profile selection via the profile env
-    var (``resolve.PROFILE_ENV``), else default_profile in config.toml.
+    Resolves through the config system's precedence chain (see
+    ``config/resolve.py``). Profile selection via the profile env var
+    (``resolve.PROFILE_ENV``), else default_profile in config.toml.
     Fails with an actionable ConfigError (naming the init command and env
     vars) when required values are missing.
     """
@@ -187,10 +187,15 @@ def settings() -> Settings:
 # FIXME: add project-specific fixtures below
 # ---------------------------------------------------------------------------
 # <template-only feature="config_system">
-# Example (secrets resolve through the credential backend automatically):
+# Example:
 #
 # @pytest.fixture(scope="session")
 # def client(settings: Settings) -> MyClient:
 #     """Return a client configured for live tests."""
-#     return MyClient(base_url=settings.api_url, secret=settings.client_secret)
+#     return MyClient(base_url=settings.api_url)
+# </template-only>
+# <template-only feature="secret_storage">
+#
+# Secret fields, such as settings.client_secret, resolve the same way: from
+# their env var, else the credential backend.
 # </template-only>
