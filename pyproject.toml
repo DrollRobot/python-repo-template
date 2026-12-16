@@ -220,6 +220,8 @@ ignore_names = [
     # log.py's public interface, for projects to call
     "configure_logging",
     "memory_records",
+    "register_secret",  # called by config/secrets.py, which a project may leave out
+    "msg",  # a LogRecord attribute, read by logging itself
     # </template-only>
     # <template-only feature="security_automerge">
     "do_GET",  # called by http.server in github_settings.py

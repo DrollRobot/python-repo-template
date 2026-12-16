@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -244,6 +245,116 @@ class _OwnRecordsFilter(logging.Filter):
         return own or record.levelno >= logging.WARNING
 
 
+MIN_SECRET_LENGTH = 6
+"""Shortest value :func:`register_secret` accepts. A shorter one would mask ordinary text."""
+
+REDACTED = "***"
+"""What a registered secret is replaced with."""
+
+_SECRETS: tuple[str, ...] = ()
+"""The texts to hide, longest first.
+
+Replaced whole, never changed in place, so a thread that is logging keeps a consistent copy
+while another thread registers a secret.
+"""
+
+_SECRETS_LOCK = threading.Lock()
+"""Held while :func:`register_secret` replaces :data:`_SECRETS`."""
+
+
+def register_secret(value: str) -> None:
+    """Hide ``value`` in every output of this module from now on.
+
+    ``get_secret`` in the config system registers each value it reads from a credential
+    backend. Handlers this module did not add get the original record.
+
+    The value is also hidden as it appears inside a logged ``repr`` (a dict or list logged with
+    ``%r``) and inside JSON, where a backslash or a quote mark in it is escaped.
+
+    Args:
+        value: The secret. Values shorter than :data:`MIN_SECRET_LENGTH` are ignored.
+    """
+    global _SECRETS  # replaced whole, see _SECRETS
+    forms = {value, repr(value)[1:-1], json.dumps(value)[1:-1]}
+    forms = {form for form in forms if len(form) >= MIN_SECRET_LENGTH}
+    if not forms:
+        return
+    with _SECRETS_LOCK:
+        _SECRETS = tuple(sorted(forms.union(_SECRETS), key=len, reverse=True))
+
+
+def _redact(text: str, secrets: tuple[str, ...]) -> str:
+    """Replace each of ``secrets`` in ``text``, in order.
+
+    Args:
+        text: The text.
+        secrets: The texts to hide, longest first, so a secret that contains another is
+            replaced whole.
+
+    Returns:
+        The text with each secret replaced by :data:`REDACTED`.
+    """
+    for secret in secrets:
+        text = text.replace(secret, REDACTED)
+    return text
+
+
+def _redacted(record: logging.LogRecord) -> logging.LogRecord:
+    """Return ``record``, or a copy of it with the registered secrets replaced.
+
+    The copy has the finished message in ``msg`` and no ``args``, and its traceback as text in
+    ``exc_text``. The original record is left as it is for other handlers.
+
+    Args:
+        record: The record.
+
+    Returns:
+        ``record`` itself when it holds no registered secret, otherwise the redacted copy.
+    """
+    secrets = _SECRETS  # one consistent copy for this record
+    if not secrets:
+        return record
+    try:
+        message = record.getMessage()
+    except Exception:
+        # A record whose arguments do not fit its message. The handler reports it when it
+        # formats the record.
+        return record
+    exc_text = record.exc_text
+    if record.exc_info and not exc_text:
+        exc_text = logging.Formatter().formatException(record.exc_info)
+    parts = (message, exc_text or "", record.stack_info or "")
+    if not any(secret in part for part in parts for secret in secrets):
+        return record
+    clean = copy.copy(record)
+    clean.msg = _redact(message, secrets)
+    clean.args = None
+    clean.exc_info = None
+    clean.exc_text = _redact(exc_text, secrets) if exc_text else None
+    clean.stack_info = _redact(record.stack_info, secrets) if record.stack_info else None
+    return clean
+
+
+class _Redacting(logging.Handler):
+    """Mixin for this module's handlers: write a redacted copy of each record."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Write ``record`` with the registered secrets replaced.
+
+        Args:
+            record: The record.
+        """
+        super().emit(_redacted(record))
+
+
+class _FileHandler(_Redacting, logging.FileHandler):
+    """The file output's handler."""
+
+
+class _StreamHandler(_Redacting, logging.StreamHandler):  # type: ignore[type-arg]
+    """The terminal output's handler."""
+
+
 class _RecordBuffer(logging.Handler):
     """Keep copies of the records it receives, the newest ``max_records`` when one is set."""
 
@@ -257,12 +368,12 @@ class _RecordBuffer(logging.Handler):
         self.records: deque[logging.LogRecord] = deque(maxlen=max_records)
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Keep a copy of ``record``.
+        """Keep a copy of ``record``, with the registered secrets replaced.
 
         Args:
             record: The record.
         """
-        self.records.append(copy.copy(record))
+        self.records.append(copy.copy(_redacted(record)))
 
 
 _end_of_run_registered = False
@@ -406,7 +517,7 @@ def configure_logging(
                 notes.append(
                     (logging.DEBUG, "Log rotation skipped: could not rename %s", (target,))
                 )
-            handler = logging.FileHandler(target, mode="a", encoding="utf-8")
+            handler = _FileHandler(target, mode="a", encoding="utf-8")
         except OSError as error:
             notes.append(
                 (logging.WARNING, "Not writing a log file: could not open %s: %s", (target, error))
@@ -416,7 +527,7 @@ def configure_logging(
             log_file = target
     if terminal is not None:
         _install(
-            logging.StreamHandler(sys.stderr),
+            _StreamHandler(sys.stderr),
             "terminal",
             terminal.level,
             terminal_formatter,

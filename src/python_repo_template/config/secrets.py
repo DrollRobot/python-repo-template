@@ -427,7 +427,15 @@ def get_secret(
         return None
     backend = cast("_CredentialBackend", _load_backend(name))
     stored_as = storage_name(key, config, default_name=default_name)
-    return backend.get(stored_as, service_name(profile), config)
+    value = backend.get(stored_as, service_name(profile), config)
+    # <template-only feature="logging">
+    if value is not None:
+        # Imported here: this module imports nothing optional at module scope.
+        from python_repo_template import log
+
+        log.register_secret(value)
+    # </template-only>
+    return value
 
 
 def set_secret(

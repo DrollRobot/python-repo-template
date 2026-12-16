@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -553,3 +554,162 @@ def test_end_of_run_is_registered_with_atexit_once(monkeypatch: pytest.MonkeyPat
     log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
     log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
     assert registered == [log.print_end_of_run]
+
+
+# ---------------------------------------------------------------------------
+# Secret redaction
+# ---------------------------------------------------------------------------
+
+SECRET = "hunter2-very-secret"  # noqa: S105  (a fake value for the redaction tests)
+
+
+@pytest.fixture(autouse=True)
+def _forget_secrets() -> Iterator[None]:
+    """Clear the registered secrets after each test."""
+    yield
+    log._SECRETS = ()
+
+
+@pytest.mark.integration
+def test_a_registered_secret_is_hidden_in_every_output(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = log.configure_logging(
+        file=_file(tmp_path), memory=log.MemoryOutput(), end_of_run=log.EndOfRunOutput()
+    )
+    log.register_secret(SECRET)
+    logging.getLogger("azure.core").warning("token %s", SECRET)
+    log.print_end_of_run()
+    assert path is not None
+    outputs = {
+        "terminal and end-of-run": capsys.readouterr().err,
+        "file": path.read_text(encoding="utf-8"),
+        "memory": log.memory_records()[0].getMessage(),
+    }
+    for name, text in outputs.items():
+        assert SECRET not in text, name
+        assert "token ***" in text, name
+
+
+def test_a_secret_in_the_message_text_is_hidden(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(file=None)
+    log.register_secret(SECRET)
+    logging.getLogger(OWN).info(f"token {SECRET} and {SECRET} again")  # noqa: G004
+    assert capsys.readouterr().err.endswith("token *** and *** again\n")
+
+
+@pytest.mark.integration
+def test_a_secret_in_a_traceback_is_hidden(tmp_path: Path) -> None:
+    path = log.configure_logging(terminal=None, file=_file(tmp_path))
+    log.register_secret(SECRET)
+    try:
+        raise ValueError(f"bad token {SECRET}")
+    except ValueError:
+        logging.getLogger(OWN).exception("failed")
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert SECRET not in text
+    assert "ValueError: bad token ***" in text
+
+
+def test_a_secret_in_a_traceback_is_hidden_in_json(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(terminal=log.TerminalOutput(format="json"), file=None)
+    log.register_secret(SECRET)
+    try:
+        raise ValueError(f"bad token {SECRET}")
+    except ValueError:
+        logging.getLogger(OWN).exception("failed")
+    data = json.loads(capsys.readouterr().err)
+    assert "ValueError: bad token ***" in data["exception"]
+
+
+def test_a_secret_in_stack_info_is_hidden(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(file=None)
+    log.register_secret(SECRET)
+    # The stack text quotes this source line, comment and all.
+    logging.getLogger(OWN).info("here", stack_info=True)  # hunter2-very-secret
+    err = capsys.readouterr().err
+    assert "Stack (most recent call last)" in err
+    assert SECRET not in err
+    assert f"# {log.REDACTED}" in err
+
+
+def test_other_handlers_get_the_original_record(caplog: pytest.LogCaptureFixture) -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    log.register_secret(SECRET)
+    logging.getLogger(OWN).warning("token %s", SECRET)
+    assert caplog.records[0].args == (SECRET,)
+    assert log.memory_records()[0].getMessage() == "token ***"
+
+
+def test_records_without_a_secret_keep_their_arguments() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    log.register_secret(SECRET)
+    logging.getLogger(OWN).info("count %d", 3)
+    assert log.memory_records()[0].args == (3,)
+
+
+def test_short_values_are_not_registered(capsys: pytest.CaptureFixture[str]) -> None:
+    assert log.MIN_SECRET_LENGTH == 6
+    log.configure_logging(file=None)
+    log.register_secret("12345")
+    log.register_secret("")
+    logging.getLogger(OWN).info("order 12345")
+    assert capsys.readouterr().err.endswith("order 12345\n")
+
+
+def test_a_value_at_the_minimum_length_is_registered(capsys: pytest.CaptureFixture[str]) -> None:
+    log.configure_logging(file=None)
+    log.register_secret("123456")
+    logging.getLogger(OWN).info("order 123456")
+    assert capsys.readouterr().err.endswith("order ***\n")
+
+
+def test_the_longer_of_two_overlapping_secrets_is_hidden_whole(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log.configure_logging(file=None)
+    log.register_secret("abcdef")
+    log.register_secret("abcdefghij")
+    logging.getLogger(OWN).info("value abcdefghij")
+    assert capsys.readouterr().err.endswith("value ***\n")
+
+
+def test_registering_while_logging_never_raises() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput(max_records=1))
+    log.register_secret(SECRET)
+    stop = threading.Event()
+
+    def register() -> None:
+        number = 0
+        while not stop.is_set():
+            log.register_secret(f"secret-{number:08d}")
+            number += 1
+
+    thread = threading.Thread(target=register)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            logging.getLogger(OWN).info("hello %s", "world")
+    finally:
+        stop.set()
+        thread.join()
+
+
+ESCAPED = "pa\\ss\"wo'rd-x"  # a fake secret with a backslash and both quote marks
+
+
+def test_a_secret_is_hidden_in_a_logged_dict() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    log.register_secret(ESCAPED)
+    logging.getLogger(OWN).info("settings %r", {"pw": ESCAPED})
+    message = log.memory_records()[0].getMessage()
+    assert message == "settings {'pw': '***'}"
+
+
+def test_a_secret_is_hidden_in_logged_json() -> None:
+    log.configure_logging(terminal=None, file=None, memory=log.MemoryOutput())
+    log.register_secret(ESCAPED)
+    logging.getLogger(OWN).info("body %s", json.dumps({"pw": ESCAPED}))
+    assert log.memory_records()[0].getMessage() == 'body {"pw": "***"}'

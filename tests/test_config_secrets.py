@@ -294,6 +294,30 @@ def test_reserved_config_passes_secret_name_keys(monkeypatch: pytest.MonkeyPatch
     assert merged == {"credential_backend": "fake", "token_secret_name": "prof"}
 
 
+# <template-only feature="logging">
+def test_get_secret_registers_the_value_for_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every value read from a backend is hidden in the logging module's outputs."""
+    from python_repo_template import log
+
+    registered: list[str] = []
+    monkeypatch.setattr(log, "register_secret", registered.append)
+    _install_fake_backend(monkeypatch, get=lambda key, service, config: "s3cret-value")
+    config = {"credential_backend": "fake"}
+    assert secrets.get_secret("token", None, config, default_name=None) == "s3cret-value"
+    assert registered == ["s3cret-value"]
+
+
+def test_get_secret_registers_nothing_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from python_repo_template import log
+
+    registered: list[str] = []
+    monkeypatch.setattr(log, "register_secret", registered.append)
+    _install_fake_backend(monkeypatch, get=lambda key, service, config: None)
+    secrets.get_secret("token", None, {"credential_backend": "fake"}, default_name=None)
+    assert registered == []
+
+
+# </template-only>
 # --- schema backend policy -----------------------------------------------------------
 
 
