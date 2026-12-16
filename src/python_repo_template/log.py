@@ -18,9 +18,11 @@ import os
 import sys
 import threading
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import TracebackType
 
 import platformdirs
 
@@ -468,6 +470,66 @@ class _RecordBuffer(logging.Handler):
 _end_of_run_registered = False
 """Whether :func:`print_end_of_run` is registered with :mod:`atexit` yet."""
 
+_original_excepthook: Callable[
+    [type[BaseException], BaseException, TracebackType | None], object
+] = sys.__excepthook__
+_original_thread_excepthook: Callable[[threading.ExceptHookArgs], object] = threading.__excepthook__
+_hooks_saved = False
+"""Whether the hooks in place before the first :func:`configure_logging` call are saved."""
+
+
+def _terminal_is_on() -> bool:
+    """Say whether the terminal output is set up.
+
+    Returns:
+        True when :func:`configure_logging` added a terminal handler.
+    """
+    name = HANDLER_PREFIX + "terminal"
+    return any(handler.name == name for handler in logging.getLogger().handlers)
+
+
+def _log_uncaught(
+    exc_type: type[BaseException], exc_value: BaseException, tb: TracebackType | None
+) -> None:
+    """Log an uncaught exception with its traceback, as ``sys.excepthook``.
+
+    ``KeyboardInterrupt`` goes to the original hook and is not logged. When the terminal output
+    is off, the original hook also runs, so the person still sees the traceback.
+
+    Args:
+        exc_type: The exception's class.
+        exc_value: The exception.
+        tb: Its traceback.
+    """
+    if issubclass(exc_type, KeyboardInterrupt):
+        _original_excepthook(exc_type, exc_value, tb)
+        return
+    logging.getLogger(PACKAGE).critical("Uncaught exception", exc_info=(exc_type, exc_value, tb))
+    if not _terminal_is_on():
+        _original_excepthook(exc_type, exc_value, tb)
+
+
+def _log_thread_exception(args: threading.ExceptHookArgs) -> None:
+    """Log an exception that ended a thread, as ``threading.excepthook``.
+
+    ``SystemExit`` goes to the original hook, which ignores it. When the terminal output is
+    off, the original hook also runs.
+
+    Args:
+        args: The exception and the thread it ended.
+    """
+    if issubclass(args.exc_type, SystemExit) or args.exc_value is None:
+        _original_thread_excepthook(args)
+        return
+    name = args.thread.name if args.thread is not None else "unknown"
+    logging.getLogger(PACKAGE).critical(
+        "Uncaught exception in thread %s",
+        name,
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+    if not _terminal_is_on():
+        _original_thread_excepthook(args)
+
 
 def default_log_file() -> Path:
     r"""Return the default log file, in the OS per-user log folder.
@@ -644,6 +706,13 @@ def configure_logging(
         if not _end_of_run_registered:
             atexit.register(print_end_of_run)
             _end_of_run_registered = True
+
+    global _original_excepthook, _original_thread_excepthook, _hooks_saved
+    if not _hooks_saved:  # a second call must not save this module's own hooks
+        _original_excepthook, _original_thread_excepthook = sys.excepthook, threading.excepthook
+        _hooks_saved = True
+    sys.excepthook = _log_uncaught
+    threading.excepthook = _log_thread_exception
 
     logger = logging.getLogger(PACKAGE)
     for level, message, args in notes:

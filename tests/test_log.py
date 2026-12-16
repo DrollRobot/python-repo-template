@@ -863,3 +863,98 @@ def test_end_of_run_is_not_colored_off_a_tty(capsys: pytest.CaptureFixture[str])
     logging.getLogger(OWN).error("broken")
     log.print_end_of_run()
     assert not ANSI.search(capsys.readouterr().err)
+
+
+# ---------------------------------------------------------------------------
+# Uncaught exceptions
+# ---------------------------------------------------------------------------
+
+
+def _crash(error: BaseException) -> None:
+    """Pass ``error`` to sys.excepthook, as Python does for an uncaught exception."""
+    try:
+        raise error
+    except BaseException:
+        exc_type, exc_value, tb = sys.exc_info()
+        assert exc_type is not None
+        assert exc_value is not None
+        sys.excepthook(exc_type, exc_value, tb)
+
+
+@pytest.mark.integration
+def test_an_uncaught_exception_reaches_the_file(tmp_path: Path) -> None:
+    path = log.configure_logging(terminal=None, file=_file(tmp_path))
+    _crash(RuntimeError("boom"))
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert "| CRITICAL | " in text
+    assert "Uncaught exception" in text
+    assert "RuntimeError: boom" in text
+    assert "Traceback (most recent call last)" in text
+
+
+def test_the_traceback_is_printed_once_when_the_terminal_is_on(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log.configure_logging(file=None)
+    _crash(RuntimeError("boom"))
+    err = capsys.readouterr().err
+    assert err.count("RuntimeError: boom") == 1
+    assert "CRITICAL Uncaught exception" in err
+
+
+def test_the_default_hook_still_runs_when_the_terminal_is_off(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log.configure_logging(terminal=None, file=None)
+    _crash(RuntimeError("boom"))
+    err = capsys.readouterr().err
+    assert "RuntimeError: boom" in err
+    assert "Uncaught exception" not in err
+
+
+@pytest.mark.integration
+def test_keyboard_interrupt_is_not_logged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = log.configure_logging(file=_file(tmp_path))
+    _crash(KeyboardInterrupt())
+    assert path is not None
+    assert "Uncaught exception" not in path.read_text(encoding="utf-8")
+    assert "KeyboardInterrupt" in capsys.readouterr().err
+
+
+@pytest.mark.integration
+def test_a_thread_exception_is_logged(tmp_path: Path) -> None:
+    path = log.configure_logging(file=_file(tmp_path))
+
+    def fail() -> None:
+        raise RuntimeError("thread boom")
+
+    thread = threading.Thread(target=fail, name="worker-1")
+    thread.start()
+    thread.join()
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert "Uncaught exception in thread worker-1" in text
+    assert "RuntimeError: thread boom" in text
+
+
+@pytest.mark.integration
+def test_reconfiguring_does_not_chain_hooks(tmp_path: Path) -> None:
+    log.configure_logging(terminal=None, file=_file(tmp_path))
+    path = log.configure_logging(terminal=None, file=_file(tmp_path))
+    _crash(RuntimeError("boom"))
+    assert path is not None
+    assert path.read_text(encoding="utf-8").count("Uncaught exception") == 1
+
+
+def test_a_hook_installed_before_setup_still_runs(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(log, "_hooks_saved", False)
+    monkeypatch.setattr(sys, "excepthook", lambda t, v, tb: seen.append(str(v)))
+    log.configure_logging(terminal=None, file=None)
+    _crash(RuntimeError("boom"))
+    assert seen == ["boom"]
