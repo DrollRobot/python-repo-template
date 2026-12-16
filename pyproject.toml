@@ -5,8 +5,10 @@ description = "" # FIXME
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    # <template-only feature="config_system">
+    # <template-only feature="config_system|logging">
     "platformdirs>=4.3,<5",
+    # </template-only>
+    # <template-only feature="config_system">
     "tomlkit>=0.15,<0.16",
     # </template-only>
 ]
@@ -161,8 +163,8 @@ line-length = 100
 [tool.ruff.lint]
 # E/W = pycodestyle, D = pydocstyle, F = pyflakes, I = isort, B = bugbear,
 # UP = pyupgrade, S = security (bandit), SIM = simplify, RUF = ruff-specific,
-# PT = pytest style, ANN = annotations
-select = ["E", "D", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PT", "ANN"]
+# PT = pytest style, ANN = annotations, G = flake8-logging-format, LOG = flake8-logging
+select = ["E", "D", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PT", "ANN", "G", "LOG"]
 extend-ignore = ["ANN401"]  # Any in **kwargs is a legitimate pass-through annotation
 
 [tool.ruff.lint.per-file-ignores]
@@ -213,6 +215,11 @@ ignore_names = [
     "client_secret", #FIXME remove after config schema is updated
     "api_key", #FIXME remove after config schema is updated
     "_CredentialBackend",
+    # </template-only>
+    # <template-only feature="logging">
+    # log.py's public interface, for projects to call
+    "PACKAGE",
+    "make_formatter",
     # </template-only>
     # <template-only feature="security_automerge">
     "do_GET",  # called by http.server in github_settings.py

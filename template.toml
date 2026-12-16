@@ -235,6 +235,13 @@ managed = [
   "tests/test_config_secrets.py",
 ]
 
+[features.logging]
+description = "logging setup: terminal, file, memory and end-of-run outputs"
+managed = [
+  "src/python_repo_template/log.py",
+  "tests/test_log.py",
+]
+
 [features.keyring]
 description = "OS keyring secret backend"
 requires = ["secret_storage"]
