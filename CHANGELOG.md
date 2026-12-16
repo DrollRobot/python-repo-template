@@ -15,6 +15,12 @@ changes (see the [README](README.md)).
   `3.15` to pin one instead. Existing projects keep their version.
 - `template_sync.py` runs on Python 3.11 and newer, in place of 3.14 and newer.
 
+### Fixed
+
+- `scripts/wait_for_ci.py` finds the repository from an SSH remote that uses a
+  host alias from `~/.ssh/config`, such as `work:owner/repo.git`, without
+  `--repo`.
+
 ## [2.2.0] - 2026-12-13 - Security auto-merge, Zensical docs and push-time secret audits
 
 ### Added
