@@ -374,7 +374,7 @@ def _validate_schema_secrets(schema: type[Any]) -> None:
     """Reject schemas that mishandle secret fields, before any resolution.
 
     A default on a secret field is a secret value in source, silently used
-    whenever the backend lookup misses. ``schema.secret(...)`` cannot
+    whenever the backend lookup misses. ``secret_fields.secret(...)`` cannot
     express one; this guard catches hand-written ``field(...)``
     declarations that can. The one exception is an optional secret's None,
     which means "not set": it must be exactly None, on a field annotated
@@ -404,7 +404,7 @@ def _validate_schema_secrets(schema: type[Any]) -> None:
                 raise ConfigError(
                     f"Optional secret field {f.name!r} must have the default None and no "
                     "other: any other default is a secret value in source. Declare it with "
-                    "schema.secret(..., required=False)."
+                    "secret_fields.secret(..., required=False)."
                 )
             if not _is_optional_str(hints[f.name]):
                 raise ConfigError(
@@ -415,22 +415,23 @@ def _validate_schema_secrets(schema: type[Any]) -> None:
             raise ConfigError(
                 f"Secret field {f.name!r} has a default value: a secret value in source. "
                 "Secrets never live in source. Remove the default; declare the field with "
-                f"schema.secret(...) and store the value with '{CLI_NAME} set-secret "
+                f"secret_fields.secret(...) and store the value with '{CLI_NAME} set-secret "
                 f"{f.name}'."
             )
         if f.repr:
             raise ConfigError(
                 f"Secret field {f.name!r} must set repr=False so its value cannot leak "
-                "through repr()/tracebacks. Declare it with schema.secret(...)."
+                "through repr()/tracebacks. Declare it with secret_fields.secret(...)."
             )
 
 
 def _is_optional_str(tp: Any) -> bool:
     """Return True if the type annotation *tp* is ``str | None``.
 
-    Accepts both spellings, ``str | None`` and ``Optional[str]``. Before
-    Python 3.14 they build two distinct union types, which compare equal
-    when they hold the same members, in any order.
+    Accepts both spellings, ``str | None`` and ``Optional[str]``. Older
+    Pythons build two distinct union types for them, but every supported
+    version compares unions equal when they hold the same members, in any
+    order.
 
     Args:
         tp: A resolved type annotation.
