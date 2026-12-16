@@ -89,19 +89,27 @@ token, or the limited token in its own files, would rewrite part of one.
 
 ## Moving to a new Python release
 
-When Python ships a release (in October, when the oldest version also reaches
-end of life), move the version tokens in `template.toml` and their literals in
-the files together: `.python-version`, `pyproject.toml`, the CI matrix, the
-badges and `CONTRIBUTING.md`. The `all-supported` aliases list the maintained
-versions. The bare version token's `exempt` list moves too: an exempt text that
-no longer holds the new literal fails to parse, and the error names it.
+The template is `all-supported`: each Python version token in `template.toml`
+is its `all-supported` alias text. Python ships a release in October, and the
+oldest version reaches end of life in the same month. Then change the tokens,
+their aliases and their literals in the files together:
+
+- Add the new version to the CI matrix token, its alias and `ci.yml`.
+- Move the oldest version to the next one in every other token and alias, and
+  in `.python-version`, `pyproject.toml`, the badges, `CONTRIBUTING.md` and the
+  bug report template.
+- The bare version token's `exempt` list moves too. An exempt text that no
+  longer holds the new literal fails to parse, and the error names it.
+- Check each `<template-only python="...">` block.
+
 `tests/test_template_manifest.py` fails on any literal left behind.
 
 ## Checking your changes
 
 - `uv run scripts/template_sync.py validate` checks all of the above; the
   pre-commit hook and CI run it too.
-- CI also makes four projects from the template (defaults, every feature off,
-  every feature on, a library) and runs each one's gates. Run the same check
+- CI also makes five projects from the template (defaults, every feature off,
+  every feature on, no secret storage, one pinned Python version) and runs
+  each one's gates. Run the same check
   locally with `uv run pytest tests/test_template_manifest.py -m live`.
 - `uv run zensical build --strict` builds this site.

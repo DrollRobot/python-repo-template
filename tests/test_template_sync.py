@@ -1871,6 +1871,110 @@ def test_update_across_a_version_bump_keeps_the_pinned_version(fxv: Fixture) -> 
     assert fxv.read(".python-version") == "3.12\n"
 
 
+# The same template, but its own value is all-supported: each literal is its
+# alias text.
+MATRIX_ALL = '["3.11", "3.12", "3.13", "3.14"]'
+MANIFEST_ALL_SUPPORTED = f"""\
+manifest_format = 3
+exclude = ["template.toml"]
+
+[tokens]
+"3.11" = {{ key = "python", aliases = {{ all-supported = "3.11" }} }}
+">=3.11" = {{ key = "python", format = "=={{}}.*", aliases = {{ all-supported = ">=3.11" }} }}
+[tokens.'python: {MATRIX_ALL}']
+key = "python"
+format = 'python: ["{{}}"]'
+aliases = {{ all-supported = 'python: {MATRIX_ALL}' }}
+
+[base]
+managed = ["ci.yml", ".python-version"]
+merge = ["pyproject.toml"]
+"""
+FILES_ALL_SUPPORTED = {
+    "ci.yml": f"name: ci\nmatrix:\n  python: {MATRIX_ALL}\nrun: test\n",
+    ".python-version": "3.11\n",
+    "pyproject.toml": (
+        '[project]\nrequires-python = ">=3.11"\n\n[tool.mypy]\npython_version = "3.11"\n'
+    ),
+}
+
+
+@pytest.fixture
+def fxa(tmp_path: Path) -> Fixture:
+    return Fixture(tmp_path, MANIFEST_ALL_SUPPORTED, FILES_ALL_SUPPORTED)
+
+
+@pytest.mark.unit
+def test_placeholder_values_name_the_alias_a_literal_spells() -> None:
+    manifest = ts.parse_manifest(MANIFEST_ALL_SUPPORTED, Path("."), where="t")
+    assert manifest.placeholder_values() == {"python": "all-supported"}
+
+
+@pytest.mark.integration
+def test_validate_an_all_supported_template(fxa: Fixture) -> None:
+    code, _out, err = fxa.validate()
+    assert code == 0, err
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("value", "python_version", "requires", "matrix"),
+    [
+        (None, "3.11", ">=3.11", MATRIX_ALL),
+        ("3.13", "3.13", "==3.13.*", '["3.13"]'),
+    ],
+)
+def test_new_from_an_all_supported_template(
+    fxa: Fixture, value: str | None, python_version: str, requires: str, matrix: str
+) -> None:
+    extra = ("--set", f"python={value}") if value else ()
+    code, _out, err = run("--template", fxa.template, "new", fxa.child, "-y", *extra)
+    assert code == 0, err
+    assert fxa.read(".python-version") == f"{python_version}\n"
+    assert fxa.read("pyproject.toml") == (
+        f'[project]\nrequires-python = "{requires}"\n\n'
+        f'[tool.mypy]\npython_version = "{python_version}"\n'
+    )
+    assert f"  python: {matrix}\n" in fxa.read("ci.yml")
+    values = tomllib.loads(fxa.read(".template.toml"))["values"]
+    assert values == {"python": value or "all-supported"}
+
+
+@pytest.mark.integration
+def test_new_prompt_leaves_the_default_out_of_the_aliases(
+    fxa: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask = tty(monkeypatch, [""])
+    code, _out, err = run("--template", fxa.template, "new", fxa.child)
+    assert code == 0, err
+    assert ask.call_args.args[0] == "python [all-supported]: "
+    assert fxa.read(".python-version") == "3.11\n"
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+@pytest.mark.parametrize("value", ["3.14", "3.12", "all-supported"])
+def test_update_when_the_template_becomes_all_supported(fxv: Fixture, value: str) -> None:
+    # Projects made while the template pinned the newest version keep their own
+    # value when the template switches to all-supported literals: no file changes.
+    code, _out, err = run(
+        "--template", fxv.template, "new", fxv.child, "-y", "--set", f"python={value}"
+    )
+    assert code == 0, err
+    fxv.child_commit()
+    before = {rel: fxv.read(rel) for rel in FILES_VERSIONS}
+    fxv.set_manifest(MANIFEST_ALL_SUPPORTED)
+    for rel, text in FILES_ALL_SUPPORTED.items():
+        write(fxv.template, rel, text)
+    fxv.template_commit("all-supported")
+    code, out, err = fxv.check()
+    assert code == 0, err
+    assert set(statuses(out).values()) <= {"ok"}
+    code, _out, err = fxv.update()
+    assert code == 0, err
+    assert {rel: fxv.read(rel) for rel in FILES_VERSIONS} == before
+
+
 # ---------------------------------------------------------------------------
 # Value markers: blocks kept by a project's value (format 5)
 # ---------------------------------------------------------------------------

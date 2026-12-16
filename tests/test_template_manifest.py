@@ -108,6 +108,14 @@ PROJECT_VALUES = (
 NO_BOOTSTRAP = "--no-bootstrap"
 # A Python version literal (3.10 .. 3.19) that isn't part of a longer version.
 PYTHON_VERSION = re.compile(r"(?<![\d.])3\.1\d(?!\d)")
+# Shipped texts holding a version that looks like a Python version but is not
+# one, and that no token's exempt list names because they lack its literal.
+# They reach every project as written.
+NOT_THE_PYTHON_VERSION = (
+    '"idna>=3.15"',  # a security floor
+    'idna = { safe-floor = "3.15"',  # the same floor
+    "Oldest uv that can install Python 3.15",  # true in every project
+)
 
 
 def _features(choice: str) -> list[str]:
@@ -130,6 +138,15 @@ def _features(choice: str) -> list[str]:
         on = choice == "all-on" and (name == "license_mit" or not name.startswith("license_"))
         flags += ["--feature", f"{name}={'true' if on else 'false'}"]
     return flags
+
+
+def _supported_pythons(manifest: ts.Manifest) -> list[str]:
+    """Return the Python versions the template supports, oldest first.
+
+    They are read from the all-supported alias of the CI matrix token.
+    """
+    ci_token = next(t for t in manifest.tokens.values() if t.format == 'python: ["{}"]')
+    return PYTHON_VERSION.findall(ci_token.aliases["all-supported"])
 
 
 @pytest.fixture(scope="module")
@@ -345,14 +362,17 @@ def test_real_template_python_versions(real_template: Path, python: str | None) 
     )
     assert code == 0, err
     manifest = ts.load_manifest(real_template)
-    newest = manifest.placeholder_values()["python"]
-    supported = manifest.tokens[newest].aliases["all-supported"]
-    exempt = manifest.tokens[newest].exempt
-    if python == "all-supported":
-        dev, requires, badge = supported, f">={supported}", f"python-{supported}%2B-blue"
-        matrix = [f"3.{minor}" for minor in range(int(supported[2:]), int(newest[2:]) + 1)]
+    # The template is all-supported, so `new` without a value gives that.
+    assert manifest.placeholder_values()["python"] == "all-supported"
+    supported = _supported_pythons(manifest)
+    oldest, newest = supported[0], supported[-1]
+    assert supported == [f"3.{m}" for m in range(int(oldest[2:]), int(newest[2:]) + 1)]
+    kept = (*manifest.tokens[oldest].exempt, *NOT_THE_PYTHON_VERSION)
+    if python in (None, "all-supported"):
+        dev, requires, badge = oldest, f">={oldest}", f"python-{oldest}%2B-blue"
+        matrix = supported
     else:
-        dev = python or newest
+        dev = python
         requires, badge, matrix = f"=={dev}.*", f"python-{dev}-blue", [dev]
     pyproject = tomllib.loads((project / "pyproject.toml").read_text())
     assert pyproject["project"]["requires-python"] == requires
@@ -374,34 +394,38 @@ def test_real_template_python_versions(real_template: Path, python: str | None) 
         == (template_pyproject["project"][extras]["keyvault"])
     )
     # Any other version the project names is a spelling the manifest doesn't
-    # tokenise, left at the template's own version. The python token's exempt
-    # texts keep the template's own version by design, so they are left out.
+    # tokenise, left at the template's own version. Texts whose version is not
+    # the Python version reach projects as written, so they are left out.
     stray: dict[str, set[str]] = {}
     found: set[str] = set()
     for path in project.rglob("*"):
         relative = path.relative_to(project)
         if path.is_file() and ".git" not in relative.parts:
             text = path.read_text("utf-8", "replace")
-            for kept in exempt:
-                if kept in text:
-                    found.add(kept)
-                    text = text.replace(kept, "")
+            for kept_text in kept:
+                if kept_text in text:
+                    found.add(kept_text)
+                    text = text.replace(kept_text, "")
             for version in PYTHON_VERSION.findall(text):
                 if version not in matrix:
                     stray.setdefault(version, set()).add(relative.as_posix())
     assert stray == {}
-    assert found == set(exempt)
+    # Some exempt texts sit in files of features that are off by default.
+    assert set(NOT_THE_PYTHON_VERSION) <= found
 
 
 @pytest.mark.e2e
 @pytest.mark.slow
 @pytest.mark.live  # the bootstrap's uv sync fetches the project's dependencies
-@pytest.mark.parametrize("choice", ["defaults", "all-off", "all-on", "no-secrets", "library"])
+@pytest.mark.parametrize("choice", ["defaults", "all-off", "all-on", "no-secrets", "pinned"])
 def test_real_template_new_project_passes_its_gates(
     real_template: Path, choice: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = real_template.parent / f"gates-{choice}"
-    extra = ["--set", "python=all-supported"] if choice == "library" else _features(choice)
+    if choice == "pinned":  # one Python version, the newest the template supports
+        extra = ["--set", f"python={_supported_pythons(ts.load_manifest(real_template))[-1]}"]
+    else:
+        extra = _features(choice)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     code, out, err = run("--template", real_template, "new", project, "-y", *PROJECT_VALUES, *extra)
     assert code == 0, err

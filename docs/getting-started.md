@@ -35,11 +35,11 @@ project's files use:
 - whatever the chosen license names: the copyright holder and year, and for
   the proprietary license, also the company.
 
-The Python version defaults to the newest, 3.15, which the template always
-targets. A version such as `3.13` pins the project to exactly that Python
-(`requires-python = "==3.13.*"`, CI on 3.13 alone). `all-supported` makes a
-library: it supports every Python version still maintained (3.11 to 3.15
-today), develops and type-checks on the oldest, and CI tests all of them.
+The Python version defaults to `all-supported`, which the template itself
+uses. The project supports every Python version still maintained (3.11 to 3.15
+today). It develops and type-checks on the oldest, and CI tests all of them. A
+version such as `3.13` pins the project to exactly that Python
+(`requires-python = "==3.13.*"`, CI on 3.13 alone).
 
 `-y` takes every default without asking; `--feature NAME=false` turns a
 feature off. The target must not exist, or be empty, or be an empty git

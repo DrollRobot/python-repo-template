@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -39,6 +40,9 @@ def _load_script() -> ModuleType:
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # Before Python 3.12, dataclasses read the module from sys.modules to resolve
+    # string annotations, so it must be registered before it runs.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 

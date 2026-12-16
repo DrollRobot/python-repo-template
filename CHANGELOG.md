@@ -8,6 +8,13 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- A new project supports every maintained Python version by default
+  (`all-supported`: 3.11 to 3.15, CI on each). Give `new` a version such as
+  `3.15` to pin one instead. Existing projects keep their version.
+- `template_sync.py` runs on Python 3.11 and newer, in place of 3.14 and newer.
+
 ## [2.2.0] - 2026-12-13 - Security auto-merge, Zensical docs and push-time secret audits
 
 ### Added

@@ -79,53 +79,58 @@ format = "{}.github.io/{repo}"
 key = "repo"
 format = "cd {}"
 
-# The Python version. A project pins one: `python = "3.13"` gives it
-# requires-python "==3.13.*" and CI on 3.13 alone; `new` offers the template's
-# own, always the newest. `python = "all-supported"` makes a library:
-# requires-python ">=" the oldest supported version, which is also the one it
-# develops and type-checks on, and CI on every supported version. When Python
-# ships a release (or one reaches end of life), move every literal and alias here,
-# and remove the exempt texts that no longer hold the new literal (the parse
-# error names them).
-[tokens."3.15"]
+# The Python version. The template itself is `python = "all-supported"`, and
+# `new` offers that: requires-python ">=" the oldest supported version, which is
+# also the one it develops and type-checks on, and CI on every supported version.
+# A project can pin one instead: `python = "3.13"` gives it requires-python
+# "==3.13.*" and CI on 3.13 alone. Each literal here is its all-supported alias
+# text. When Python ships a release, add it to the CI matrix literal and alias.
+# When the oldest version reaches end of life, move every literal and alias to
+# the next one, and remove the exempt texts that no longer hold the new literal
+# (the parse error names them).
+[tokens."3.11"]
 key = "python"
 aliases = { all-supported = "3.11" }
-# A bare 3.15 is replaced only here. Elsewhere, write the version in a form a
-# longer token below covers. validate fails on any other bare 3.15, unless the
+# A bare 3.11 is replaced only here. Elsewhere, write the version in a form a
+# longer token below covers. validate fails on any other bare 3.11, unless the
 # text around it is listed in exempt.
 files = [".python-version"]
 exempt = [
-  '"idna>=3.15"',                           # a security floor, not a Python version
-  'idna = { safe-floor = "3.15"',           # the same floor
-  "Oldest uv that can install Python 3.15", # true in every project
+  # The oldest Python the release scripts run on: the runner's own python3,
+  # whatever the project's version.
+  "3.11, the oldest Python the template supports",
+  "run on Python 3.11 and later",
+  "also parse on 3.11",
+  "that Python 3.11 cannot parse",
 ]
 
-[tokens."==3.15.*"]
+# The whole line, so a dependency floor such as "foo>=3.11" is left as written.
+[tokens.'requires-python = ">=3.11"']
 key = "python"
-format = "=={}.*"
-aliases = { all-supported = ">=3.11" }
+format = 'requires-python = "=={}.*"'
+aliases = { all-supported = 'requires-python = ">=3.11"' }
 
-[tokens.'python_version = "3.15"']
+[tokens.'python_version = "3.11"']
 key = "python"
 format = 'python_version = "{}"'
 aliases = { all-supported = 'python_version = "3.11"' }
 
-[tokens.'placeholder: "3.15"']
+[tokens.'placeholder: "3.11"']
 key = "python"
 format = 'placeholder: "{}"'
 aliases = { all-supported = 'placeholder: "3.11"' }
 
-[tokens."Requires Python 3.15"]
+[tokens."Requires Python 3.11 or newer"]
 key = "python"
 format = "Requires Python {}"
 aliases = { all-supported = "Requires Python 3.11 or newer" }
 
-[tokens."badge/python-3.15-blue"]
+[tokens."badge/python-3.11%2B-blue"]
 key = "python"
 format = "badge/python-{}-blue"
 aliases = { all-supported = "badge/python-3.11%2B-blue" }
 
-[tokens.'python: ["3.15"]']
+[tokens.'python: ["3.11", "3.12", "3.13", "3.14", "3.15"]']
 key = "python"
 format = 'python: ["{}"]'
 aliases = { all-supported = 'python: ["3.11", "3.12", "3.13", "3.14", "3.15"]' }

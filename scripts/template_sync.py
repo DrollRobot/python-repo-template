@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.14"
+# requires-python = ">=3.11"
 # dependencies = []
 # ///
 """Create projects from this template and keep them in sync with it.
@@ -12,8 +12,8 @@ template commit it was last synced to, its token values, feature choices and
 per-file overrides. It is read from the child's root, or failing that from
 ``.local/``, which ``new`` creates and children gitignore, so a child can keep
 even that out of its history. Standard library only, run through uv (the
-metadata above asks it for Python >= 3.14, the version this repo targets); git
-on PATH.
+metadata above asks it for Python >= 3.11, the oldest version this repo
+supports); git on PATH.
 
     uv run scripts/template_sync.py validate            # template self-check
     uv run scripts/template_sync.py new    ../child     # create a project
@@ -916,16 +916,20 @@ class Manifest:
         return {t.key for t in self.tokens.values() if t.required}
 
     def placeholder_values(self) -> dict[str, str]:
-        """Map each value key to the template's own value: its first literal, unformatted.
+        """Map each value key to the template's own value, read from its first literal.
 
-        Substituting these changes nothing, as long as every literal of a key
-        is a rendering of that value (``validate`` checks this). Tokens whose
-        format names other keys come last, so those keys have their values.
+        A literal that is one of its token's alias texts gives that alias's
+        name, so the template itself can use an alias (``all-supported``).
+        Any other literal gives its value unformatted. Substituting these
+        changes nothing, as long as every literal of a key is a rendering of
+        that value (``validate`` checks this). Tokens whose format names other
+        keys come last, so those keys have their values.
         """
         values: dict[str, str] = {}
         for literal, token in sorted(self.tokens.items(), key=lambda item: bool(item[1].refs)):
             if token.key not in values:
-                values[token.key] = token.unformat(literal, values) or literal
+                alias = next((a for a, text in token.aliases.items() if text == literal), None)
+                values[token.key] = alias or token.unformat(literal, values) or literal
         return values
 
     def option_of(self, name: str) -> str | None:
@@ -2121,7 +2125,7 @@ def _read_pin_manifest(manifest: Manifest, pin: str, notes: list[str]) -> Manife
     try:
         text = show_at(manifest.root, pin, MANIFEST_NAME).decode("utf-8")
         return parse_manifest(text, manifest.root, where=f"{pin[:7]}:{MANIFEST_NAME}")
-    except ConfigError, UnicodeDecodeError:
+    except (ConfigError, UnicodeDecodeError):
         notes.append(
             f"no readable {MANIFEST_NAME} at the pin {pin[:7]}; files removed from the template "
             "since then are classified with the current rules"
@@ -2178,7 +2182,7 @@ def build_plan(manifest: Manifest, cfg: ChildConfig, *, include_seed: bool) -> S
     try:
         pin_replacements = pin_manifest.replacements(cfg.values)
         pin_scope = pin_manifest
-    except ConfigError, KeyError:
+    except (ConfigError, KeyError):
         pin_replacements, pin_scope = replacements, manifest
     known = set(head_paths) | at_pin
     known_child = {map_path(k, manifest, replacements) for k in known}
@@ -2767,7 +2771,7 @@ def resolve_values(
         elif key in required:
             raise ConfigError(f"{key} has no default: pass --set {key}=VALUE")
         elif interactive and (ask is None or key in ask):
-            aliases = manifest.aliases_of(key)
+            aliases = [a for a in manifest.aliases_of(key) if a != defaults[key]]
             hint = f" (or {', '.join(aliases)})" if aliases else ""
             values[key] = input(f"{key}{hint} [{defaults[key]}]: ").strip() or defaults[key]
         else:

@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.15"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     runs-on: ${{ matrix.os }}
     env:
       UV_PYTHON: ${{ matrix.python }}  # overrides .python-version for every uv command
@@ -110,8 +110,9 @@ jobs:
   # The template's own self-check: every tracked file classified in
   # template.toml, markers balanced, features and tokens valid. The tool's
   # tests run in the check matrix above.
-  # Then four projects made from the template (defaults, every feature off,
-  # every feature on, a library) must each pass their own gates. Those tests
+  # Then five projects made from the template (defaults, every feature off,
+  # every feature on, no secret storage, one pinned Python version) must each
+  # pass their own gates. Those tests
   # are marked live, because they download each project's dependencies, so the
   # check matrix skips them.
   template:
