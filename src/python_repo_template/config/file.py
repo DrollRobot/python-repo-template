@@ -1,7 +1,7 @@
 """config.toml reading, validation, and profile-table access.
 
-Reads use stdlib ``tomllib``. (The comment-preserving write path used by the
-config CLI lives in ``cli.py`` and uses ``tomlkit``; nothing here writes.)
+Reads use stdlib ``tomllib``. Nothing here writes. The config CLI writes
+through ``document.py``, which uses ``tomlkit`` to keep the file's comments.
 
 File shape::
 

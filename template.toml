@@ -213,6 +213,7 @@ managed = [
   "src/python_repo_template/config/__init__.py",
   "src/python_repo_template/config/__main__.py",
   "src/python_repo_template/config/cli.py",
+  "src/python_repo_template/config/document.py",
   "src/python_repo_template/config/file.py",
   "src/python_repo_template/config/paths.py",
   "src/python_repo_template/config/resolve.py",

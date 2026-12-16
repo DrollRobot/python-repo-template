@@ -64,12 +64,11 @@ import shutil
 import subprocess
 import sys
 from dataclasses import Field, fields
-from pathlib import Path
 from typing import Any, get_type_hints
 
 import tomlkit
-import tomlkit.exceptions
 
+from python_repo_template.config import document as config_document
 from python_repo_template.config import paths
 from python_repo_template.config import schema as schema_module
 from python_repo_template.config.resolve import (
@@ -175,86 +174,6 @@ def _reserved_key_help() -> dict[str, str]:
         )
     )
     return help_map
-
-
-# ---------------------------------------------------------------------------
-# TOML document helpers (the only write path to config.toml)
-# ---------------------------------------------------------------------------
-
-
-def _load_document(path: Path) -> tomlkit.TOMLDocument:
-    """Parse the config file, or return an empty document when absent.
-
-    Args:
-        path: Config file location.
-
-    Returns:
-        The parsed (comment-preserving) document.
-
-    Raises:
-        ConfigError: If the file exists but is not valid TOML.
-    """
-    if not path.exists():
-        return tomlkit.document()
-    try:
-        return tomlkit.parse(path.read_text(encoding="utf-8"))
-    except tomlkit.exceptions.ParseError as exc:
-        raise ConfigError(f"Malformed TOML in {path}: {exc}") from exc
-
-
-def _save_document(path: Path, document: tomlkit.TOMLDocument) -> None:
-    """Write *document* to *path*, creating the config directory if needed.
-
-    On POSIX the file is restricted to the owner (``0o600``); the directory
-    permissions are handled by ``paths.ensure_config_dir``.
-
-    Args:
-        path: Config file location.
-        document: The document to serialize.
-    """
-    paths.ensure_config_dir()
-    path.write_text(document.as_string(), encoding="utf-8", newline="\n")
-    if os.name == "posix":
-        os.chmod(path, 0o600)
-
-
-def _profile_table(
-    document: tomlkit.TOMLDocument, profile: str | None, *, create: bool = False
-) -> Any:
-    """Return the table CLI edits target: a profile's table or the top level.
-
-    Args:
-        document: The parsed config document.
-        profile: Profile name, or None for bare top-level mode.
-        create: Create the ``[profiles.<name>]`` table when missing instead
-            of failing (used by ``init``).
-
-    Returns:
-        A mutable tomlkit table.
-
-    Raises:
-        ConfigError: When the profile does not exist and *create* is False.
-    """
-    if profile is None:
-        return document
-    profiles = document.get("profiles")
-    if profiles is None:
-        if not create:
-            raise ConfigError(
-                f"Profile {profile!r} not found (no profiles defined). "
-                f"Run '{CLI_NAME} init --profile {profile}' to create it."
-            )
-        profiles = tomlkit.table(True)
-        document["profiles"] = profiles
-    if profile not in profiles:
-        if not create:
-            available = ", ".join(sorted(profiles.keys())) or "none defined"
-            raise ConfigError(
-                f"Profile {profile!r} not found. Available profiles: {available}. "
-                f"Run '{CLI_NAME} init --profile {profile}' to create it."
-            )
-        profiles[profile] = tomlkit.table()
-    return profiles[profile]
 
 
 def _schema_field(key: str, extra_valid: tuple[str, ...] = ()) -> Field[Any]:
@@ -439,8 +358,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         Process exit code.
     """
     path = paths.config_path()
-    document = tomlkit.document() if args.force else _load_document(path)
-    table = _profile_table(document, args.profile, create=True)
+    document = tomlkit.document() if args.force else config_document.load(path)
+    table = config_document.target_table(document, args.profile, create=True)
 
     already = [f.name for f in fields(Settings) if f.name in table]
     if already:
@@ -488,7 +407,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         backend_config = _backend_config(document, args.profile, secrets)
         if secrets.backend_name(backend_config) is not None:
             declined = _prompt_secret_names(table, backend_config, secrets)
-    _save_document(path, document)
+    config_document.save(path, document)
 
     if secrets is not None:
         backend_config = _backend_config(document, args.profile, secrets)
@@ -668,10 +587,10 @@ def _cmd_set(args: argparse.Namespace) -> int:
             )
         value = coerce_string(args.key, args.value, get_type_hints(Settings)[args.key])
     path = paths.config_path()
-    document = _load_document(path)
-    table = _profile_table(document, args.profile)
+    document = config_document.load(path)
+    table = config_document.target_table(document, args.profile)
     table[args.key] = value
-    _save_document(path, document)
+    config_document.save(path, document)
     where = f"profile {args.profile!r}" if args.profile else "top level"
     print(f"Set {args.key} = {value!r} ({where}) in {path}")
     return 0
@@ -695,13 +614,13 @@ def _cmd_unset(args: argparse.Namespace) -> int:
     reserved = _reserved_key_help()
     f = None if args.key in reserved else _schema_field(args.key, tuple(reserved))
     path = paths.config_path()
-    document = _load_document(path)
-    table = _profile_table(document, args.profile)
+    document = config_document.load(path)
+    table = config_document.target_table(document, args.profile)
     if args.key not in table:
         where = f"profile {args.profile!r}" if args.profile else f"the top level of {path}"
         raise ConfigError(f"{args.key!r} is not set in {where}; nothing to unset.")
     del table[args.key]
-    _save_document(path, document)
+    config_document.save(path, document)
     print(f"Unset {args.key} in {path}")
     if f is not None and is_required(f):
         print(f"Note: {args.key} is required; resolution will fail until it is provided again.")
@@ -717,7 +636,7 @@ def _cmd_list_profiles(args: argparse.Namespace) -> int:
     Returns:
         Process exit code.
     """
-    document = _load_document(paths.config_path())
+    document = config_document.load(paths.config_path())
     profiles = document.get("profiles")
     default = document.get("default_profile")
     if not profiles:
@@ -742,10 +661,10 @@ def _cmd_use(args: argparse.Namespace) -> int:
         ConfigError: When the named profile does not exist.
     """
     path = paths.config_path()
-    document = _load_document(path)
-    _profile_table(document, args.profile)  # existence check
+    document = config_document.load(path)
+    config_document.target_table(document, args.profile)  # existence check
     document["default_profile"] = args.profile
-    _save_document(path, document)
+    config_document.save(path, document)
     print(f"default_profile = {args.profile!r} in {path}")
     return 0
 
@@ -791,7 +710,7 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
         )
     secrets = _secrets_module()
     path = paths.config_path()
-    document = _load_document(path)
+    document = config_document.load(path)
     profile = _select_secret_profile(document, args.profile)
     backend_config = _backend_config(document, profile, secrets)
     secrets.require_backend(backend_config, f"store secret {args.key!r}")
@@ -803,9 +722,9 @@ def _cmd_set_secret(args: argparse.Namespace) -> int:
     ).strip()
     chosen = raw or offered
     if backend_config.get(name_key) != chosen:
-        table = _profile_table(document, profile)
+        table = config_document.target_table(document, profile)
         table[name_key] = chosen
-        _save_document(path, document)
+        config_document.save(path, document)
         backend_config = _backend_config(document, profile, secrets)
         print(f"Set {name_key} = {chosen!r} in {path}")
 
@@ -841,7 +760,7 @@ def _cmd_delete_secret(args: argparse.Namespace) -> int:
     if not is_secret(f):
         raise ConfigError(f"{args.key!r} is not a secret; use '{CLI_NAME} unset {args.key}'.")
     secrets = _secrets_module()
-    document = _load_document(paths.config_path())
+    document = config_document.load(paths.config_path())
     profile = _select_secret_profile(document, args.profile)
     backend_config = _backend_config(document, profile, secrets)
     secrets.delete_secret(args.key, profile, backend_config, default_name=default_secret_name(f))
