@@ -29,6 +29,7 @@ exclude = [
   "docs/**",                         # the template's own docs; projects get child/docs/
   "LICENSE",                         # the template's own; projects get child/LICENSE
   "design/**",                       # design docs for the template's own features
+  "GLOSSARY.md",                     # terms for the template and its sync, not a project's
 ]
 
 # `new` runs the bootstrap commands in the project it creates, in order, after
