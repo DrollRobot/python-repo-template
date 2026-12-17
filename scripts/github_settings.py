@@ -495,6 +495,9 @@ def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
 
     There is no ``workflows`` permission: the App cannot change workflow files.
 
+    The webhook is off. GitHub still refuses a manifest whose ``hook_attributes`` has no
+    ``url``, so it gets the repo's address. GitHub sends nothing there while the hook is off.
+
     Args:
         repo: The repo the App is for.
         redirect_url: Where GitHub sends the browser after "Create".
@@ -503,10 +506,11 @@ def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
     Returns:
         The manifest.
     """
+    home = f"https://github.com/{repo.full_name}"
     return {
         "name": name,
-        "url": f"https://github.com/{repo.full_name}",
-        "hook_attributes": {"active": False},
+        "url": home,
+        "hook_attributes": {"url": home, "active": False},
         "redirect_url": redirect_url,
         "public": False,
         "default_permissions": {

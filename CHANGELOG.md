@@ -20,6 +20,9 @@ changes (see the [README](README.md)).
 - `scripts/wait_for_ci.py` finds the repository from an SSH remote that uses a
   host alias from `~/.ssh/config`, such as `work:owner/repo.git`, without
   `--repo`.
+- `scripts/github_settings.py` registers the release GitHub App. GitHub no
+  longer refuses it with "Invalid GitHub App configuration: url wasn't
+  supplied".
 
 ## [2.2.0] - 2026-12-13 - Security auto-merge, Zensical docs and push-time secret audits
 

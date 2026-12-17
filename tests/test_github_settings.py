@@ -628,7 +628,8 @@ def test_app_manifest_permissions() -> None:
         "statuses": "read",
     }
     assert "workflows" not in manifest["default_permissions"]
-    assert manifest["hook_attributes"] == {"active": False}
+    # GitHub refuses a manifest whose hook_attributes has no url, even with the hook off.
+    assert manifest["hook_attributes"] == {"url": "https://github.com/o/r", "active": False}
     assert manifest["public"] is False
     assert manifest["redirect_url"] == "http://127.0.0.1:5/done"
 
