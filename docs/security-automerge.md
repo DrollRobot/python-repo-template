@@ -106,11 +106,9 @@ open.
 
 ## Turn it on
 
-1. Make the project with the features on, or add them to an existing one. See
-   [Staying in sync](staying-in-sync.md).
-2. Push the repo to GitHub.
-3. Run the settings script, from the project's checkout, with your own `gh`
-   login:
+1. Turn on the `security_automerge` and `security_autorelease` features in
+  .template.toml.
+2. Run the settings script, from the project's checkout. `gh` must be logged in.
 
    ```bash
    uv run scripts/github_settings.py
@@ -119,15 +117,22 @@ open.
    It turns on Dependabot alerts and security updates, allows squash merges and
    merge commits, and turns on Issues, where failure notices go. On public repos
    it creates the rulesets it owns, or updates them when they differ from what
-   it sets. It prints one line for each change.
-   Private repos on GitHub Free have no rulesets, so it skips them and says so.
+   it sets. Private repos on GitHub Free have no rulesets, so it skips them and
+   says so.
 
-4. If the repo has no GitHub App yet, the script offers to register one. It
-   asks first, and only in a terminal. Answer `y`. It needs two browser clicks:
+   It asks `y/n` before each change and shows the `gh` command it runs.
+   Settings that already match are not asked about. Answering `n` stops the
+   script, and it lists the changes it already made. `-y` answers every `y/n`
+   prompt.
 
-   - A page opens with the App's settings filled in. Click "Create".
-   - A second page opens to install the App. Install it on this repo, then
-     press Enter in the terminal.
+3. Reply `y` when it asks to register a GitHub App. It needs two pages in a
+   browser on this computer. For each, the script prints the page's address
+   and asks `[o]pen in browser / [d]one`. `o` opens the page. You can also
+   copy the address into a browser yourself. Answer `d` once you are done on
+   the page. `-y` does not answer these prompts.
+
+   - The first page shows the App's settings filled in. Click "Create".
+   - The second page installs the App. Install it on this repo.
 
    The script stores the App's client id as the repo variable
    `RELEASE_APP_CLIENT_ID` (and its id as `RELEASE_APP_ID`) and its private key
@@ -135,9 +140,9 @@ open.
    disk. The App has no
    permission to change workflow files.
 
-`new_release.py` runs the settings script on each release, and
-`template_sync.py` runs it after `new` and `update`. If it fails there, it
-prints the error and carries on. Right after `new` the GitHub repo usually does
+`new_release.py` runs the settings script on each release, and passes on its
+`-y`. `template_sync.py` runs it after `new` and `update`. If it fails or is
+stopped there, it prints the error and carries on. Right after `new` the GitHub repo usually does
 not exist yet, so that error is expected.
 
 Nothing runs until two things are true: the workflow file is on `main`, and the

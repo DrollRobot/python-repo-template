@@ -14,6 +14,10 @@ changes (see the [README](README.md)).
   (`all-supported`: 3.11 to 3.15, CI on each). Give `new` a version such as
   `3.15` to pin one instead. Existing projects keep their version.
 - `template_sync.py` runs on Python 3.11 and newer, in place of 3.14 and newer.
+- `scripts/github_settings.py` asks `y/n` before each change and shows the
+  command it runs. Answering `n` stops it. `-y` answers every `y/n` prompt, and
+  `new_release.py -y` passes `-y` on. For each GitHub page it prints the
+  address and asks `[o]pen in browser / [d]one`, even with `-y`.
 
 ### Fixed
 

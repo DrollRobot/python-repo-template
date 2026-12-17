@@ -345,6 +345,18 @@ def test_apply_github_settings_runs_it_with_uv(
     assert calls == [(["uv", "run", "--no-project", "scripts/github_settings.py"], tmp_path)]
 
 
+def test_apply_github_settings_passes_yes_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With -y, the settings script gets -y too, so it does not stop a -y release."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "github_settings.py").write_text("", encoding="utf-8")
+    calls = _stub_settings_run(monkeypatch, 0)
+
+    assert cmd.apply_github_settings(tmp_path, assume_yes=True) is True
+    assert calls == [(["uv", "run", "--no-project", "scripts/github_settings.py", "-y"], tmp_path)]
+
+
 def test_apply_github_settings_warns_and_carries_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

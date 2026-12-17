@@ -15,11 +15,10 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -75,7 +74,7 @@ class FakeGh:
             raise self.run_error
         return ""
 
-    def api(self, method: str, path: str, body: Any = None) -> Any:
+    def api(self, method: str, path: str, body: Any = None, *, quiet: bool = False) -> Any:
         self.calls.append((method, path, body))
         self.events.append(f"api {method} {path}")
         key = (method, path)
@@ -91,6 +90,36 @@ class FakeGh:
 
     def count(self, method: str, path: str) -> int:
         return sum(1 for call in self.calls if call[:2] == (method, path))
+
+
+@pytest.fixture(autouse=True)
+def _answer_yes() -> Iterator[None]:
+    """Answer every y/n prompt with 'y' and start each test with no recorded changes."""
+    gs.set_assume_yes(True)
+    gs._applied.clear()
+    yield
+    gs.set_assume_yes(False)
+    gs._applied.clear()
+
+
+def answers(monkeypatch: pytest.MonkeyPatch, *replies: str) -> list[str]:
+    """Ask the prompts for real, and answer them with ``replies`` in order.
+
+    Returns:
+        The list each prompt shown is appended to.
+    """
+    gs.set_assume_yes(False)
+    queue = list(replies)
+    prompts: list[str] = []
+
+    def fake_input(prompt: str) -> str:
+        prompts.append(prompt)
+        if not queue:
+            raise EOFError
+        return queue.pop(0)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    return prompts
 
 
 @pytest.fixture(autouse=True)
@@ -496,11 +525,13 @@ def test_ensure_rulesets_never_reads_or_changes_other_rulesets() -> None:
 
 
 @pytest.mark.unit
-def test_ensure_rulesets_skips_without_rulesets_and_says_so() -> None:
+def test_ensure_rulesets_skips_without_rulesets_and_says_so(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     gh = FakeGh()
-    lines = gs.ensure_rulesets(gh, a_repo(private=True, plan_has_rulesets=False), None)
-    assert len(lines) == 1
-    assert "skipped" in lines[0]
+    repo = a_repo(private=True, plan_has_rulesets=False, plan="free")
+    assert gs.ensure_rulesets(gh, repo, None) == []
+    assert "private repos on GitHub Free have no rulesets" in capsys.readouterr().out
     assert gh.calls == []
 
 
@@ -517,22 +548,17 @@ def test_main_prints_a_loud_error_and_exits_1(
 
 
 @pytest.mark.unit
-def test_main_prints_each_change(
+def test_main_prints_each_change_and_counts_them(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(gs, "find_gh", lambda: FakeGh())
-    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: "o/r")
-    monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
-    monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: ["turned on alerts"])
-    monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
-    monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: ["turned on Issues"])
-    monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
-    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: ["created ruleset x"])
+    _main_setup(monkeypatch, False, [])
+    monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [gs.applied("turned on Issues")])
     assert gs.main([]) == 0
     out = capsys.readouterr().out
-    assert "turned on alerts" in out
-    assert "turned on Issues" in out
-    assert "created ruleset x" in out
+    assert "Done: turned on alerts." in out
+    assert "Done: turned on Issues." in out
+    assert "Done: created ruleset x." in out
+    assert "Made 3 change(s)." in out
 
 
 @pytest.mark.unit
@@ -575,7 +601,9 @@ def test_read_repo_plan_error_other_than_404_is_raised() -> None:
 
 
 @pytest.mark.unit
-def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free() -> None:
+def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     body = {
         "private": True,
         "owner": {"login": "o", "type": "User"},
@@ -584,9 +612,10 @@ def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free() -> None:
     gh = FakeGh({("GET", "/repos/o/r"): body}, {("GET", "/users/o"): 404})
     repo = gs.read_repo(gh, "o/r")
     assert repo.plan_has_rulesets is False
-    lines = gs.ensure_rulesets(FakeGh(), repo, None)
-    assert "plan not confirmed" in lines[0]
-    assert "Free" not in lines[0]
+    assert gs.ensure_rulesets(FakeGh(), repo, None) == []
+    out = capsys.readouterr().out
+    assert "plan not confirmed" in out
+    assert "Free" not in out
 
 
 @pytest.mark.unit
@@ -716,14 +745,24 @@ def _fetch(url: str | urllib.request.Request) -> tuple[int, str]:
             err.close()
 
 
-def _github(state_for: Callable[[str], str], seen: dict[str, Any]) -> Callable[[str], None]:
-    """An ``open_page`` that plays GitHub's part from a thread.
+class StopAsking(Exception):
+    """Raised by a fake page prompt to end a test that would otherwise ask again."""
+
+
+def _github(
+    state_for: Callable[[str], str], seen: dict[str, Any], times: int = 1
+) -> Callable[[str, str], None]:
+    """A ``visit_page`` that plays the browser's and GitHub's part, then answers done.
 
     It loads the local page, reads the form, then sends the browser back to ``redirect_url``
-    with a state chosen by ``state_for``.
+    with a state chosen by ``state_for``. Past ``times`` calls it raises ``StopAsking``.
     """
 
-    def play(url: str) -> None:
+    def visit_page(url: str, task: str) -> None:
+        seen["visits"] = seen.get("visits", 0) + 1
+        if seen["visits"] > times:
+            raise StopAsking
+        seen["task"] = task
         _, page = _fetch(url)
         action = html.unescape(re.search(r'action="([^"]*)"', page).group(1))  # type: ignore[union-attr]
         raw = re.search(r'name="manifest" value="([^"]*)"', page).group(1)  # type: ignore[union-attr]
@@ -733,12 +772,7 @@ def _github(state_for: Callable[[str], str], seen: dict[str, Any]) -> Callable[[
         back = f"{manifest['redirect_url']}?code=THECODE&state={state_for(state)}"
         seen["status"], _ = _fetch(back)
 
-    def open_page(url: str) -> None:
-        thread = threading.Thread(target=play, args=(url,))
-        seen.setdefault("threads", []).append(thread)
-        thread.start()
-
-    return open_page
+    return visit_page
 
 
 @pytest.mark.integration
@@ -746,11 +780,11 @@ def test_receive_code_returns_the_code_for_the_right_state() -> None:
     seen: dict[str, Any] = {}
     manifest = {"name": 'x"y<z', "redirect_url": "http://placeholder/"}
     code = gs.receive_code(
-        _github(lambda state: state, seen), "https://github.com/settings/apps/new", manifest, 10
+        _github(lambda state: state, seen), "https://github.com/settings/apps/new", manifest, 5
     )
-    for thread in seen["threads"]:
-        thread.join()
     assert code == "THECODE"
+    assert seen["visits"] == 1
+    assert 'click "Create"' in seen["task"]
     assert seen["status"] == 200
     assert seen["action"].startswith("https://github.com/settings/apps/new?state=")
     assert seen["manifest"]["name"] == 'x"y<z'
@@ -760,24 +794,44 @@ def test_receive_code_returns_the_code_for_the_right_state() -> None:
 
 
 @pytest.mark.integration
-def test_receive_code_ignores_a_wrong_state() -> None:
+def test_receive_code_ignores_a_wrong_state_and_asks_again(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     seen: dict[str, Any] = {}
-    with pytest.raises(gs.SettingsError, match="timed out"):
+    with pytest.raises(StopAsking):
         gs.receive_code(
-            _github(lambda state: "wrong", seen), "https://github.com/x", {"name": "n"}, 1
+            _github(lambda state: "wrong", seen), "https://github.com/x", {"name": "n"}, 0.3
         )
-    for thread in seen["threads"]:
-        thread.join()
     assert seen["status"] == 404
+    assert seen["visits"] == 2
+    assert "has not sent the new App back yet" in capsys.readouterr().err
 
 
-def _host_check(seen: dict[str, Any]) -> Callable[[str], None]:
-    """An ``open_page`` that sends the right state, but under another ``Host`` name.
+@pytest.mark.integration
+def test_receive_code_asks_again_until_the_code_comes() -> None:
+    seen: dict[str, Any] = {}
+    play = _github(lambda state: state, seen, times=2)
+    calls: list[str] = []
 
-    That is what a web page does when it points its own domain name at 127.0.0.1.
+    def visit_page(url: str, task: str) -> None:
+        calls.append(url)
+        if len(calls) == 2:  # the first answer of done comes before "Create" is clicked
+            play(url, task)
+
+    assert gs.receive_code(visit_page, "https://github.com/x", {"name": "n"}, 0.3) == "THECODE"
+    assert len(calls) == 2
+
+
+def _host_check(seen: dict[str, Any]) -> Callable[[str, str], None]:
+    """A ``visit_page`` that sends the right state, but under another ``Host`` name.
+
+    That is what a web page does when it points its own domain name at 127.0.0.1. Its second
+    call raises ``StopAsking``.
     """
 
-    def play(url: str) -> None:
+    def visit_page(url: str, task: str) -> None:
+        if "start_status" in seen:
+            raise StopAsking
         port = urllib.parse.urlsplit(url).port
         other = urllib.request.Request(  # noqa: S310  (the test server's own http URL)
             url, headers={"Host": f"attacker.example:{port}"}
@@ -789,46 +843,113 @@ def _host_check(seen: dict[str, Any]) -> Callable[[str], None]:
         done = f"http://127.0.0.1:{port}/done?code=THECODE&state={state}"
         seen["status"], _ = _fetch(urllib.request.Request(done, headers={"Host": "localhost"}))
 
-    def open_page(url: str) -> None:
-        thread = threading.Thread(target=play, args=(url,))
-        seen.setdefault("threads", []).append(thread)
-        thread.start()
-
-    return open_page
+    return visit_page
 
 
 @pytest.mark.integration
 def test_receive_code_answers_only_its_own_host_name() -> None:
     seen: dict[str, Any] = {}
-    with pytest.raises(gs.SettingsError, match="timed out"):
-        gs.receive_code(_host_check(seen), "https://github.com/x", {"name": "n"}, 2)
-    for thread in seen["threads"]:
-        thread.join()
+    with pytest.raises(StopAsking):
+        gs.receive_code(_host_check(seen), "https://github.com/x", {"name": "n"}, 0.3)
     assert seen["start_status"] == 400
     assert "manifest" not in seen["start_page"]
     assert seen["status"] == 400
 
 
 @pytest.mark.integration
-def test_receive_code_times_out() -> None:
-    with pytest.raises(gs.SettingsError, match="timed out"):
-        gs.receive_code(lambda url: None, "https://github.com/x", {"name": "n"}, 0.3)
-
-
-@pytest.mark.integration
-def test_receive_code_says_nothing_on_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+def test_receive_code_stops_its_server(capsys: pytest.CaptureFixture[str]) -> None:
     seen: dict[str, Any] = {}
-    gs.receive_code(_github(lambda state: state, seen), "https://github.com/x", {"name": "n"}, 10)
-    for thread in seen["threads"]:
-        thread.join()
+    gs.receive_code(_github(lambda state: state, seen), "https://github.com/x", {"name": "n"}, 5)
+    with pytest.raises(urllib.error.URLError):
+        _fetch(seen["manifest"]["redirect_url"])
+    # The request line holds the code, so the server logs nothing.
     assert "THECODE" not in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_visit_opens_the_page_on_o_and_returns_on_d(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(gs.webbrowser, "open", opened.append)
+    prompts = answers(monkeypatch, "x", "o", "d")
+    gs.visit("https://example.test/page", "Do the thing.")
+    assert opened == ["https://example.test/page"]
+    assert prompts == ["[o]pen in browser / [d]one: "] * 3
+    out = capsys.readouterr().out
+    assert "Do the thing." in out
+    assert "https://example.test/page" in out
+    assert "Please answer 'o' or 'd'." in out
+
+
+@pytest.mark.unit
+def test_visit_is_asked_even_with_yes(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[str] = []
+
+    def fake_input(prompt: str) -> str:
+        asked.append(prompt)
+        return "d"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    gs.set_assume_yes(True)
+    gs.visit("https://example.test/page", "Do the thing.")
+    assert len(asked) == 1
+
+
+@pytest.mark.unit
+def test_a_closed_stdin_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers(monkeypatch)
+    with pytest.raises(gs.SettingsError, match="Run this in a terminal, or pass -y"):
+        gs.confirm("Go on?")
+    with pytest.raises(gs.SettingsError, match="Run this in a terminal"):
+        gs.visit("https://example.test/page", "Do the thing.")
+
+
+@pytest.mark.unit
+def test_no_stops_before_the_change_and_keeps_earlier_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = FakeGh(
+        errors={
+            ("GET", "/repos/o/r/vulnerability-alerts"): 404,
+            ("GET", "/repos/o/r/automated-security-fixes"): 404,
+        }
+    )
+    prompts = answers(monkeypatch, "y", "n")
+    with pytest.raises(gs.Aborted):
+        gs.ensure_security_updates(gh, a_repo())
+    assert prompts == [
+        "Turn on Dependabot alerts? [y/n] ",
+        "Turn on Dependabot security updates? [y/n] ",
+    ]
+    assert gh.count("PUT", "/repos/o/r/vulnerability-alerts") == 1
+    assert gh.count("PUT", "/repos/o/r/automated-security-fixes") == 0
+    assert gs._applied == ["turned on Dependabot alerts"]
+
+
+@pytest.mark.unit
+def test_gh_api_shows_each_change_but_not_reads_or_quiet_calls(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, "{}", "")
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    gh = gs.Gh("/bin/gh")
+    gh.api("GET", "/repos/o/r")
+    gh.api("PATCH", "/repos/o/r", {"has_issues": True})
+    gh.api("POST", "/app-manifests/SECRETCODE/conversions", quiet=True)
+    out = capsys.readouterr().out
+    assert "> gh api -X PATCH /repos/o/r --input -" in out
+    assert "GET" not in out
+    assert "SECRETCODE" not in out
 
 
 CONVERSION = {
     "id": 7,
     "slug": "my-app",
     "client_id": "Iv1",
-    "pem": "KEY",
+    "pem": "PEMSECRET",
     "client_secret": "CLIENT-SECRET",
     "webhook_secret": "WEBHOOK-SECRET",
 }
@@ -842,10 +963,14 @@ def _create(
     repo: Any = None,
     installed: bool = True,
 ) -> tuple[Any, list[str], dict[str, Any]]:
-    """Run ``create_app`` with GitHub's part and the browser faked."""
+    """Run ``create_app`` with GitHub's part and the page prompts faked.
+
+    The install page is answered done; when ``installed`` is False the App shows up as
+    installed only from the second answer on.
+    """
     got: dict[str, Any] = {}
 
-    def fake_receive(open_page: Any, post_url: str, manifest: Any, timeout: float) -> str:
+    def fake_receive(visit_page: Any, post_url: str, manifest: Any, wait: float) -> str:
         got.update(post_url=post_url, manifest=manifest)
         return "CODE"
 
@@ -855,11 +980,14 @@ def _create(
         gh.responses[INSTALLATIONS] = INSTALLED
     opened: list[str] = []
 
-    def ask(prompt: str) -> str:
-        gh.events.append("ask")
-        return ""
+    def visit_page(url: str, task: str) -> None:
+        gh.events.append("visit")
+        opened.append(url)
+        got["install_task"] = task
+        if len(opened) == 2 and INSTALLATIONS not in gh.errors:
+            gh.responses[INSTALLATIONS] = INSTALLED
 
-    app = gs.create_app(gh, repo or a_repo(), open_page=opened.append, ask=ask, timeout=1)
+    app = gs.create_app(gh, repo or a_repo(), visit_page=visit_page, wait=0)
     return app, opened, got
 
 
@@ -881,7 +1009,10 @@ def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
     gh = FakeGh()
     app, _, _ = _create(monkeypatch, gh)
     assert app == gs.AppInfo(7, "my-app", "Iv1")
-    assert gh.runs[0] == (("secret", "set", "RELEASE_APP_PRIVATE_KEY", "--repo", "o/r"), "KEY")
+    assert gh.runs[0] == (
+        ("secret", "set", "RELEASE_APP_PRIVATE_KEY", "--repo", "o/r"),
+        "PEMSECRET",
+    )
     assert gh.runs[1] == (
         ("variable", "set", "RELEASE_APP_CLIENT_ID", "--repo", "o/r", "--body", "Iv1"),
         None,
@@ -892,10 +1023,10 @@ def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
     )
     for path in tmp_path.rglob("*"):
         if path.is_file():
-            assert "KEY" not in path.read_text(errors="ignore")
+            assert "PEMSECRET" not in path.read_text(errors="ignore")
     shown = capsys.readouterr()
     for text in (shown.out, shown.err):
-        for secret in ("KEY", "CLIENT-SECRET", "WEBHOOK-SECRET"):
+        for secret in ("PEMSECRET", "CLIENT-SECRET", "WEBHOOK-SECRET"):
             assert secret not in text
 
 
@@ -908,7 +1039,7 @@ def test_create_app_refuses_a_code_that_is_not_letters_and_digits(
     monkeypatch.setattr(gs, "receive_code", lambda *args: code)
     gh = FakeGh()
     with pytest.raises(gs.SettingsError, match="code"):
-        gs.create_app(gh, a_repo(), open_page=lambda url: None, ask=lambda prompt: "")
+        gs.create_app(gh, a_repo(), visit_page=lambda url, task: None)
     assert gh.calls == []
 
 
@@ -930,16 +1061,32 @@ def test_create_app_opens_the_install_page_and_checks_it(
     _, opened, _ = _create(monkeypatch, gh)
     assert opened == ["https://github.com/apps/my-app/installations/new"]
     check = gh.events.index("api GET /user/installations?per_page=100&page=1")
-    assert gh.events.index("ask") < check
+    assert gh.events.index("visit") < check
 
 
 @pytest.mark.unit
-def test_create_app_warns_when_not_installed(
+def test_create_app_asks_again_until_the_app_is_installed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    app, _, _ = _create(monkeypatch, FakeGh(), installed=False)
+    app, opened, got = _create(monkeypatch, FakeGh(), installed=False)
     assert app.slug == "my-app"
-    assert "WARNING" in capsys.readouterr().err
+    assert opened == ["https://github.com/apps/my-app/installations/new"] * 2
+    assert 'choose o/r, and click "Install"' in got["install_task"]
+    shown = capsys.readouterr()
+    assert "WARNING: the App is not installed on o/r yet" in shown.err
+    assert "The App is installed on o/r." in shown.out
+
+
+@pytest.mark.unit
+def test_create_app_shows_each_command_without_the_key_or_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _create(monkeypatch, FakeGh())
+    out = capsys.readouterr().out
+    assert "> gh api -X POST /app-manifests/<code>/conversions" in out
+    assert "> gh secret set RELEASE_APP_PRIVATE_KEY --repo o/r (value on stdin)" in out
+    assert "> gh variable set RELEASE_APP_CLIENT_ID --repo o/r --body Iv1" in out
+    assert "/app-manifests/CODE/" not in out
 
 
 def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) -> list[Any]:
@@ -948,18 +1095,22 @@ def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) 
     monkeypatch.setattr(gs, "find_gh", lambda: FakeGh())
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: "o/r")
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
-    monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: ["turned on alerts"])
+    monkeypatch.setattr(
+        gs, "ensure_security_updates", lambda gh, repo: [gs.applied("turned on alerts")]
+    )
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: missing)
-    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: ["created ruleset x"])
+    monkeypatch.setattr(
+        gs, "ensure_rulesets", lambda gh, repo, app_id: [gs.applied("created ruleset x")]
+    )
     monkeypatch.setattr(gs, "create_app", lambda gh, repo: created.append(repo))
     monkeypatch.setattr(gs.sys, "stdin", type("Stdin", (), {"isatty": lambda self: tty})())
     return created
 
 
 @pytest.mark.unit
-def test_main_asks_before_creating_the_app_only_in_a_terminal(
+def test_main_without_a_terminal_skips_the_app_and_exits_1(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     created = _main_setup(monkeypatch, False, ["RELEASE_APP_CLIENT_ID"])
@@ -971,15 +1122,73 @@ def test_main_asks_before_creating_the_app_only_in_a_terminal(
     assert "GitHub App missing (RELEASE_APP_CLIENT_ID)" in shown.err
     assert shown.err.startswith("ERROR:")
 
-    created = _main_setup(monkeypatch, True, ["RELEASE_APP_CLIENT_ID"])
-    monkeypatch.setattr("builtins.input", lambda prompt: "n")
-    assert gs.main([]) == 1
-    assert created == []
 
+@pytest.mark.unit
+def test_main_asks_before_creating_the_app(monkeypatch: pytest.MonkeyPatch) -> None:
     created = _main_setup(monkeypatch, True, ["RELEASE_APP_CLIENT_ID"])
-    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    prompts = answers(monkeypatch, "y")
     assert gs.main([]) == 0
     assert len(created) == 1
+    assert prompts[0].startswith("Register a GitHub App for o/r?")
+
+
+@pytest.mark.unit
+def test_main_no_at_the_app_stops_and_lists_what_was_done(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created = _main_setup(monkeypatch, True, ["RELEASE_APP_CLIENT_ID"])
+    answers(monkeypatch, "n")
+    assert gs.main([]) == 1
+    shown = capsys.readouterr()
+    assert created == []
+    assert "Aborted by user." in shown.err
+    assert "NOT undone:\n  - turned on alerts\n" in shown.out
+    # Nothing after the stop runs.
+    assert "created ruleset x" not in shown.out
+
+
+@pytest.mark.unit
+def test_main_yes_flag_answers_the_prompts(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created = _main_setup(monkeypatch, True, ["RELEASE_APP_CLIENT_ID"])
+    gs.set_assume_yes(False)
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("prompted"))
+    assert gs.main(["-y"]) == 0
+    assert len(created) == 1
+    assert "(auto: --yes)" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_main_ctrl_c_exits_130_and_lists_what_was_done(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _main_setup(monkeypatch, False, [])
+
+    def interrupt(gh: Any, repo: Any) -> list[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gs, "ensure_merge_methods", interrupt)
+    assert gs.main([]) == 130
+    shown = capsys.readouterr()
+    assert "Stopped by Ctrl+C." in shown.err
+    assert "  - turned on alerts" in shown.out
+
+
+@pytest.mark.unit
+def test_main_error_lists_what_was_done(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _main_setup(monkeypatch, False, [])
+
+    def fail(gh: Any, repo: Any) -> list[str]:
+        raise gs.SettingsError("boom")
+
+    monkeypatch.setattr(gs, "ensure_merge_methods", fail)
+    assert gs.main([]) == 1
+    shown = capsys.readouterr()
+    assert "ERROR: GitHub settings not applied: boom" in shown.err
+    assert "  - turned on alerts" in shown.out
 
 
 @pytest.mark.unit

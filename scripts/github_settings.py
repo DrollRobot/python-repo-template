@@ -1,25 +1,33 @@
-"""Make the GitHub repo match what automatic security merges need.
+"""Interactively make the GitHub repo match what automatic security merges need.
 
 Run it with your own ``gh`` login, from the project's git checkout:
 
     uv run scripts/github_settings.py
+    uv run scripts/github_settings.py -y
 
-What it does, and prints one line for each change it makes:
+It works through the settings one step at a time. Before each change it shows what is about
+to happen and asks for confirmation (y/n). Answering 'n' stops the script, and it lists the
+changes already made, which are not undone. It shows each ``gh`` command that changes the
+repo before running it. A setting that already matches is reported and not asked about.
+Pass -y/--yes to answer every y/n prompt with 'y'.
+
+The steps:
     1. Turns on Dependabot alerts and Dependabot security updates.
     2. Allows squash merges and merge commits, and turns on Issues, where the workflow's
        failure notices go.
-    3. Offers to register the GitHub App the release workflow signs in as, when the repo has
-       none. It asks first, and only in a terminal. You click "Create" on one GitHub page and
-       install the App on a second one. The App's private key goes straight into a repo
-       secret and never touches the disk.
+    3. Registers the GitHub App the release workflow signs in as, when the repo has none.
+       This needs a terminal. You click "Create" on one GitHub page and install the App on a
+       second one. For each page the script prints its address, and offers to open it in
+       the browser or to go on once you are done there. -y does not answer these prompts.
+       The App's private key goes straight into a repo secret and never touches the disk.
     4. Creates the rulesets it owns, found by name, if they are missing, and updates them
        when they differ from what it sets. Other rulesets are left alone. Private repos on
        GitHub Free have no rulesets, so it skips them and says so.
 
 It exits 0 when done. It exits 1 with an ERROR line on stderr when it cannot finish: ``gh``
-missing or logged out, the repo not on GitHub yet, a login without admin rights, or the GitHub
-App missing and not registered in this run. It warns, and still exits 0, when the App is
-registered but no longer installed on the repo.
+missing or logged out, the repo not on GitHub yet, a login without admin rights, a prompt
+answered 'n', or the GitHub App missing with no terminal to register it in. It warns, and
+still exits 0, when the App is registered but no longer installed on the repo.
 
 Standard library only.
 """
@@ -31,12 +39,13 @@ import hmac
 import html
 import http.server
 import json
+import os
 import re
 import secrets
 import shutil
 import subprocess
 import sys
-import time
+import threading
 import urllib.parse
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
@@ -63,8 +72,244 @@ _GITHUB_REMOTE = re.compile(
 )
 
 
+# Terminal helpers. Each script carries its own copy, so it runs on its own and no other
+# script depends on it.
+
+
+def _enable_windows_ansi() -> None:
+    """Turn on ANSI escape processing in the legacy Windows console.
+
+    Windows Terminal and VS Code handle ANSI already; this is a no-op there.
+    """
+    if sys.platform != "win32":  # also narrows ctypes.windll for type checkers
+        return
+    import ctypes
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            # 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except (OSError, AttributeError):  # fmt: skip
+        pass
+
+
+def _supports_color() -> bool:
+    """Decide whether to emit ANSI colors, enabling VT processing on Windows.
+
+    Returns:
+        True when stdout is a terminal and ``NO_COLOR`` is not set.
+    """
+    if os.environ.get("NO_COLOR"):
+        return False
+    if not sys.stdout.isatty():
+        return False
+    if os.name == "nt":
+        _enable_windows_ansi()
+    return True
+
+
+_COLOR = _supports_color()
+
+
+def _code(escape: str) -> str:
+    """Return an ANSI escape, or nothing when colors are off.
+
+    Args:
+        escape: The ANSI escape sequence.
+
+    Returns:
+        ``escape``, or an empty string.
+    """
+    return escape if _COLOR else ""
+
+
+CYAN = _code("\x1b[36m")
+GREEN = _code("\x1b[32m")
+YELLOW = _code("\x1b[33m")
+RED = _code("\x1b[31m")
+GRAY = _code("\x1b[90m")
+RESET = _code("\x1b[0m")
+
+_assume_yes = False
+
+# Each change this run made, in order, so a stop can list what is not undone.
+_applied: list[str] = []
+
+
+def set_assume_yes(value: bool) -> None:
+    """Answer every y/n prompt with 'y' (for the -y/--yes flag).
+
+    Prompts that need the maintainer on a web page are still asked.
+
+    Args:
+        value: ``True`` to auto-answer y/n prompts, ``False`` to ask normally.
+    """
+    global _assume_yes
+    _assume_yes = value
+
+
+def section(title: str) -> None:
+    """Print a labelled section header to separate steps in the output.
+
+    Args:
+        title: Section title.
+    """
+    print()
+    print(f"{CYAN}== {title} =={RESET}", flush=True)
+
+
+def info(label: str, value: str) -> None:
+    """Print an aligned ``label: value`` line.
+
+    Args:
+        label: Short field name.
+        value: Field value.
+    """
+    print(f"  {GRAY}{label + ':':<20}{RESET}{value}")
+
+
+def echo(command_text: str) -> None:
+    """Show a command line just before it runs.
+
+    Args:
+        command_text: The command as it would be typed in a shell.
+    """
+    print(f"  {GRAY}> {command_text}{RESET}", flush=True)
+
+
+def success(message: str) -> None:
+    """Print a green line.
+
+    Args:
+        message: The text.
+    """
+    print(f"{GREEN}{message}{RESET}")
+
+
+def warn(message: str) -> None:
+    """Print a yellow ``WARNING:`` line on stderr.
+
+    stdout is flushed first, so the warning lands after the lines printed before it when
+    both streams go to one pipe.
+
+    Args:
+        message: Warning text.
+    """
+    sys.stdout.flush()
+    print(f"{YELLOW}WARNING: {message}{RESET}", file=sys.stderr, flush=True)
+
+
+def error(message: str) -> None:
+    """Print a red ``ERROR:`` line on stderr, after flushing stdout.
+
+    Args:
+        message: Error text.
+    """
+    sys.stdout.flush()
+    print(f"{RED}ERROR: {message}{RESET}", file=sys.stderr, flush=True)
+
+
+def applied(change: str) -> str:
+    """Record a change this run made, and print it.
+
+    Args:
+        change: What changed, such as ``turned on Issues``.
+
+    Returns:
+        ``change``, for the caller's own list.
+    """
+    _applied.append(change)
+    success(f"  Done: {change}.")
+    return change
+
+
 class SettingsError(Exception):
     """The settings could not be applied; the message says why."""
+
+
+class Aborted(Exception):
+    """The maintainer answered 'n' at a step."""
+
+
+def _read(prompt: str) -> str:
+    """Read one answer from the terminal.
+
+    Args:
+        prompt: The prompt to show.
+
+    Returns:
+        The answer, stripped and in lower case.
+
+    Raises:
+        SettingsError: When standard input is closed, so no answer can come.
+    """
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        print()
+        raise SettingsError(
+            "no answer: standard input is closed. Run this in a terminal, or pass -y"
+        ) from None
+
+
+def confirm(prompt: str) -> bool:
+    """Ask a yes/no question on the terminal.
+
+    Args:
+        prompt: Question to display (without the ``[y/n]`` suffix).
+
+    Returns:
+        ``True`` for yes, ``False`` for no. Always ``True`` in assume-yes mode, with the
+        auto-answer printed so the transcript still shows the step.
+    """
+    if _assume_yes:
+        print(f"{prompt} [y/n] y {GRAY}(auto: --yes){RESET}")
+        return True
+    while True:
+        answer = _read(f"{prompt} [y/n] ")
+        if answer in ("y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        print("  Please answer 'y' or 'n'.")
+
+
+def step(prompt: str) -> None:
+    """Confirm a change before it is made; answering 'n' stops the script.
+
+    Args:
+        prompt: Description of the change about to be made.
+
+    Raises:
+        Aborted: When the answer is no.
+    """
+    if not confirm(prompt):
+        raise Aborted
+
+
+def visit(url: str, task: str) -> None:
+    """Show a web page's address and wait until the maintainer is done on that page.
+
+    'o' opens the page in the browser and asks again, and 'd' goes on. -y does not answer
+    this prompt, because the step needs the maintainer on the page.
+
+    Args:
+        url: The page's address.
+        task: What to do on the page.
+    """
+    print(f"  {task}")
+    print(f"  {url}")
+    while True:
+        answer = _read("[o]pen in browser / [d]one: ")
+        if answer in ("o", "open"):
+            webbrowser.open(url)
+        elif answer in ("d", "done"):
+            return
+        else:
+            print("  Please answer 'o' or 'd'.")
 
 
 class GhError(SettingsError):
@@ -118,13 +363,22 @@ class Gh:
             raise GhError(text, int(found.group(1)) if found else None)
         return proc.stdout
 
-    def api(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
-        """Call the GitHub API.
+    def api(
+        self,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        *,
+        quiet: bool = False,
+    ) -> Any:
+        """Call the GitHub API, showing the command first when it changes something.
 
         Args:
-            method: HTTP method.
+            method: HTTP method. Every method but GET is shown before it runs.
             path: API path, such as ``/repos/o/r``.
             body: JSON body to send, if any.
+            quiet: Do not show the command, for a path that holds a secret. The caller
+                shows its own version of the command.
 
         Returns:
             The decoded JSON reply, or None when the reply is empty.
@@ -136,6 +390,8 @@ class Gh:
         args = ["api", "-X", method, path]
         if body is not None:
             args += ["--input", "-"]
+        if method != "GET" and not quiet:
+            echo(subprocess.list2cmdline(["gh", *args]))
         out = self.run(*args, stdin=None if body is None else json.dumps(body))
         if not out.strip():
             return None
@@ -316,10 +572,14 @@ def ensure_security_updates(gh: Gh, repo: Repo) -> list[str]:
         ("vulnerability-alerts", "Dependabot alerts"),
         ("automated-security-fixes", "Dependabot security updates"),
     ):
+        section(what)
         url = f"/repos/{repo.full_name}/{path}"
-        if not _is_on(gh, url):
-            gh.api("PUT", url)
-            lines.append(f"turned on {what}")
+        if _is_on(gh, url):
+            success(f"  {what} are already on.")
+            continue
+        step(f"Turn on {what}?")
+        gh.api("PUT", url)
+        lines.append(applied(f"turned on {what}"))
     return lines
 
 
@@ -333,15 +593,18 @@ def ensure_merge_methods(gh: Gh, repo: Repo) -> list[str]:
     Returns:
         One line for each change made.
     """
+    section("Merge methods")
     data = gh.api("GET", f"/repos/{repo.full_name}") or {}
     if data.get("allow_squash_merge") and data.get("allow_merge_commit"):
+        success("  Squash merges and merge commits are already allowed.")
         return []
+    step("Allow squash merges and merge commits?")
     gh.api(
         "PATCH",
         f"/repos/{repo.full_name}",
         {"allow_squash_merge": True, "allow_merge_commit": True},
     )
-    return ["allowed squash merges and merge commits"]
+    return [applied("allowed squash merges and merge commits")]
 
 
 def ensure_issues(gh: Gh, repo: Repo) -> list[str]:
@@ -357,11 +620,14 @@ def ensure_issues(gh: Gh, repo: Repo) -> list[str]:
     Returns:
         One line for each change made.
     """
+    section("Issues")
     data = gh.api("GET", f"/repos/{repo.full_name}") or {}
     if data.get("has_issues"):
+        success("  Issues are already on.")
         return []
+    step("Turn on Issues, where the workflow's failure notices go?")
     gh.api("PATCH", f"/repos/{repo.full_name}", {"has_issues": True})
-    return ["turned on Issues, where failure notices go"]
+    return [applied("turned on Issues, where failure notices go")]
 
 
 def _pages(gh: Gh, path: str, key: str | None = None) -> list[Any]:
@@ -523,33 +789,39 @@ def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
     }
 
 
+CREATE_TASK = (
+    'Open this page in a browser on this computer, then click "Create" on GitHub. '
+    "Answer d once GitHub shows the App."
+)
+
+
 def receive_code(
-    open_page: Callable[[str], object],
+    visit_page: Callable[[str, str], None],
     post_url: str,
     manifest: dict[str, Any],
-    timeout: float,
+    wait: float = 5.0,
 ) -> str:
     """Send the maintainer to GitHub's App page and catch the code GitHub sends back.
 
-    Serves ``127.0.0.1`` only, on a free port. The page it serves posts the manifest to
-    ``post_url``; GitHub then redirects the browser to ``/done`` on this server. The
-    manifest's ``redirect_url`` is replaced with that address. A request whose ``state`` is
-    wrong, or whose ``Host`` header names anything but this address, is refused.
+    Serves ``127.0.0.1`` only, on a free port, from a background thread while the
+    maintainer answers. The page it serves posts the manifest to ``post_url``; GitHub then
+    redirects the browser to ``/done`` on this server. The manifest's ``redirect_url`` is
+    replaced with that address. A request whose ``state`` is wrong, or whose ``Host`` header
+    names anything but this address, is refused. When the maintainer answers done before the
+    code has come, it says so and asks again.
 
     Args:
-        open_page: Opens a URL in the browser.
+        visit_page: Shows a page's address and returns when the maintainer is done there.
         post_url: GitHub's "new App" page.
         manifest: The App manifest.
-        timeout: Seconds to wait for the code.
+        wait: Seconds to wait for the code after each answer of done.
 
     Returns:
         The code GitHub sent back.
-
-    Raises:
-        SettingsError: When no code arrives in time.
     """
     state = secrets.token_urlsafe(16)
     result: dict[str, str] = {}
+    got_code = threading.Event()
     pages: dict[str, str] = {}
     # The Host header a request for this server carries, set once the port is known.
     own: dict[str, str] = {}
@@ -593,7 +865,8 @@ def receive_code(
                 and hmac.compare_digest(got_state.encode(), state.encode())
             ):
                 result["code"] = code
-                self._send(200, "<p>Done, you can close this tab.</p>")
+                got_code.set()
+                self._send(200, "<p>Done. Go back to the terminal and answer d.</p>")
                 return
             self._send(404, "<p>Not found.</p>")
 
@@ -601,31 +874,35 @@ def receive_code(
             """Say nothing: the request line holds the code."""
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    own["host"] = f"127.0.0.1:{port}"
+    sent = {**manifest, "redirect_url": f"http://127.0.0.1:{port}/done"}
+    action = html.escape(f"{post_url}?state={state}", quote=True)
+    data = html.escape(json.dumps(sent), quote=True)
+    pages["start"] = (
+        "<!doctype html><html><body><p>Sending you to GitHub...</p>"
+        f'<form id="f" method="post" action="{action}">'
+        f'<input type="hidden" name="manifest" value="{data}">'
+        "<noscript><button>Continue</button></noscript></form>"
+        '<script>document.getElementById("f").submit()</script></body></html>'
+    )
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2})
+    thread.daemon = True
+    thread.start()
     try:
-        port = server.server_address[1]
-        own["host"] = f"127.0.0.1:{port}"
-        sent = {**manifest, "redirect_url": f"http://127.0.0.1:{port}/done"}
-        action = html.escape(f"{post_url}?state={state}", quote=True)
-        data = html.escape(json.dumps(sent), quote=True)
-        pages["start"] = (
-            "<!doctype html><html><body><p>Sending you to GitHub...</p>"
-            f'<form id="f" method="post" action="{action}">'
-            f'<input type="hidden" name="manifest" value="{data}">'
-            "<noscript><button>Continue</button></noscript></form>"
-            '<script>document.getElementById("f").submit()</script></body></html>'
-        )
-        server.timeout = 0.2
         start_url = f"http://127.0.0.1:{port}/"
-        print(f"Opening {start_url} in your browser")
-        open_page(start_url)
-        deadline = time.monotonic() + timeout
-        while "code" not in result:
-            if time.monotonic() >= deadline:
-                raise SettingsError("timed out waiting for GitHub; run this again to retry")
-            server.handle_request()
+        while True:
+            visit_page(start_url, CREATE_TASK)
+            if got_code.wait(wait):
+                return result["code"]
+            warn(
+                'GitHub has not sent the new App back yet. Click "Create" on the GitHub '
+                "page, wait for GitHub to show the App, then answer d again."
+            )
     finally:
+        server.shutdown()
         server.server_close()
-    return result["code"]
+        thread.join()
 
 
 def _store(gh: Gh, args: Sequence[str], what: str, stdin: str | None = None) -> None:
@@ -640,6 +917,8 @@ def _store(gh: Gh, args: Sequence[str], what: str, stdin: str | None = None) -> 
     Raises:
         SettingsError: When ``gh`` fails. The message never holds ``gh``'s text or the input.
     """
+    shown = subprocess.list2cmdline(["gh", *args])
+    echo(f"{shown} (value on stdin)" if stdin is not None else shown)
     try:
         gh.run(*args, stdin=stdin)
     except GhError as err:
@@ -654,28 +933,27 @@ def create_app(
     gh: Gh,
     repo: Repo,
     *,
-    open_page: Callable[[str], object] = webbrowser.open,
-    ask: Callable[[str], str] = input,
-    timeout: float = 900,
+    visit_page: Callable[[str, str], None] = visit,
+    wait: float = 5.0,
 ) -> AppInfo:
     """Register the release App, store its key and ids, and check it is installed.
 
     The private key goes to ``gh secret set`` on standard input. It is never written to a
     file or printed. Nothing is kept from GitHub's reply except the App's id, slug, client id
-    and key.
+    and key. Storing the key and ids asks nothing: GitHub hands the key over once, so a stop
+    there would leave an App whose key is lost.
 
     Args:
         gh: The GitHub client.
         repo: The repo.
-        open_page: Opens a URL in the browser.
-        ask: Asks the maintainer to press Enter.
-        timeout: Seconds to wait for the maintainer to click "Create".
+        visit_page: Shows a page's address and returns when the maintainer is done there.
+        wait: Seconds to wait for GitHub's code after the maintainer answers done.
 
     Returns:
         The new App.
 
     Raises:
-        SettingsError: When GitHub does not answer in time or the key cannot be stored.
+        SettingsError: When GitHub's reply is not understood or the key cannot be stored.
     """
     name = app_name(repo.full_name.split("/")[-1], secrets.token_hex(3))
     if repo.owner_type == "Organization":
@@ -683,11 +961,13 @@ def create_app(
     else:
         post_url = "https://github.com/settings/apps/new"
     manifest = app_manifest(repo, "http://127.0.0.1/done", name)
-    code = receive_code(open_page, post_url, manifest, timeout)
+    code = receive_code(visit_page, post_url, manifest, wait)
     # The code goes into an API path that gh calls with the maintainer's admin login.
     if _MANIFEST_CODE.fullmatch(code) is None:
         raise SettingsError("GitHub sent back a code that is not understood; run this again")
-    reply = gh.api("POST", f"/app-manifests/{code}/conversions")
+    # The code fetches the App's key, so the command is shown without it.
+    echo("gh api -X POST /app-manifests/<code>/conversions")
+    reply = gh.api("POST", f"/app-manifests/{code}/conversions", quiet=True)
     try:
         app = AppInfo(int(reply["id"]), str(reply["slug"]), str(reply["client_id"]))
         pem = str(reply["pem"])
@@ -703,19 +983,24 @@ def create_app(
             ("variable", "set", var, "--repo", repo.full_name, "--body", value),
             f"the variable {var}",
         )
-    print(f"registered the GitHub App '{app.slug}'")
-    open_page(f"https://github.com/apps/{app.slug}/installations/new")
-    ask(f"Install the App on {repo.full_name} in the browser, then press Enter here: ")
+    applied(f"registered the GitHub App '{app.slug}'")
     install_url = f"https://github.com/apps/{app.slug}/installations/new"
-    try:
-        installed = find_app(gh, repo, app.client_id) is not None
-        why = f"the App is not installed on {repo.full_name} yet"
-    except GhError as err:
-        installed = False
-        why = f"could not confirm the App install: {err}"
-    if not installed:
-        print(f"WARNING: {why}; install it at {install_url}", file=sys.stderr)
-    return app
+    task = f'Open this page, choose {repo.full_name}, and click "Install". Then answer d.'
+    while True:
+        visit_page(install_url, task)
+        try:
+            installed = find_app(gh, repo, app.client_id) is not None
+        except GhError as err:
+            # The list needs token scopes that gh's login may lack, so this is no stop.
+            warn(
+                f"could not confirm the App install: {err}. If the App is not installed, "
+                f"install it at {install_url}"
+            )
+            return app
+        if installed:
+            success(f"  The App is installed on {repo.full_name}.")
+            return app
+        warn(f"the App is not installed on {repo.full_name} yet. Install it, then answer d.")
 
 
 def _admin_bypass() -> dict[str, Any]:
@@ -858,10 +1143,13 @@ def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
     Returns:
         One line for each change made.
     """
+    section("Rulesets")
     if not repo.plan_has_rulesets:
         if repo.plan == "free":
-            return ["rulesets skipped: private repos on GitHub Free have none"]
-        return ["rulesets skipped: plan not confirmed, so rulesets may not be available"]
+            info("Skipped", "private repos on GitHub Free have no rulesets")
+        else:
+            info("Skipped", "plan not confirmed, so rulesets may not be available")
+        return []
     path = f"/repos/{repo.full_name}/rulesets"
     # The list holds no rules or bypass list; the details of each owned ruleset do.
     existing = {item["name"]: item["id"] for item in _pages(gh, path)}
@@ -869,13 +1157,17 @@ def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
     for ruleset in desired_rulesets(app_id):
         name = ruleset["name"]
         if name not in existing:
+            step(f"Create ruleset '{name}'?")
             gh.api("POST", path, ruleset)
-            lines.append(f"created ruleset '{name}'")
+            lines.append(applied(f"created ruleset '{name}'"))
             continue
         url = f"{path}/{existing[name]}"
-        if not _holds(gh.api("GET", url), ruleset):
-            gh.api("PUT", url, ruleset)
-            lines.append(f"updated ruleset '{name}'")
+        if _holds(gh.api("GET", url), ruleset):
+            success(f"  Ruleset '{name}' already matches.")
+            continue
+        step(f"Update ruleset '{name}' to the settings this script sets?")
+        gh.api("PUT", url, ruleset)
+        lines.append(applied(f"updated ruleset '{name}'"))
     return lines
 
 
@@ -940,50 +1232,110 @@ def app_not_installed(gh: Gh, repo: Repo) -> str | None:
     )
 
 
+def ensure_app(gh: Gh, repo: Repo) -> tuple[list[str], str | None]:
+    """Register the release App when the repo lacks its variable or secret.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        The names that were missing, and an error to report at the end when the App is
+        missing and there is no terminal to register it in.
+    """
+    section("Release GitHub App")
+    missing = app_missing(gh, repo)
+    if not missing:
+        success(f"  {CLIENT_ID_VAR} and {KEY_SECRET} are set.")
+        return missing, None
+    info("Missing", ", ".join(missing))
+    if not sys.stdin.isatty():
+        info("Skipped", "registering the App needs a terminal")
+        return missing, (
+            f"GitHub App missing ({', '.join(missing)}); "
+            "run 'uv run scripts/github_settings.py' in a terminal"
+        )
+    step(f"Register a GitHub App for {repo.full_name}? It needs two pages in a browser.")
+    create_app(gh, repo)
+    return missing, None
+
+
+def _report_stop() -> None:
+    """Say what this run changed before it stopped. Nothing is undone."""
+    if not _applied:
+        print("No changes were made.")
+        return
+    print("These changes were made before the stop, and are NOT undone:")
+    for change in _applied:
+        print(f"  - {change}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the script.
 
     Args:
-        argv: Command line arguments; none are used.
+        argv: Command line arguments.
 
     Returns:
-        0 when done, 1 after printing an error.
+        0 when done, 1 after printing an error or when a prompt is answered 'n', 130 on
+        Ctrl+C.
     """
-    argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None).parse_args(
-        argv
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None)
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="answer 'y' to every y/n prompt; prompts for steps on a web page are still asked",
     )
+    args = parser.parse_args(argv)
+    set_assume_yes(args.yes)
+    _applied.clear()
+    # Plain Git Bash (mintty) relays a native Windows program's stdin through a pipe, and
+    # interactive reads are known to stall there.
+    if os.environ.get("TERM_PROGRAM") == "mintty":
+        warn("interactive prompts can freeze in plain Git Bash (mintty).")
+        warn("Run via 'winpty python ...', or use PowerShell or VS Code's terminal.")
     try:
+        section("GitHub settings setup")
         gh = find_gh()
         repo = read_repo(gh, resolve_repo(Path.cwd()))
-        lines = ensure_security_updates(gh, repo)
-        lines += ensure_merge_methods(gh, repo)
-        lines += ensure_issues(gh, repo)
-        problem = None
-        missing = app_missing(gh, repo)
-        if missing:
-            question = f"Register a GitHub App for {repo.full_name} now? [y/N] "
-            if sys.stdin.isatty() and input(question).strip().lower() == "y":
-                create_app(gh, repo)
-            else:
-                problem = (
-                    f"GitHub App missing ({', '.join(missing)}); "
-                    "run 'uv run scripts/github_settings.py' in a terminal"
-                )
+        info("Repo", repo.full_name)
+        info("Owner", f"{repo.owner} ({repo.owner_type})")
+        info("Visibility", "private" if repo.private else "public")
+        info("Plan", repo.plan or "not shown")
+        info("Rulesets", "available" if repo.plan_has_rulesets else "not available")
+        ensure_security_updates(gh, repo)
+        ensure_merge_methods(gh, repo)
+        ensure_issues(gh, repo)
+        missing, problem = ensure_app(gh, repo)
         app_id, warning = _release_app_id(gh, repo)
         if warning is None and not missing:
             warning = app_not_installed(gh, repo)
-        lines += ensure_rulesets(gh, repo, app_id)
-    except SettingsError as err:
-        print(f"ERROR: GitHub settings not applied: {err}", file=sys.stderr)
+        ensure_rulesets(gh, repo, app_id)
+    except Aborted:
+        print()
+        warn("Aborted by user.")
+        _report_stop()
         return 1
-    for line in lines:
-        print(line)
-    if not lines:
-        print("GitHub settings already match")
+    except KeyboardInterrupt:
+        print()
+        warn("Stopped by Ctrl+C.")
+        _report_stop()
+        return 130
+    except SettingsError as err:
+        error(f"GitHub settings not applied: {err}")
+        _report_stop()
+        return 1
+
+    section("Done")
+    if _applied:
+        success(f"  Made {len(_applied)} change(s).")
+    else:
+        success("  GitHub settings already match.")
     if warning:
-        print(f"WARNING: {warning}", file=sys.stderr)
+        warn(warning)
     if problem:
-        print(f"ERROR: {problem}", file=sys.stderr)
+        error(problem)
         return 1
     return 0
 

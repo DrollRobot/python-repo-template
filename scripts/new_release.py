@@ -574,7 +574,7 @@ def run_release_script(root: Path, script: Path, version: str, where_left: str) 
 SETTINGS_SCRIPT = Path("scripts") / "github_settings.py"
 
 
-def apply_github_settings(root: Path) -> bool:
+def apply_github_settings(root: Path, assume_yes: bool = False) -> bool:
     """Run the repo's GitHub settings script, if it has one.
 
     A failure never stops the release: it prints a warning and the release
@@ -582,6 +582,8 @@ def apply_github_settings(root: Path) -> bool:
 
     Args:
         root: The repository's top folder.
+        assume_yes: Pass ``-y`` to the script, so it answers its own y/n
+            prompts. It still asks for steps on a web page.
 
     Returns:
         ``True`` when there was no script or it exited 0; ``False`` when it
@@ -591,6 +593,8 @@ def apply_github_settings(root: Path) -> bool:
         return True
     # Standard library only: --no-project never syncs the project or rewrites uv.lock.
     command = ["uv", "run", "--no-project", SETTINGS_SCRIPT.as_posix()]
+    if assume_yes:
+        command.append("-y")
     echo(subprocess.list2cmdline(command))
     result = subprocess.run(command, cwd=root)  # noqa: S603  (fixed argv list, no shell)
     if result.returncode != 0:
@@ -656,7 +660,7 @@ def main() -> None:
     if args.no_remote:
         info("GitHub settings", "skipped (--no-remote)")
     else:
-        apply_github_settings(root)
+        apply_github_settings(root, assume_yes=args.yes)
 
     # --- working tree status -------------------------------------------------
 
