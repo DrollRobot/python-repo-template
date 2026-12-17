@@ -509,7 +509,11 @@ def _ssh_hostname(host: str) -> str | None:
             check=False,
             timeout=10,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    # Two clauses, not one tuple: for a project pinned to a new Python, ruff drops the
+    # parentheses around the tuple, which older Pythons cannot parse.
+    except OSError:
+        return None
+    except subprocess.TimeoutExpired:
         return None
     if result.returncode != 0:
         return None
