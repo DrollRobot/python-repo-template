@@ -1373,6 +1373,79 @@ def test_no_retired_feature_is_a_live_feature() -> None:
     assert set(ts.RETIRED_FEATURES).isdisjoint(manifest.features)
 
 
+def _retire_lint(fx: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retire the lint feature and make lint.yml a managed file of every project."""
+    monkeypatch.setitem(ts.RETIRED_FEATURES, "lint", "lint.yml is now part of every project")
+    fx.set_manifest(MANIFEST.replace('"ci.yml"]', '"ci.yml", "lint.yml"]'))
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_update_writes_a_file_of_a_retired_feature_the_project_had_off(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx.add_lint_feature()
+    code, _out, err = fx.new()  # lint is off by default
+    assert code == 0, err
+    fx.child_commit("initial")
+    _retire_lint(fx, monkeypatch)
+    code, out, err = fx.check()
+    assert code == 0, err
+    assert statuses(out)["lint.yml"] == "new"
+    code, _out, err = fx.update()
+    assert code == 0, err
+    assert fx.read("lint.yml") == "lint: true\n"
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_update_merges_a_file_of_a_retired_feature_the_project_had_on(
+    fx: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx.add_lint_feature()
+    code, _out, err = fx.new("--feature", "lint=true")
+    assert code == 0, err
+    fx.child_commit("initial")
+    _retire_lint(fx, monkeypatch)
+    fx.edit_template("lint.yml", "lint: strict\n")
+    code, out, err = fx.check()
+    assert code == 0, err
+    assert statuses(out)["lint.yml"] == "update"
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_update_writes_a_file_moved_out_of_a_feature_the_project_has_off(fx: Fixture) -> None:
+    code, _out, err = fx.new("--feature", "docs=false")
+    assert code == 0, err
+    fx.child_commit("initial")
+    fx.set_manifest(
+        MANIFEST.replace('"ci.yml"]', '"ci.yml", "docs.yml"]').replace(
+            'managed = ["docs.yml"]\n', ""
+        )
+    )
+    code, out, err = fx.check()
+    assert code == 0, err
+    assert statuses(out)["docs.yml"] == "new"
+    code, _out, err = fx.update()
+    assert code == 0, err
+    assert fx.exists("docs.yml")
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_update_writes_a_file_that_was_excluded(synced: Fixture) -> None:
+    synced.set_manifest(
+        MANIFEST.replace('"tool/**", ', "").replace('"ci.yml"]', '"ci.yml", "tool/sync.py"]')
+    )
+    code, out, err = synced.check()
+    assert code == 0, err
+    assert statuses(out)["tool/sync.py"] == "new"
+    code, _out, err = synced.update()
+    assert code == 0, err
+    assert synced.read("tool/sync.py") == "print('not shipped')\n"
+
+
 @pytest.mark.integration
 def test_child_config_is_written_with_lf(synced: Fixture) -> None:
     # Children commit LF (.gitattributes). Only a Windows run can catch a CRLF write.

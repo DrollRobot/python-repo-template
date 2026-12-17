@@ -2063,7 +2063,12 @@ def child_file_set(
     """List ``(template path, child path, strategy, pin path)`` for every file the child tracks.
 
     The pin path is where the file was in the template at the pin, the base of a
-    3-way merge, or ``None`` for a file added since. Paths that exist only at the
+    3-way merge, or ``None`` for a file added since. A file that was in the
+    template at the pin but did not ship to the child then also has ``None``, so
+    that ``update`` writes it as new and does not take it for a local deletion.
+    It did not ship if the manifest at the pin excluded it or gave it to a feature
+    the child has off. A feature retired since has no recorded choice: the file
+    shipped if the child has it. Paths that exist only at the
     pin (removed from the template since) are classified with the manifest as it
     was at the pin -- the rules the child received them under; unclassifiable
     ones are skipped.
@@ -2096,6 +2101,25 @@ def child_file_set(
         child_path = map_path(path, manifest, replacements)
         return path, child_path, cfg.overrides.get(path, cfg.overrides.get(child_path, cl.kind))
 
+    def shipped_at_pin(path: str, child_path: str) -> bool:
+        """Whether ``path``, in the template at the pin, shipped to the child then.
+
+        A path the manifest at the pin cannot classify counts as shipped.
+        """
+        try:
+            cl = classify_one(pin_manifest, path)
+        except ConfigError:
+            return True
+        if cl is None:
+            return True
+        if cl.kind == "exclude":
+            return False
+        if cl.feature is None or cl.feature in enabled:
+            return True
+        if cl.feature in manifest.features:
+            return False
+        return (cfg.root / child_path).is_file()
+
     current = [e for p, cl in head_paths.items() if (e := entry(p, cl))]
     removed = [
         e
@@ -2111,7 +2135,10 @@ def child_file_set(
         else:
             result.append((path, child_path, strategy, path))
     for path, child_path, strategy in current:
-        pin_path = path if path in at_pin else moved_from.get(child_path)
+        if path in at_pin:
+            pin_path = path if shipped_at_pin(path, child_path) else None
+        else:
+            pin_path = moved_from.get(child_path)
         result.append((path, child_path, strategy, pin_path))
     result.sort(key=lambda e: e[0])
     clashes = path_clashes((path, child_path) for path, child_path, _s, _p in result)

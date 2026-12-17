@@ -21,6 +21,9 @@ changes (see the [README](README.md)).
 
 ### Fixed
 
+- `update` adds a file that a project did not get before and now gets, such as
+  `CONTRIBUTING.md` in a project that had `contributing_guide` off. It used to
+  report the file as deleted locally and leave it out.
 - `scripts/wait_for_ci.py` finds the repository from an SSH remote that uses a
   host alias from `~/.ssh/config`, such as `work:owner/repo.git`, without
   `--repo`.
