@@ -23,4 +23,4 @@ useful themselves?
   maintainers.
 
 The source is at
-[github.com/DrollRobot/python_repo_template](https://github.com/DrollRobot/python_repo_template).
+[github.com/DrollRobot/python-repo-template](https://github.com/DrollRobot/python-repo-template).

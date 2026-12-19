@@ -1,8 +1,8 @@
 # mkdocs.yml -- the template's own docs site. Projects get child/mkdocs.yml.
 site_name: python-repo-template
 site_description: A Python project template whose projects stay in sync with it
-site_url: https://drollrobot.github.io/python_repo_template/
-repo_url: https://github.com/DrollRobot/python_repo_template
+site_url: https://drollrobot.github.io/python-repo-template/
+repo_url: https://github.com/DrollRobot/python-repo-template
 
 theme:
   name: material

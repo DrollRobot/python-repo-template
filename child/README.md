@@ -1,7 +1,7 @@
 # python-repo-template
 
 <!-- FIXME: point these badges at your own repo, and drop the ones you don't use -->
-[![CI](https://github.com/DrollRobot/python_repo_template/actions/workflows/ci.yml/badge.svg)](https://github.com/DrollRobot/python_repo_template/actions/workflows/ci.yml)
+[![CI](https://github.com/DrollRobot/python-repo-template/actions/workflows/ci.yml/badge.svg)](https://github.com/DrollRobot/python-repo-template/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
 <!-- <template-only feature="license_mit"> -->
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -19,7 +19,7 @@
 See the [documentation](docs/index.md).
 <!-- </template-only> -->
 <!-- <template-only feature="github_pages"> -->
-It is also published at https://DrollRobot.github.io/python_repo_template/.
+It is also published at https://DrollRobot.github.io/python-repo-template/.
 <!-- </template-only> -->
 <!-- <template-only feature="!mkdocs"> -->
 
@@ -27,8 +27,8 @@ It is also published at https://DrollRobot.github.io/python_repo_template/.
 
 <!-- FIXME: keep the install command that fits the package -->
 ```bash
-uv tool install git+https://github.com/DrollRobot/python_repo_template.git   # a command-line tool
-uv add git+https://github.com/DrollRobot/python_repo_template.git            # a library
+uv tool install git+https://github.com/DrollRobot/python-repo-template.git   # a command-line tool
+uv add git+https://github.com/DrollRobot/python-repo-template.git            # a library
 ```
 
 <!-- FIXME: only the configuration required before the first run -->

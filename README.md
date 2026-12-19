@@ -1,5 +1,5 @@
 # python-repo-template
-[![CI](https://github.com/DrollRobot/python_repo_template/actions/workflows/ci.yml/badge.svg)](https://github.com/DrollRobot/python_repo_template/actions/workflows/ci.yml)
+[![CI](https://github.com/DrollRobot/python-repo-template/actions/workflows/ci.yml/badge.svg)](https://github.com/DrollRobot/python-repo-template/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -41,21 +41,21 @@ Some of the design choices I've made for this project:
   in a `config.toml` file in the OS's user config folder. A config command creates and
   edits the file. The config system integrates with the chosen secrets backend, keyring or
   Keyvault.
-  See the [config system](https://drollrobot.github.io/python_repo_template/config-system/)
+  See the [config system](https://drollrobot.github.io/python-repo-template/config-system/)
   docs.
 - **Azure container jobs.** An optional feature that runs the package as one or more
   scheduled Azure Container Apps jobs. CI builds the image and points the jobs at it.
-  See the [container job](https://drollrobot.github.io/python_repo_template/container-job/)
+  See the [container job](https://drollrobot.github.io/python-repo-template/container-job/)
   docs.
 - **Automatic security releases.** Optional features that merge Dependabot security fixes
   once CI passes, and release a patch version when a fix reaches the package's users. No
   manual steps after a one-time setup. See the
-  [security auto-merge](https://drollrobot.github.io/python_repo_template/security-automerge/)
+  [security auto-merge](https://drollrobot.github.io/python-repo-template/security-automerge/)
   docs.
 
 # Documentation
 The full documentation is at
-[drollrobot.github.io/python_repo_template](https://drollrobot.github.io/python_repo_template/).
+[drollrobot.github.io/python-repo-template](https://drollrobot.github.io/python-repo-template/).
 
 ## License
 MIT; see [LICENSE](LICENSE).

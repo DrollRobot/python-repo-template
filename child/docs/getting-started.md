@@ -4,8 +4,8 @@
 
 <!-- FIXME: keep the install command that fits the package -->
 ```bash
-uv tool install git+https://github.com/DrollRobot/python_repo_template.git   # a command-line tool
-uv add git+https://github.com/DrollRobot/python_repo_template.git            # a library
+uv tool install git+https://github.com/DrollRobot/python-repo-template.git   # a command-line tool
+uv add git+https://github.com/DrollRobot/python-repo-template.git            # a library
 ```
 
 ## Configure

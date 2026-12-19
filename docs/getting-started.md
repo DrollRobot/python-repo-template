@@ -6,7 +6,7 @@ what depends on the features you keep.
 ## 1. Clone the template
 
 ```bash
-git clone https://github.com/DrollRobot/python_repo_template.git
+git clone https://github.com/DrollRobot/python-repo-template.git
 ```
 
 ## 2. Create the project

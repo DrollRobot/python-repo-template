@@ -23,6 +23,6 @@ blank_issues_enabled: false
 # <template-only feature="github_pages">
 contact_links:
   - name: Documentation
-    url: https://DrollRobot.github.io/python_repo_template/
+    url: https://DrollRobot.github.io/python-repo-template/
     about: Check the docs before opening an issue.
 # </template-only>

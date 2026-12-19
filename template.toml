@@ -67,16 +67,16 @@ next_steps = [
 # package. `new` offers the owner and name of the repository the project was
 # cloned from, else the github_user and the project folder's name. Each
 # literal holds the whole link part, since the bare name is also the project's
-# snake spelling.
-[tokens."DrollRobot/python_repo_template"]
+# kebab spelling.
+[tokens."DrollRobot/python-repo-template"]
 key = "repo_owner"
 format = "{}/{repo}"
 
-[tokens."DrollRobot.github.io/python_repo_template"]
+[tokens."DrollRobot.github.io/python-repo-template"]
 key = "repo_owner"
 format = "{}.github.io/{repo}"
 
-[tokens."cd python_repo_template"]
+[tokens."cd python-repo-template"]
 key = "repo"
 format = "cd {}"
 
