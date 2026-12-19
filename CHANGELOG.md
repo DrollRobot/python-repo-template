@@ -8,6 +8,8 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
+
 ### Changed
 
 - A new project supports every maintained Python version by default
@@ -625,7 +627,8 @@ Initial release: a Python project template scaffold.
   scaffolding for settings and keyring-backed credentials.
 - `AGENTS.md` agent instructions.
 
-[Unreleased]: https://github.com/DrollRobot/python-repo-template/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/DrollRobot/python-repo-template/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/DrollRobot/python-repo-template/compare/v1.16.0...v2.0.0
