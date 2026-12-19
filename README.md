@@ -9,8 +9,8 @@ most commonly used tools and community best practices.
 It's mostly for personal use. But maybe others will have suggestions? Or find it
 useful themselves?
 
-Versions follow `major.minor.patch`, but minor releases may include breaking changes.
-Check the [changelog](CHANGELOG.md)'s **Breaking** entries before upgrading.
+NOTE: Versions follow `major.minor.patch`, but minor releases often include breaking changes.
+Check the [changelog](CHANGELOG.md)'s **Breaking** entries before syncing.
 
 # Tool choices
 Based on personal preference, and what I understand are the most widely used
@@ -23,8 +23,8 @@ tools in the Python ecosystem.
 - **mypy** for static type checking.
 - **vulture** for dead code detection.
 - **pytest** for testing. Runs tests in parallel with **pytest-xdist**.
-- **Zensical** for documentation (`mkdocs` feature), with optional publishing to GitHub
-   Pages (`github_pages`).
+- **Zensical and mkdocs** for documentation, with optional publishing to GitHub
+   Pages.
 - **keyring** for local credential storage (optional backend). Cross-platform. Allows
    never keeping secrets in the repo.
 - **Azure Keyvault** for remote secret storage (optional backend).
@@ -38,9 +38,9 @@ tools in the Python ecosystem.
 Some of the design choices I've made for this project:
 
 - **Configuration system.** An optional feature that allows keeping a project's settings
-  in `config.toml` in the operating system's user config folder, not in the repo.
-  Secrets live in a credential store (the OS keyring or Azure Key Vault). Allows
-  environment variable override, for CI. A config command creates and edits the file.
+  in a `config.toml` file in the OS's user config folder. A config command creates and
+  edits the file. The config system integrates with the chosen secrets backend, keyring or
+  Keyvault.
   See the [config system](https://drollrobot.github.io/python_repo_template/config-system/)
   docs.
 - **Azure container jobs.** An optional feature that runs the package as one or more
@@ -54,12 +54,8 @@ Some of the design choices I've made for this project:
   docs.
 
 # Documentation
-https://drollrobot.github.io/python_repo_template/
+The full documentation is at
+[drollrobot.github.io/python_repo_template](https://drollrobot.github.io/python_repo_template/).
 
-- [Getting started](https://drollrobot.github.io/python_repo_template/getting-started/): create a project from the template.
-- [Staying in sync](https://drollrobot.github.io/python_repo_template/staying-in-sync/): bring the template's later changes into a project.
-- [Config system](https://drollrobot.github.io/python_repo_template/config-system/): how a project's settings and secrets work.
-- [Private dependencies](https://drollrobot.github.io/python_repo_template/private-dependencies/): let CI and Dependabot read private git dependencies.
-- [Container job](https://drollrobot.github.io/python_repo_template/container-job/): run the package as one or more scheduled Azure Container Apps jobs.
-- [Security auto-merge](https://drollrobot.github.io/python_repo_template/security-automerge/): merge and release Dependabot security fixes with no manual steps.
-- [Changing the template](https://drollrobot.github.io/python_repo_template/changing-the-template/): for the template's maintainers.
+## License
+MIT; see [LICENSE](LICENSE).
