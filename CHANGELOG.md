@@ -24,9 +24,12 @@ changes (see the [README](README.md)).
   "Updates requests from 2.31.0 to 2.32.4 to fix PYSEC-2026-1872." It no longer
   writes a separate Changed list, or "No user-facing changes." in a container
   project.
-- The `no-inline-secret-suppressions` commit hook checks only the files being
-  committed, in place of every file in the repository. The test suite and CI
-  still check every file.
+- A project chooses where inline detect-secrets suppressions are allowed, in
+  `[tool.secrets-inline-suppressions] allow` in `pyproject.toml`. New projects
+  allow them in `*.md` and `docs/*`. The commit hook checks only the lines a
+  commit adds, and the test suite and CI no longer scan the whole repository.
+  To keep an existing project's suppressions banned everywhere, set
+  `allow = []`.
 
 ### Fixed
 

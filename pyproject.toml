@@ -220,6 +220,13 @@ ignore_names = [
     # </template-only>
 ]
 
+# Files where a commit may add a detect-secrets inline suppression comment. The
+# no-inline-secret-suppressions commit hook checks the lines a commit adds and
+# skips files matching a pattern here. Patterns match the repo-relative path,
+# and * also matches /, so "*.md" covers Markdown files in every folder.
+[tool.secrets-inline-suppressions]
+allow = ["*.md", "docs/*"]
+
 [tool.audit-dependencies.transitive]
 azure-core = { safe-floor = "1.38.0", used-by = ["azure-identity", "azure-keyvault-secrets"] }
 certifi = { safe-floor = "2026.10.18", used-by = ["azure-identity", "azure-keyvault-secrets", "detect-secrets"] }
