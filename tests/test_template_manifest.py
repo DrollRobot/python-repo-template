@@ -237,12 +237,12 @@ def test_real_template_links_use_the_repo_owner_and_name(real_template: Path) ->
         for name in re.findall(r"(?:github\.com/acme-org/|acme-org\.github\.io/)([\w.-]+)", text):
             linked.setdefault(rel, set()).add(name.removesuffix(".git"))
     expected = {
-        "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "mkdocs.yml", "docs/index.md",
+        "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "mkdocs.yml", "docs/development.md",
         ".github/ISSUE_TEMPLATE/config.yml",
     }  # fmt: skip
     assert {rel for rel, names in linked.items() if names == {"my-widget"}} >= expected
     assert {rel: names for rel, names in linked.items() if "my_widget" in names} == {}
-    for rel in ("CONTRIBUTING.md", "docs/index.md"):
+    for rel in ("CONTRIBUTING.md", "docs/development.md"):
         assert "github.com/acme-org/my-widget.git\ncd my-widget\n" in (project / rel).read_text()
     assert 'assignees: ["octo-dev"]' in (project / ".github/dependabot.yml").read_text()
     assert "[octo-dev](https://github.com/octo-dev)" in (project / "SECURITY.md").read_text()
