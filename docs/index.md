@@ -6,8 +6,11 @@ in sync with it: the template's later changes reach them through
 `template_sync.py update`.
 
 - [Getting started](getting-started.md): create a project from the template.
-- [Staying in sync](staying-in-sync.md): bring the template's later changes
-  into a project.
+- [Configuration](configuration.md): every value, feature and override in a
+  project's `.template.toml`.
+- [Usage](usage.md): the `new`, `check` and `update` commands, and bringing the
+  template's later changes into a project.
+- [Development](development.md): set up, test and contribute to the template.
 - [Config system](config-system.md): how a project's settings and secrets work.
 - [Private dependencies](private-dependencies.md): let CI and Dependabot read
   private git dependencies.

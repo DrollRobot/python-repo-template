@@ -16,7 +16,9 @@ theme:
 nav:
   - Home: index.md
   - Getting started: getting-started.md
-  - Staying in sync: staying-in-sync.md
+  - Configuration: configuration.md
+  - Usage: usage.md
+  - Development: development.md
   - Config system: config-system.md
   - Private dependencies: private-dependencies.md
   - Container job: container-job.md

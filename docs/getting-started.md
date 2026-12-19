@@ -70,7 +70,7 @@ The pre-commit hooks refuse a push until every finding in the commits being push
 Pull requests and Dependabot target `develop`; a release merges it into `main`.
 
 Then write some code. To bring in the template's later changes, see
-[Staying in sync](staying-in-sync.md).
+[Usage](usage.md).
 
 ## If you turned on github_pages
 
