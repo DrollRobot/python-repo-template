@@ -48,8 +48,8 @@ from it and keeps them in sync, as `template.toml` directs.
   belongs there.
 - Links to a project's repo take its repo owner and name, which may differ
   from its GitHub user and package name: write
-  `DrollRobot/python_repo_template`,
-  `DrollRobot.github.io/python_repo_template` or `cd python_repo_template`.
+  `DrollRobot/python-repo-template`,
+  `DrollRobot.github.io/python-repo-template` or `cd python-repo-template`.
   A bare `DrollRobot` is the project's GitHub user, never the repo owner.
 - `validate` fails on a token's literal outside the files that token lists in
   `files`, such as a bare `3.15` outside `.python-version`. Decide what the
