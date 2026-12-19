@@ -34,6 +34,9 @@ changes (see the [README](README.md)).
   Development docs pages, and its README links to the docs in place of
   repeating them. With `mkdocs` off, the README holds those four sections.
   Existing projects keep their README and docs.
+- The template's GitHub repo is renamed `python-repo-template`. Its docs site
+  is now at <https://drollrobot.github.io/python-repo-template/>. The old docs
+  address returns 404. GitHub redirects the old repo links.
 
 ### Fixed
 
