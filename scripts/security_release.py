@@ -54,6 +54,9 @@ _LINK_LINE = re.compile(r"^\[(?P<label>[^\]]+)\]: \S+")
 _SECTION_HEADING = re.compile(r"^## \[(?P<label>[^\]]+)\]")
 _UNRELEASED_HEADING = "## [Unreleased]"
 _RELEASE_TITLE = "Automated release: Dependabot Security update"
+# The entry for an update whose lockfile names no changed version a user gets, such as a
+# container image that changed only in its markers.
+_FALLBACK_LINE = "- Updates dependencies to apply a Dependabot security update."
 _TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
 _RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
 _VERSION_LINE = re.compile(r'^(?P<head>version\s*=\s*)"[^"]*"(?P<tail>.*)$', re.DOTALL)
@@ -376,17 +379,38 @@ def _update_line(change: PackageChange, ids: list[str]) -> str:
     return f"- {text}."
 
 
+def _requirement_line(old: str, new: str) -> str:
+    """Write the Security entry for a requirement whose locked version did not change.
+
+    Args:
+        old: The old requirement, or ``""`` when it was added.
+        new: The new requirement, or ``""`` when it was removed.
+
+    Returns:
+        The changelog line.
+    """
+    if old and new:
+        name = _requirement_name(new)
+        return f"- Updates the {name} requirement from `{old}` to `{new}`."
+    if new:
+        return f"- Adds the requirement `{new}`."
+    return f"- Removes the requirement `{old}`."
+
+
 def release_section(
     version: str,
     day: date,
     updates: Iterable[PackageChange],
     fixed: Iterable[Advisory],
+    requirements: Iterable[tuple[str, str]] = (),
 ) -> str:
     """Write the changelog section for a security release.
 
     The section has one Security entry per package the update changed. Each entry
     names the package's old and new version and the advisories the update fixes
-    in it.
+    in it. A changed requirement whose locked version stayed the same gets an
+    entry naming the old and new requirement. The section is never left empty,
+    so a release is never held back for want of an entry.
 
     Args:
         version: The new version.
@@ -394,17 +418,18 @@ def release_section(
         updates: The packages to list: each one the update changed that reaches
             the package's users, or that has a fixed advisory.
         fixed: The vulnerabilities the update fixes.
+        requirements: ``(old, new)`` for each changed ``[project]`` requirement
+            whose package is not in ``updates``, with ``""`` for an added or
+            removed requirement.
 
     Returns:
         The section, ending with a newline.
 
     Raises:
-        ValueError: If there is no package to list, or a fixed advisory's package
-            is not among ``updates``.
+        ValueError: If a fixed advisory's package is not among ``updates``.
     """
     changes = sorted(updates, key=lambda change: normalize_name(change.name))
-    if not changes:
-        raise ValueError("The update changes no package version that reaches users")
+    entries = sorted(requirements, key=lambda pair: _requirement_name(pair[0] or pair[1]))
     ids: dict[str, list[str]] = {normalize_name(change.name): [] for change in changes}
     for advisory in sorted(fixed, key=lambda advisory: advisory.id):
         found = ids.get(normalize_name(advisory.package))
@@ -416,6 +441,9 @@ def release_section(
         found.append(advisory.id)
     lines = [f"## [{version}] - {day.isoformat()} - {_RELEASE_TITLE}", "", "### Security", ""]
     lines += [_update_line(change, ids[normalize_name(change.name)]) for change in changes]
+    lines += [_requirement_line(old, new) for old, new in entries]
+    if not changes and not entries:
+        lines.append(_FALLBACK_LINE)
     lines.append("")
     return "\n".join(lines)
 
@@ -1503,7 +1531,7 @@ def _desired_files(
 
     Raises:
         ValueError: If a fixed vulnerability's package is not among the lockfile's
-            changes, or the update changes no package version that reaches users.
+            changes.
     """
     main_lock = (main_dir / "uv.lock").read_text(encoding="utf-8")
     head_lock = (pr_dir / "uv.lock").read_text(encoding="utf-8")
@@ -1512,6 +1540,7 @@ def _desired_files(
     head_changelog = (pr_dir / "CHANGELOG.md").read_text(encoding="utf-8")
     fixed = parse_audit(run_audit(main_dir)) - parse_audit(run_audit(pr_dir))
     listed = {normalize_name(advisory.package) for advisory in fixed}
+    changed: list[tuple[str, str, str]] = []
     if container:
         listed |= _image_names(main_dir) | _image_names(pr_dir)
     else:
@@ -1524,8 +1553,12 @@ def _desired_files(
         for change in lock_changes(main_lock, head_lock, skip=project)
         if normalize_name(change.name) in listed
     ]
+    in_lock = {normalize_name(change.name) for change in updates}
+    requirements = [
+        (old, new) for _, old, new in changed if _requirement_name(old or new) not in in_lock
+    ]
     day = _earlier_date(head_changelog, version) or today
-    section = release_section(version, day, updates, fixed)
+    section = release_section(version, day, updates, fixed, requirements)
     return {
         "pyproject.toml": set_project_version(head_pyproject, version),
         "uv.lock": set_lock_version(head_lock, project, version),

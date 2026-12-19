@@ -315,6 +315,17 @@ def test_prepare_library_releases_when_a_requirement_changes(repo: Repo) -> None
 
 
 @pytest.mark.integration
+def test_prepare_releases_a_requirement_change_whose_lock_did_not_change(repo: Repo) -> None:
+    repo.update_head(foo="1.0.0", req="foo>=1.0.0")
+    plan = run(repo)
+    assert (plan.action, plan.version) == ("commit_release", "1.2.4")
+    changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert (
+        "### Security\n\n- Updates the foo requirement from `foo>=1` to `foo>=1.0.0`.\n\n## [1.2.3]"
+    ) in changelog
+
+
+@pytest.mark.integration
 def test_prepare_library_no_release_for_a_lock_only_change(repo: Repo) -> None:
     repo.update_head()
     plan = run(repo)

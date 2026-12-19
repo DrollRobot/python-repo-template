@@ -436,9 +436,29 @@ def test_release_section_names_added_removed_and_unknown_fixes() -> None:
 
 
 @pytest.mark.unit
-def test_release_section_refuses_a_release_with_no_package() -> None:
-    with pytest.raises(ValueError, match="no package version"):
-        sr.release_section("1.2.4", date(2026, 12, 12), [], [])
+def test_release_section_names_a_requirement_whose_lock_did_not_change() -> None:
+    s = sr.release_section(
+        "1.2.4",
+        date(2026, 12, 12),
+        [FOO_UPDATE],
+        [],
+        [("Req_A>=1", "Req_A>=2"), ("", "new>=1"), ("old>=1", "")],
+    )
+    assert s.endswith(
+        "- Updates foo from 2.0 to 2.0.1.\n"
+        "- Adds the requirement `new>=1`.\n"
+        "- Removes the requirement `old>=1`.\n"
+        "- Updates the req-a requirement from `Req_A>=1` to `Req_A>=2`.\n"
+    )
+
+
+@pytest.mark.unit
+def test_release_section_with_nothing_to_list_still_has_an_entry() -> None:
+    s = sr.release_section("1.2.4", date(2026, 12, 12), [], [])
+    assert s == (
+        f"## [1.2.4] - 2026-12-12 - {TITLE}\n\n### Security\n\n"
+        "- Updates dependencies to apply a Dependabot security update.\n"
+    )
 
 
 @pytest.mark.unit

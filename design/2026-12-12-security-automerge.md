@@ -325,7 +325,10 @@ as `- Updates requests from 2.31.0 to 2.32.4 to fix PYSEC-2026-1872.`:
 - The packages listed are those with a fixed advisory, and the packages whose
   change makes the release: a changed `[project]` requirement, or with a
   container, a changed package in the image.
-- If no package is left to list, the release fails with an error.
+- A changed requirement whose locked version stayed the same gets an entry that
+  names the old and new requirement.
+- If nothing is left to list, the section holds one generic entry. A missing
+  changelog detail never holds back the release, so users still get the fix.
 
 It also updates the link references at the bottom of the file.
 
