@@ -331,6 +331,18 @@ def test_prepare_container_releases_when_an_image_package_changes(repo: Repo) ->
 
 
 @pytest.mark.integration
+def test_prepare_container_lists_the_changed_image_packages(repo: Repo) -> None:
+    repo.update_head(devtool="2.0.0")
+
+    def no_advisories(project_dir: Path) -> str:
+        return json.dumps({"schema": {"version": "preview"}, "vulnerabilities": []})
+
+    run(repo, container=True, audit=no_advisories)
+    changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "### Security\n\n- Updates foo from 1.0.0 to 2.0.1.\n\n## [1.2.3]" in changelog
+
+
+@pytest.mark.integration
 def test_prepare_container_no_release_for_a_dev_only_change(repo: Repo) -> None:
     repo.update_head(foo="1.0.0", devtool="2.0.0")
     plan = run(repo, container=True)
@@ -340,7 +352,7 @@ def test_prepare_container_no_release_for_a_dev_only_change(repo: Repo) -> None:
 
 @pytest.mark.integration
 def test_prepare_writes_the_desired_files(repo: Repo) -> None:
-    repo.update_head(req="foo>=2")
+    repo.update_head(req="foo>=2", devtool="2.0.0")
     run(repo)
     pyproject = (repo.out / "pyproject.toml").read_text(encoding="utf-8")
     assert 'version = "1.2.4"' in pyproject
@@ -349,9 +361,12 @@ def test_prepare_writes_the_desired_files(repo: Repo) -> None:
     assert lock["proj"] == "1.2.4"
     assert lock["foo"] == "2.0.1"
     changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [1.2.4] - 2026-12-12 - Security updates" in changelog
-    assert "- foo 2.0.1: fixes GHSA-aaaa-bbbb-cccc (bad thing)." in changelog
-    assert "- Requires foo>=2 (was foo>=1)." in changelog
+    assert (
+        "## [1.2.4] - 2026-12-12 - Automated release: Dependabot Security update\n\n"
+        "### Security\n\n"
+        "- Updates foo from 1.0.0 to 2.0.1 to fix GHSA-aaaa-bbbb-cccc.\n\n"
+        "## [1.2.3]"
+    ) in changelog
     assert "[Unreleased]: https://github.com/o/r/compare/v1.2.4...HEAD" in changelog
     plan = json.loads((repo.out / "plan.json").read_text(encoding="utf-8"))
     assert plan["action"] == "commit_release"
@@ -615,7 +630,7 @@ def test_prepare_lists_a_removed_package_as_removed(repo: Repo) -> None:
     )
     run(repo)
     changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "- foo removed: fixes GHSA-aaaa-bbbb-cccc (bad thing)." in changelog
+    assert "- Removes foo 1.0.0 to fix GHSA-aaaa-bbbb-cccc.\n" in changelog
 
 
 @pytest.mark.integration
@@ -1090,7 +1105,8 @@ class World:
         sh(self.seed, "switch", "-q", "main")
 
     def release_main(self, **files: str) -> str:
-        section = sr.release_section("1.2.4", date(2026, 12, 12), [], [], {})
+        update = sr.PackageChange("foo", "1.0.0", "2.0.1")
+        section = sr.release_section("1.2.4", date(2026, 12, 12), [update], [])
         changelog = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", REPO_NAME)
         commit(self.seed, "Release v1.2.4", CHANGELOG_md=changelog, **files)
         sh(self.seed, "push", "-q", "origin", "main")
@@ -1674,7 +1690,7 @@ def _assert_released_again(world: TwoPulls, gh: GitHubOverGit) -> None:
     changelog = (world.root / "out" / "CHANGELOG.md").read_text(encoding="utf-8")
     assert (
         changelog.index("## [1.2.5]")
-        < changelog.index("- Requires bar>=2")
+        < changelog.index("- Updates bar from 1.0.0 to 2.0.1.")
         < (changelog.index("## [1.2.4]"))
     )
     world.commit_release(8, "1.2.5")
@@ -1721,7 +1737,9 @@ def test_an_undo_that_conflicts_needs_the_maintainer(tmp_path: Path) -> None:
     world = _two_releases_then_the_first_merges(tmp_path)
     # A later commit on the branch changes the lines the release commit wrote.
     changelog = (world.dirs[8] / "CHANGELOG.md").read_text(encoding="utf-8")
-    commit(world.dirs[8], "Bump bar again", CHANGELOG_md=changelog.replace("bar>=2", "bar>=3"))
+    commit(
+        world.dirs[8], "Bump bar again", CHANGELOG_md=changelog.replace("to 2.0.1.", "to 2.0.2.")
+    )
     plan = world.prepare(8)
     gh = GitHubOverGit(world, 8)
     gh.routes[f"GET /repos/{REPO_NAME}/issues/8/comments"] = []

@@ -314,13 +314,18 @@ scripts.
 ### Changelog
 
 On `main`, `[Unreleased]` is always empty. The release adds a section below it:
-`## [X.Y.Z] - <date> - Security updates`, following the changelog rules in
-AGENTS.RELEASING.md:
+`## [X.Y.Z] - <date> - Automated release: Dependabot Security update`, following the
+changelog rules in AGENTS.RELEASING.md. It holds one Security entry per package, such
+as `- Updates requests from 2.31.0 to 2.32.4 to fix PYSEC-2026-1872.`:
 
-- A Security entry for each known vulnerability the update fixes, found by
-  running `uv audit` on the old and the new lockfile.
-- A Changed entry for each changed requirement in `[project]` dependencies.
-- If neither applies: "No user-facing changes."
+- The versions come from `uv.lock` on `main` and on the pull request.
+- The ids are the advisories the update fixes in that package, found by running
+  `uv audit` on the old and the new lockfile. When `uv audit` knows none, the entry
+  ends at the versions.
+- The packages listed are those with a fixed advisory, and the packages whose
+  change makes the release: a changed `[project]` requirement, or with a
+  container, a changed package in the image.
+- If no package is left to list, the release fails with an error.
 
 It also updates the link references at the bottom of the file.
 

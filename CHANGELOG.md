@@ -18,6 +18,12 @@ changes (see the [README](README.md)).
   command it runs. Answering `n` stops it. `-y` answers every `y/n` prompt, and
   `new_release.py -y` passes `-y` on. For each GitHub page it prints the
   address and asks `[o]pen in browser / [d]one`, even with `-y`.
+- An automatic security release is titled "Automated release: Dependabot
+  Security update". Its changelog section has one Security entry per updated
+  package, with the old and new version and the advisories it fixes, such as
+  "Updates requests from 2.31.0 to 2.32.4 to fix PYSEC-2026-1872." It no longer
+  writes a separate Changed list, or "No user-facing changes." in a container
+  project.
 
 ### Fixed
 

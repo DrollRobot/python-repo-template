@@ -388,60 +388,71 @@ ADVISORIES = [
 ]
 
 
-@pytest.mark.unit
-def test_release_section_says_removed_for_a_package_the_update_dropped() -> None:
-    s = sr.release_section("1.2.4", date(2026, 12, 12), [ADVISORIES[0]], [], {"foo": ""})
-    assert "- foo removed: fixes GHSA-aaaa-bbbb-cccc (bad thing)." in s
+TITLE = "Automated release: Dependabot Security update"
+FOO_UPDATE = sr.PackageChange("foo", "2.0", "2.0.1")
 
 
 @pytest.mark.unit
-def test_release_section_security_and_changed() -> None:
+def test_release_section_writes_one_security_entry_per_package() -> None:
     s = sr.release_section(
         "1.2.4",
         date(2026, 12, 12),
+        [FOO_UPDATE, sr.PackageChange("bar", "0.1", "0.2")],
         ADVISORIES,
-        [("", "foo>=2.0", "foo>=2.0.1")],
-        {"foo": "2.0.1", "bar": "0.2"},
     )
-    assert s.splitlines()[0] == "## [1.2.4] - 2026-12-12 - Security updates"
-    assert "### Security" in s
-    assert "- foo 2.0.1: fixes GHSA-aaaa-bbbb-cccc (bad thing)." in s
-    assert s.index("- bar 0.2:") < s.index("- foo 2.0.1:")
-    assert "### Changed" in s
-    assert "- Requires foo>=2.0.1 (was foo>=2.0)." in s
+    assert s == (
+        f"## [1.2.4] - 2026-12-12 - {TITLE}\n\n### Security\n\n"
+        "- Updates bar from 0.1 to 0.2 to fix PYSEC-2026-1.\n"
+        "- Updates foo from 2.0 to 2.0.1 to fix GHSA-aaaa-bbbb-cccc.\n"
+    )
 
 
 @pytest.mark.unit
-def test_release_section_renders_added_removed_and_extra_requirements() -> None:
+def test_release_section_joins_the_ids_of_one_package() -> None:
+    fixed = [
+        sr.Advisory("PYSEC-2", "Foo", "s"),
+        sr.Advisory("GHSA-aaaa", "foo", "s"),
+        sr.Advisory("PYSEC-1", "foo", "s"),
+    ]
+    s = sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], fixed)
+    assert "- Updates foo from 2.0 to 2.0.1 to fix GHSA-aaaa, PYSEC-1 and PYSEC-2.\n" in s
+
+
+@pytest.mark.unit
+def test_release_section_names_added_removed_and_unknown_fixes() -> None:
     s = sr.release_section(
         "1.2.4",
         date(2026, 12, 12),
-        [],
         [
-            ("", "", "new>=1"),
-            ("", "old>=1", ""),
-            ("extra:x", "foo>=1", "foo>=2"),
+            sr.PackageChange("new", None, "1.0"),
+            sr.PackageChange("old", "1.0", None),
+            sr.PackageChange("plain", "1.0", "1.1"),
         ],
-        {},
+        [sr.Advisory("CVE-2026-1", "old", "s")],
     )
-    assert "### Security" not in s
-    assert "- Requires new>=1.\n" in s
-    assert "- No longer requires old>=1.\n" in s
-    assert "- Requires foo>=2 with the `x` extra (was foo>=1).\n" in s
+    assert "- Adds new 1.0.\n" in s
+    assert "- Removes old 1.0 to fix CVE-2026-1.\n" in s
+    assert "- Updates plain from 1.0 to 1.1.\n" in s
 
 
 @pytest.mark.unit
-def test_release_section_with_nothing_says_no_user_facing_changes() -> None:
-    s = sr.release_section("1.2.4", date(2026, 12, 12), [], [], {})
-    assert s == "## [1.2.4] - 2026-12-12 - Security updates\n\nNo user-facing changes.\n"
+def test_release_section_refuses_a_release_with_no_package() -> None:
+    with pytest.raises(ValueError, match="no package version"):
+        sr.release_section("1.2.4", date(2026, 12, 12), [], [])
+
+
+@pytest.mark.unit
+def test_release_section_refuses_a_fix_without_a_version_change() -> None:
+    with pytest.raises(ValueError, match="bar"):
+        sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], ADVISORIES)
 
 
 @pytest.mark.unit
 def test_add_release_goes_below_an_empty_unreleased_and_updates_links() -> None:
-    section = sr.release_section("1.2.4", date(2026, 12, 12), [], [], {})
+    section = sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], [])
     out = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", "o/r")
-    assert "## [Unreleased]\n\n## [1.2.4] - 2026-12-12 - Security updates\n\nNo user-facing" in out
-    assert "No user-facing changes.\n\n## [1.2.3] - 2026-11-01 - Older" in out
+    assert f"## [Unreleased]\n\n## [1.2.4] - 2026-12-12 - {TITLE}\n\n### Security" in out
+    assert "- Updates foo from 2.0 to 2.0.1.\n\n## [1.2.3] - 2026-11-01 - Older" in out
     assert "[Unreleased]: https://github.com/o/r/compare/v1.2.4...HEAD\n" in out
     assert (
         "[1.2.4]: https://github.com/o/r/compare/v1.2.3...v1.2.4\n"
@@ -457,9 +468,7 @@ def test_add_release_replaces_a_first_release_unreleased_link() -> None:
         "[Unreleased]: https://github.com/o/r/commits/HEAD\n"
         "[1.0.0]: https://github.com/o/r/releases/tag/v1.0.0\n"
     )
-    out = sr.add_release(
-        text, "## [1.0.1] - 2026-12-12 - Security updates\n", "1.0.1", "1.0.0", "o/r"
-    )
+    out = sr.add_release(text, f"## [1.0.1] - 2026-12-12 - {TITLE}\n", "1.0.1", "1.0.0", "o/r")
     assert "[Unreleased]: https://github.com/o/r/compare/v1.0.1...HEAD\n" in out
     assert "[1.0.1]: https://github.com/o/r/compare/v1.0.0...v1.0.1\n" in out
     assert "commits/HEAD" not in out
@@ -473,7 +482,7 @@ def test_add_release_refuses_a_non_empty_unreleased() -> None:
 
 
 def _released_main() -> str:
-    section = sr.release_section("1.2.4", date(2026, 12, 12), [], [], {})
+    section = sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], [])
     return str(sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", "o/r"))
 
 

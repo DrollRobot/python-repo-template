@@ -53,8 +53,7 @@ _AUDIT_SCHEMA_VERSION = "preview"
 _LINK_LINE = re.compile(r"^\[(?P<label>[^\]]+)\]: \S+")
 _SECTION_HEADING = re.compile(r"^## \[(?P<label>[^\]]+)\]")
 _UNRELEASED_HEADING = "## [Unreleased]"
-_NO_CHANGES_LINE = "No user-facing changes."
-_RELEASE_TITLE = "Security updates"
+_RELEASE_TITLE = "Automated release: Dependabot Security update"
 _TAG = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)")
 _RELEASE_NUMBERS = re.compile(r"^\d+(?:\.\d+)*")
 _VERSION_LINE = re.compile(r'^(?P<head>version\s*=\s*)"[^"]*"(?P<tail>.*)$', re.DOTALL)
@@ -342,66 +341,82 @@ def parse_audit(output: str) -> set[Advisory]:
     return advisories
 
 
-def _changed_line(group: str, old: str, new: str) -> str:
-    """Write one Changed entry for a requirement.
+def _join_ids(ids: list[str]) -> str:
+    """Join advisory ids into a list for a sentence.
 
     Args:
-        group: ``""`` for the main dependencies, or ``"extra:<name>"``.
-        old: The old requirement, or ``""`` when it was added.
-        new: The new requirement, or ``""`` when it was removed.
+        ids: One or more ids.
+
+    Returns:
+        ``A``, ``A and B``, or ``A, B and C``.
+    """
+    if len(ids) == 1:
+        return ids[0]
+    return f"{', '.join(ids[:-1])} and {ids[-1]}"
+
+
+def _update_line(change: PackageChange, ids: list[str]) -> str:
+    """Write the Security entry for one package the update changed.
+
+    Args:
+        change: The package and its versions before and after the update.
+        ids: The advisories the update fixes in this package, sorted.
 
     Returns:
         The changelog line.
     """
-    suffix = ""
-    if group.startswith(_EXTRA_PREFIX):
-        suffix = f" with the `{group[len(_EXTRA_PREFIX) :]}` extra"
-    if old and new:
-        return f"- Requires {new}{suffix} (was {old})."
-    if new:
-        return f"- Requires {new}{suffix}."
-    return f"- No longer requires {old}{suffix}."
+    if change.old and change.new:
+        text = f"Updates {change.name} from {change.old} to {change.new}"
+    elif change.new:
+        text = f"Adds {change.name} {change.new}"
+    else:
+        text = f"Removes {change.name} {change.old}"
+    if ids:
+        text += f" to fix {_join_ids(ids)}"
+    return f"- {text}."
 
 
 def release_section(
     version: str,
     day: date,
+    updates: Iterable[PackageChange],
     fixed: Iterable[Advisory],
-    changed: Iterable[tuple[str, str, str]],
-    new_versions: Mapping[str, str],
 ) -> str:
     """Write the changelog section for a security release.
+
+    The section has one Security entry per package the update changed. Each entry
+    names the package's old and new version and the advisories the update fixes
+    in it.
 
     Args:
         version: The new version.
         day: The release date.
+        updates: The packages to list: each one the update changed that reaches
+            the package's users, or that has a fixed advisory.
         fixed: The vulnerabilities the update fixes.
-        changed: Changed requirements, as ``(group, old, new)``. ``old`` or
-            ``new`` is ``""`` for an added or removed requirement.
-        new_versions: Package -> the version it has after the update, or ``""``
-            when the update removed it.
 
     Returns:
         The section, ending with a newline.
+
+    Raises:
+        ValueError: If there is no package to list, or a fixed advisory's package
+            is not among ``updates``.
     """
-    lines = [f"## [{version}] - {day.isoformat()} - {_RELEASE_TITLE}", ""]
-    advisories = sorted(fixed, key=lambda advisory: (advisory.package, advisory.id))
-    changes = list(changed)
-    if advisories:
-        lines += ["### Security", ""]
-        lines += [
-            f"- {a.package} {new_versions[a.package]}: fixes {a.id} ({a.summary})."
-            if new_versions[a.package]
-            else f"- {a.package} removed: fixes {a.id} ({a.summary})."
-            for a in advisories
-        ]
-        lines.append("")
-    if changes:
-        lines += ["### Changed", ""]
-        lines += [_changed_line(group, old, new) for group, old, new in changes]
-        lines.append("")
-    if not advisories and not changes:
-        lines += [_NO_CHANGES_LINE, ""]
+    changes = sorted(updates, key=lambda change: normalize_name(change.name))
+    if not changes:
+        raise ValueError("The update changes no package version that reaches users")
+    ids: dict[str, list[str]] = {normalize_name(change.name): [] for change in changes}
+    for advisory in sorted(fixed, key=lambda advisory: advisory.id):
+        found = ids.get(normalize_name(advisory.package))
+        if found is None:
+            raise ValueError(
+                f"{advisory.id} is fixed in {advisory.package}, but the lockfile shows no "
+                "change for it"
+            )
+        found.append(advisory.id)
+    lines = [f"## [{version}] - {day.isoformat()} - {_RELEASE_TITLE}", "", "### Security", ""]
+    lines += [_update_line(change, ids[normalize_name(change.name)]) for change in changes]
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -1353,6 +1368,25 @@ def _image_packages(project_dir: Path) -> str:
     return proc.stdout
 
 
+def _image_names(project_dir: Path) -> set[str]:
+    """List the names of the packages a container image built from a checkout would install.
+
+    Args:
+        project_dir: A checkout holding ``uv.lock``.
+
+    Returns:
+        The package names, normalized.
+
+    Raises:
+        RuntimeError: If ``uv export`` fails.
+    """
+    return {
+        _requirement_name(line)
+        for line in _image_packages(project_dir).splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+
+
 def _requirement_name(requirement: str) -> str:
     """Read the package name that starts a requirement.
 
@@ -1429,7 +1463,9 @@ def _earlier_date(changelog: str, version: str) -> date | None:
     Returns:
         The section's date, or None when there is no such section.
     """
-    pattern = rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}}) - {_RELEASE_TITLE}$"
+    pattern = (
+        rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}}) - {re.escape(_RELEASE_TITLE)}$"
+    )
     match = re.search(pattern, changelog, re.MULTILINE)
     return date.fromisoformat(match.group(1)) if match else None
 
@@ -1444,6 +1480,7 @@ def _desired_files(
     repo: str,
     today: date,
     run_audit: Callable[[Path], str],
+    container: bool,
 ) -> dict[str, str]:
     """Build the three files the release commit must hold.
 
@@ -1457,13 +1494,16 @@ def _desired_files(
         today: The date to use, unless the head's changelog already has this
             version's section.
         run_audit: Runs ``uv audit`` in a directory and returns its output.
+        container: Whether the project ships a container image. The changelog
+            then lists the changed packages in the image, in place of the
+            packages whose ``[project]`` requirement changed.
 
     Returns:
         File name -> contents, for each of ``RELEASE_FILES``.
 
     Raises:
         ValueError: If a fixed vulnerability's package is not among the lockfile's
-            changes. A package the update removed is listed as removed.
+            changes, or the update changes no package version that reaches users.
     """
     main_lock = (main_dir / "uv.lock").read_text(encoding="utf-8")
     head_lock = (pr_dir / "uv.lock").read_text(encoding="utf-8")
@@ -1471,24 +1511,21 @@ def _desired_files(
     main_changelog = (main_dir / "CHANGELOG.md").read_text(encoding="utf-8")
     head_changelog = (pr_dir / "CHANGELOG.md").read_text(encoding="utf-8")
     fixed = parse_audit(run_audit(main_dir)) - parse_audit(run_audit(pr_dir))
-    versions = {
-        normalize_name(change.name): change.new or ""
+    listed = {normalize_name(advisory.package) for advisory in fixed}
+    if container:
+        listed |= _image_names(main_dir) | _image_names(pr_dir)
+    else:
+        changed = changed_requirements(
+            (main_dir / "pyproject.toml").read_text(encoding="utf-8"), head_pyproject
+        )
+        listed |= {_requirement_name(old or new) for _, old, new in changed}
+    updates = [
+        change
         for change in lock_changes(main_lock, head_lock, skip=project)
-    }
-    new_versions: dict[str, str] = {}
-    for advisory in fixed:
-        found = versions.get(normalize_name(advisory.package))
-        if found is None:
-            raise ValueError(
-                f"{advisory.id} is fixed in {advisory.package}, but the lockfile shows no "
-                "change for it"
-            )
-        new_versions[advisory.package] = found
-    changed = changed_requirements(
-        (main_dir / "pyproject.toml").read_text(encoding="utf-8"), head_pyproject
-    )
+        if normalize_name(change.name) in listed
+    ]
     day = _earlier_date(head_changelog, version) or today
-    section = release_section(version, day, fixed, changed, new_versions)
+    section = release_section(version, day, updates, fixed)
     return {
         "pyproject.toml": set_project_version(head_pyproject, version),
         "uv.lock": set_lock_version(head_lock, project, version),
@@ -1683,6 +1720,7 @@ def _decide(
         repo=repo,
         today=today,
         run_audit=run_audit,
+        container=container,
     )
     if all((pr_dir / name).read_bytes() == files[name].encode("utf-8") for name in RELEASE_FILES):
         return plan("merge", "the release commit is in", version)
