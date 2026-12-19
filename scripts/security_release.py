@@ -104,12 +104,10 @@ class Advisory:
     Attributes:
         id: The advisory id shown to people, such as a GHSA id.
         package: Name of the affected package.
-        summary: One-line description of the problem.
     """
 
     id: str
     package: str
-    summary: str
 
 
 def lock_version_sets(lock_text: str) -> dict[str, frozenset[str]]:
@@ -338,7 +336,6 @@ def parse_audit(output: str) -> set[Advisory]:
             Advisory(
                 id=item.get("display_id") or item["id"],
                 package=item["dependency"]["name"],
-                summary=item["summary"],
             )
         )
     return advisories

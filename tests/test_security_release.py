@@ -366,8 +366,8 @@ def test_next_patch_rejects(tag: str) -> None:
 @pytest.mark.unit
 def test_parse_audit_reads_each_advisory() -> None:
     assert sr.parse_audit(AUDIT_JSON) == {
-        sr.Advisory("GHSA-aaaa-bbbb-cccc", "foo", "bad thing"),
-        sr.Advisory("PYSEC-2026-1", "bar", "worse thing"),
+        sr.Advisory("GHSA-aaaa-bbbb-cccc", "foo"),
+        sr.Advisory("PYSEC-2026-1", "bar"),
     }
 
 
@@ -383,8 +383,8 @@ def test_parse_audit_rejects_another_schema_version() -> None:
 
 
 ADVISORIES = [
-    sr.Advisory("GHSA-aaaa-bbbb-cccc", "foo", "bad thing"),
-    sr.Advisory("PYSEC-2026-1", "bar", "worse thing"),
+    sr.Advisory("GHSA-aaaa-bbbb-cccc", "foo"),
+    sr.Advisory("PYSEC-2026-1", "bar"),
 ]
 
 
@@ -410,9 +410,9 @@ def test_release_section_writes_one_security_entry_per_package() -> None:
 @pytest.mark.unit
 def test_release_section_joins_the_ids_of_one_package() -> None:
     fixed = [
-        sr.Advisory("PYSEC-2", "Foo", "s"),
-        sr.Advisory("GHSA-aaaa", "foo", "s"),
-        sr.Advisory("PYSEC-1", "foo", "s"),
+        sr.Advisory("PYSEC-2", "Foo"),
+        sr.Advisory("GHSA-aaaa", "foo"),
+        sr.Advisory("PYSEC-1", "foo"),
     ]
     s = sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], fixed)
     assert "- Updates foo from 2.0 to 2.0.1 to fix GHSA-aaaa, PYSEC-1 and PYSEC-2.\n" in s
@@ -428,7 +428,7 @@ def test_release_section_names_added_removed_and_unknown_fixes() -> None:
             sr.PackageChange("old", "1.0", None),
             sr.PackageChange("plain", "1.0", "1.1"),
         ],
-        [sr.Advisory("CVE-2026-1", "old", "s")],
+        [sr.Advisory("CVE-2026-1", "old")],
     )
     assert "- Adds new 1.0.\n" in s
     assert "- Removes old 1.0 to fix CVE-2026-1.\n" in s
