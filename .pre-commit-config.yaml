@@ -32,9 +32,9 @@
 #                        Requires a baseline file; create it once with:
 #                          uv run detect-secrets scan > .secrets.baseline
 #   no-inline-secret-suppressions
-#                     -- fails the commit if any file in the repo contains an
-#                        inline detect-secrets suppression pragma (runs the
-#                        enforcement test against the whole working tree)
+#                     -- fails the commit if a staged file contains an inline
+#                        detect-secrets suppression pragma (CI and pytest run
+#                        the same test against the whole repo)
 #   ascii-only        -- (ascii_only feature) fails the commit if a repo file
 #                        holds a non-ASCII character
 #   template-validate -- (this template repo only) runs
@@ -172,10 +172,8 @@ repos:
     hooks:
       - id: no-inline-secret-suppressions
         name: no inline secret suppressions
-        entry: uv run pytest tests/test_no_inline_suppressions_for_secrets.py --no-cov -q -n 0
+        entry: uv run python tests/test_no_inline_suppressions_for_secrets.py
         language: system
-        pass_filenames: false
-        always_run: true
 
   # <template-only feature="ascii_only">
   # Block non-ASCII characters at commit time

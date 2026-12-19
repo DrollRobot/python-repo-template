@@ -14,6 +14,11 @@ recorded and reviewable.
 Escape hatch: :data:`EXEMPT_PATHS`, a whole-file list kept in this source
 rather than an inline marker, so granting one shows up in a diff and gets
 reviewed. Prose that must quote a pragma verbatim is the expected use.
+
+Run as a script, the module scans only the files named on the command line.
+The ``no-inline-secret-suppressions`` pre-commit hook runs it that way, so a
+commit is checked against the files it changes. Run under pytest, the gate
+scans the whole repo, as CI does.
 """
 
 from __future__ import annotations
@@ -21,6 +26,8 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -139,11 +146,19 @@ def _scan_text(text: str) -> list[tuple[int, str, str]]:
     return found
 
 
+def _display_path(root: Path, path: Path) -> str:
+    """Return path relative to root in POSIX form, or path as given when outside root."""
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
 def _scan_paths(root: Path, paths: list[Path], exempt: frozenset[str]) -> list[Hit]:
     """Scan every readable file in paths, skipping the exempt ones."""
     hits: list[Hit] = []
     for path in paths:
-        relative = path.relative_to(root).as_posix()
+        relative = _display_path(root, path)
         if relative in exempt or not path.is_file():
             continue
         text = _read_text(path)
@@ -154,6 +169,40 @@ def _scan_paths(root: Path, paths: list[Path], exempt: frozenset[str]) -> list[H
             for number, label, line in _scan_text(text)
         )
     return hits
+
+
+def _format_hits(hits: list[Hit]) -> str:
+    """Return one indented ``path:line: label: text`` line per hit."""
+    return "\n".join(f"  {h.path}:{h.line_number}: {h.label}: {h.text}" for h in hits)
+
+
+def main(argv: Sequence[str] | None = None, root: Path = _ROOT) -> int:
+    """Scan the files named in argv and report each suppression found.
+
+    The pre-commit hook calls this with the staged files. pre-commit stashes
+    unstaged changes before it runs a hook, so the files on disk hold the
+    staged content.
+
+    Args:
+        argv: File paths, relative to the current directory or absolute.
+            Defaults to ``sys.argv[1:]``.
+        root: Project root. Paths under it are reported, and matched against
+            :data:`EXEMPT_PATHS`, relative to it.
+
+    Returns:
+        0 when no file holds a suppression, 1 when one does.
+    """
+    names = sys.argv[1:] if argv is None else list(argv)
+    paths = [Path.cwd() / name for name in names]
+    hits = _scan_paths(root, paths, EXEMPT_PATHS)
+    if not hits:
+        return 0
+    print(
+        f"{len(hits)} secret-scanner suppression(s) found "
+        f"in the {len(paths)} file(s) being committed:\n{_format_hits(hits)}\n\n{_GUIDANCE}",
+        file=sys.stderr,
+    )
+    return 1
 
 
 # Split so this source file never contains an intact suppression comment.
@@ -185,10 +234,9 @@ def test_no_inline_suppressions_for_secrets() -> None:
 
     hits = _scan_paths(_ROOT, paths, EXEMPT_PATHS)
     if hits:
-        listing = "\n".join(f"  {h.path}:{h.line_number}: {h.label}: {h.text}" for h in hits)
         pytest.fail(
             f"{len(hits)} secret-scanner suppression(s) found "
-            f"in the {len(paths)} file(s) git would commit:\n{listing}\n\n{_GUIDANCE}",
+            f"in the {len(paths)} file(s) git would commit:\n{_format_hits(hits)}\n\n{_GUIDANCE}",
             pytrace=False,
         )
 
@@ -307,3 +355,61 @@ def test_gate_fails_loudly_when_git_is_unavailable(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(pytest.fail.Exception, match="no fallback file list"):
         test_no_inline_suppressions_for_secrets()
+
+
+# ---------------------------------------------------------------------------
+# Script mode (the pre-commit hook)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_main_scans_only_the_named_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "flagged.py").write_text(f"TOKEN = 'x'  {PRAGMA}\n", encoding="utf-8")
+    (tmp_path / "clean.py").write_text("TOKEN = 'x'\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["clean.py"], root=tmp_path) == 0
+    assert main(["clean.py", "flagged.py"], root=tmp_path) == 1
+    assert "flagged.py:1: detect-secrets allowlist pragma" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_main_honours_exempt_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "AGENTS.md").write_text(f"never write {PRAGMA}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["AGENTS.md"], root=tmp_path) == 0
+
+
+@pytest.mark.unit
+def test_main_passes_with_no_files() -> None:
+    assert main([]) == 0
+
+
+@pytest.mark.integration
+def test_script_fails_on_a_named_file_with_a_suppression(tmp_path: Path) -> None:
+    # Runs the module the way the pre-commit hook does, so the __main__ entry
+    # point and its exit code are covered.
+    flagged = tmp_path / "flagged.py"
+    flagged.write_text(f"TOKEN = 'x'  {PRAGMA}\n", encoding="utf-8")
+    clean = tmp_path / "clean.py"
+    clean.write_text("TOKEN = 'x'\n", encoding="utf-8")
+
+    def run(*names: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603  (interpreter path from sys.executable)
+            [sys.executable, str(_THIS_FILE), *map(str, names)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert run(clean).returncode == 0
+    result = run(clean, flagged)
+    assert result.returncode == 1
+    assert "flagged.py:1:" in result.stderr
+
+
+if __name__ == "__main__":
+    sys.exit(main())
