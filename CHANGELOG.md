@@ -30,6 +30,10 @@ changes (see the [README](README.md)).
   commit adds, and the test suite and CI no longer scan the whole repository.
   To keep an existing project's suppressions banned everywhere, set
   `allow = []`.
+- A new project with `mkdocs` on gets Getting started, Configuration, Usage and
+  Development docs pages, and its README links to the docs in place of
+  repeating them. With `mkdocs` off, the README holds those four sections.
+  Existing projects keep their README and docs.
 
 ### Fixed
 

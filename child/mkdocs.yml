@@ -12,9 +12,13 @@ theme:
     - content.code.copy       # copy button on code blocks
     - search.highlight
 
-# FIXME: update nav to match your actual docs pages
+# FIXME: add each docs page you write to the nav
 nav:
   - Home: index.md
+  - Getting started: getting-started.md
+  - Configuration: configuration.md
+  - Usage: usage.md
+  - Development: development.md
   - Reference: reference/python_repo_template.md
 
 markdown_extensions:
