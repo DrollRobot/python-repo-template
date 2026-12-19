@@ -79,8 +79,8 @@ def test_signed_out_reads_a_public_repository_and_refuses_a_private_one(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    git = shutil.which("git")
-    monkeypatch.setattr(ci.shutil, "which", lambda name: git if name == "git" else None)
+    real_which = shutil.which
+    monkeypatch.setattr(ci.shutil, "which", lambda name: None if name == "gh" else real_which(name))
 
     code = ci.main(["--sha", pushed])
 
