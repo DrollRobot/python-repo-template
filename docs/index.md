@@ -1,9 +1,10 @@
 # python-repo-template
 
-A baseline for new Python projects, with the most commonly used tools and
-community best practices set up and wired together. Projects made from it stay
-in sync with it: the template's later changes reach them through
-`template_sync.py update`.
+My goal with this project is to create a baseline for new python projects with the
+most commonly used tools and community best practices.
+
+It's mostly for personal use. But maybe others will have suggestions? Or find it
+useful themselves?
 
 - [Getting started](getting-started.md): create a project from the template.
 - [Configuration](configuration.md): every value, feature and override in a
