@@ -2153,10 +2153,10 @@ def decide(
             r.status, r.error, r.content = "drift", True, theirs
             r.note = "missing; update restores it"
         else:
-            r.status = "local"
-            r.note = "deleted locally" + (
-                " (changed in the template since)" if theirs != base else ""
-            )
+            # The pin does not show whether the project ever got the file: a
+            # feature may have been off then. So a deletion needs an override.
+            r.status, r.change, r.content = "restore", True, theirs
+            r.note = 'missing; update restores it ("ignore" in [overrides] keeps it deleted)'
         return r
 
     if mine == theirs:
@@ -2238,8 +2238,9 @@ def child_file_set(
 
     The pin path is where the file was in the template at the pin, the base of a
     3-way merge, or ``None`` for a file added since. A file that was in the
-    template at the pin but did not ship to the child then also has ``None``, so
-    that ``update`` writes it as new and does not take it for a local deletion.
+    template at the pin but did not ship to the child then also has ``None``: a
+    managed one is then new and not drift, a seed one is offered, and the
+    child's own copy is not merged against text it never had.
     It did not ship if the manifest at the pin excluded it or gave it to a feature
     the child has off. A feature retired since has no recorded choice: the file
     shipped if the child has it. Paths that exist only at the

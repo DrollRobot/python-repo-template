@@ -674,7 +674,10 @@ def test_decide_merge() -> None:
     assert _decide("merge", b"1\n", b"2\n", b"1\n").status == "update"
     assert _decide("merge", b"1\n", b"2\n", b"2\n").status == "ok"  # child already took it
     assert _decide("merge", b"1\n", None, b"9\n").status == "removed-upstream"
-    assert _decide("merge", b"1\n", b"2\n", None).status == "local"
+    for theirs in (b"1\n", b"2\n"):  # unchanged and changed since the pin
+        r = _decide("merge", b"1\n", theirs, None)
+        assert (r.status, r.change, r.error, r.content) == ("restore", True, False, theirs)
+        assert '"ignore"' in r.note
     assert _decide("merge", None, b"2\n", b"9\n").status == "local"
     base = b"a\n\nb\n\nc\n"
     r = _decide("merge", base, b"a\n\nb\n\nC\n", b"A\n\nb\n\nc\n")
@@ -1581,6 +1584,45 @@ def test_managed_drift_is_restored(synced: Fixture) -> None:
     code, _out, err = synced.update()
     assert code == 0, err
     assert synced.read(".gitignore") == "out/\n"
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_update_writes_the_merge_files_of_a_feature_turned_on(fx: Fixture) -> None:
+    code, _out, err = fx.new("--feature", "docs_extra=false")
+    assert code == 0, err
+    fx.child_commit("initial")
+    cfg = fx.read(".template.toml").replace("docs_extra = false", "docs_extra = true")
+    fx.edit_child(".template.toml", cfg)
+    _code, out, _err = fx.check()
+    assert statuses(out)["docs/extra.md"] == "restore"
+    code, _out, err = fx.update()
+    assert code == 0, err
+    assert fx.read("docs/extra.md") == "extra\n"
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+def test_update_restores_a_missing_merge_file(synced: Fixture) -> None:
+    # A project whose pin moved past a file it never got looks like this too.
+    (synced.child / "NOTES.md").unlink()
+    synced.child_commit("no notes")
+    assert synced.check("--strict")[0] == 1
+    code, _out, err = synced.update()
+    assert code == 0, err
+    assert synced.read("NOTES.md") == FILES["NOTES.md"]
+
+
+@pytest.mark.integration
+def test_override_keeps_a_merge_file_deleted(synced: Fixture) -> None:
+    (synced.child / "NOTES.md").unlink()
+    synced.edit_child(".template.toml", synced.read(".template.toml") + '"NOTES.md" = "ignore"\n')
+    code, out, err = synced.check("--strict")
+    assert code == 0, err
+    assert statuses(out)["NOTES.md"] == "ignored"
+    code, _out, err = synced.update()
+    assert code == 0, err
+    assert not synced.exists("NOTES.md")
 
 
 @pytest.mark.integration

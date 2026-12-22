@@ -80,7 +80,8 @@ uv run scripts/template_sync.py update ../my-widget
 - **Merge** files are edited by both the template and the project, such as `pyproject.toml`,
   `AGENTS.md` and `.gitignore`. `update` merges the template's changes into the project copy.
   When both sides changed the same lines, it writes conflict markers into the file, as git
-  does.
+  does. `update` also restores a merge file that the project does not have. To keep one
+  deleted, set it to `ignore` under [`[overrides]`](configuration.md#overrides).
 - **Seed** files, such as `README.md` and `src/<package>/main.py`, are written once, by `new`.
   The project owns them after that. `update --seed` writes the seed files the template added
   since the pinned template commit.

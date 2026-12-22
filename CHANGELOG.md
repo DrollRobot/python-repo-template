@@ -66,6 +66,12 @@ changes (see the [README](README.md)).
 - `AGENTS.WORKTREE.md`, the agent instructions for worktrees. `update` deletes a
   project's copy, unless the project edited it.
 
+### Changed
+
+- `update` restores missing merge files, such as those of a newly enabled
+  feature or `CONTRIBUTING.md`. To keep one deleted, set
+  `"<path>" = "ignore"` under `[overrides]` in `.template.toml`.
+
 ## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
 
 ### Changed

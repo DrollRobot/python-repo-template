@@ -72,11 +72,10 @@ add them:
 To change a feature in an existing project, set it in `[features]` and run `update`.
 `update` handles only part of the change:
 
-- **Turning a feature on:** `update` writes the feature's managed files. It also adds the
-  feature's text to the managed files that have some. It does not write the feature's merge
-  files or seed files. It does not add the feature's text to the merge files the project
-  already has. `check` lists the missing merge files as deleted locally. Copy those files, and
-  that text, from a project made with the feature on.
+- **Turning a feature on:** `update` writes the feature's managed files and merge files. It
+  also adds the feature's text to the managed files that have some. It does not write the
+  feature's seed files. It does not add the feature's text to the merge files the project
+  already has. Copy those files, and that text, from a project made with the feature on.
 - **Turning a feature off:** the feature's files stay in the project, and syncs stop changing
   them. Delete them, and the feature's text in other files, by hand.
 
