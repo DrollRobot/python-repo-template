@@ -114,7 +114,7 @@ PYTHON_VERSION = re.compile(r"(?<![\d.])3\.1\d(?!\d)")
 NOT_THE_PYTHON_VERSION = (
     '"idna>=3.15"',  # a security floor
     'idna = { safe-floor = "3.15"',  # the same floor
-    "Oldest uv that can install Python 3.15",  # true in every project
+    "oldest uv that can install Python 3.15",  # true in every project
 )
 
 
