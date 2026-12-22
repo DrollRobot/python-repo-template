@@ -222,7 +222,7 @@ ignore_names = [
     # </template-only>
 ]
 
-# files where a detect-secrets inline suppressions are allowed
+# files where detect-secrets inline suppressions are allowed
 [tool.secrets-inline-suppressions]
 allow = ["*.md", "docs/*"]
 
