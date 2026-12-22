@@ -47,9 +47,12 @@ from typing import Any
 from python_repo_template.config.secret_fields import secret
 
 # </template-only>
-# The application name, used for the config directory, env-var prefix, CLI
-# name, and keyring service name. Kept as a literal (not derived from
-# __package__) so a project-wide find-replace of the package name updates it.
+# The application name, used for the config directory, env-var prefix, and CLI
+# name. Kept as a literal (not derived from __package__) so a project-wide
+# find-replace of the package name updates it.
+# <template-only feature="keyring">
+# It is also the keyring service name.
+# </template-only>
 APP_NAME = "python_repo_template"
 
 # Prefix for every environment-variable override: the app name upper-cased,
