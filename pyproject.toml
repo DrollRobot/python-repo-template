@@ -43,7 +43,7 @@ keyvault = [
 [dependency-groups]
 # <template-only feature="mkdocs">
 docs = [
-    "zensical>=0.1.6,<0.2",  # below 1.0: bound to the minor, see dependabot.yml
+    "zensical>=0.1.6,<0.2",
     "mkdocstrings-python>=2.0.11,<3",
     "types-pyyaml>=6.0,<7",
     "jinja2>=3.1.6",  # added by audit-dependencies
@@ -81,14 +81,12 @@ dev = [
 ]
 
 [tool.uv]
-# Oldest uv that can install Python 3.15
+# oldest uv that can install Python 3.15
 required-version = ">=0.13.7"
 
 # <template-only python="3.15|all-supported">
 [tool.uv.extra-build-variables]
-# PyYAML has no prebuilt cp315 wheel, so on that Python it builds from source, and
-# its optional C extension needs a compiler (MSVC on Windows). Build it as pure Python.
-# Remove once PyYAML publishes a cp315 wheel.
+# remove once PyYAML publishes a cp315 wheel.
 pyyaml = { PYYAML_FORCE_LIBYAML = "0" }
 # </template-only>
 
@@ -141,18 +139,13 @@ markers = [
 ]
 
 [tool.coverage.run]
-# Also measure the Python child processes the tests start.
 patch = ["subprocess"]
-# Keep the per-process data files out of the repo root.
 data_file = ".coverage-data/.coverage"
 
 [tool.ruff]
 line-length = 100
-# No target-version: ruff takes it from requires-python.
 # <template-only feature="security_automerge">
 
-# The security workflow runs these on the runner's own python3, which is not
-# pinned: they keep to 3.11, the oldest Python the template supports.
 [tool.ruff.per-file-target-version]
 "scripts/security_release.py" = "py311"
 # </template-only>
@@ -229,10 +222,7 @@ ignore_names = [
     # </template-only>
 ]
 
-# Files where a commit may add a detect-secrets inline suppression comment. The
-# no-inline-secret-suppressions commit hook checks the lines a commit adds and
-# skips files matching a pattern here. Patterns match the repo-relative path,
-# and * also matches /, so "*.md" covers Markdown files in every folder.
+# files where a detect-secrets inline suppressions are allowed
 [tool.secrets-inline-suppressions]
 allow = ["*.md", "docs/*"]
 
