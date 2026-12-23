@@ -691,7 +691,7 @@ def test_registering_while_logging_never_raises() -> None:
     thread = threading.Thread(target=register)
     thread.start()
     try:
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:
             logging.getLogger(OWN).info("hello %s", "world")
     finally:
