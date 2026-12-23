@@ -49,6 +49,7 @@ uv run mypy --platform linux        # type check as Linux
 uv run pytest -m "not slow and not live"   # before each commit
 uv run pytest <live test file> -m live     # live tests for the code you changed
 uv run pytest                              # full suite: before a push or release
+uv run pytest --cov                        # only to see coverage: slower, CI measures it
 ```
 
 ## Destructive tests
