@@ -1453,6 +1453,18 @@ wheels = [
 ]
 
 [[package]]
+name = "pytest-timing"
+version = "0.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5e/73/b94407c0246aed4be2587420a6ab0ccc448547d4854bcaf16f934201b194/pytest_timing-0.4.0.tar.gz", hash = "sha256:4c6697bd04fc48d59a91a7fcf93c68b3d894c8bf057070b1219ffefd44cb4468", size = 353765, upload-time = "2026-09-20T12:58:33.462Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/86/c4/d59b31329bcdbb944423b3999f3dc2ef71a38a975699457cf9d6951002c3/pytest_timing-0.4.0-py3-none-any.whl", hash = "sha256:1129e874cbfbe809d10e65ec47e4de5bd50a3f7b2b50677f123619fb47dc7618", size = 113149, upload-time = "2026-09-20T12:58:32.377Z" },
+]
+
+[[package]]
 name = "pytest-xdist"
 version = "3.9.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1533,6 +1545,7 @@ dev = [
     { name = "pymdown-extensions", version = "14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11.5'" },
     { name = "pytest" },
     { name = "pytest-cov" },
+    { name = "pytest-timing" },
     { name = "pytest-xdist" },
     { name = "pyyaml" },
     { name = "ruff" },
@@ -1561,6 +1574,7 @@ test = [
     { name = "pygments" },
     { name = "pytest" },
     { name = "pytest-cov" },
+    { name = "pytest-timing" },
     { name = "pytest-xdist" },
 ]
 
@@ -1598,6 +1612,7 @@ dev = [
     { name = "pymdown-extensions", specifier = ">=11.0.1" },
     { name = "pytest", specifier = ">=9.0.3,<10" },
     { name = "pytest-cov", specifier = ">=7.1,<8" },
+    { name = "pytest-timing", specifier = "==0.4.0" },
     { name = "pytest-xdist", specifier = ">=3.8,<4" },
     { name = "pyyaml", specifier = ">=5.4" },
     { name = "ruff", specifier = ">=0.17,<0.18" },
@@ -1625,6 +1640,7 @@ test = [
     { name = "pygments", specifier = ">=2.20.0" },
     { name = "pytest", specifier = ">=9.0.3,<10" },
     { name = "pytest-cov", specifier = ">=7.1,<8" },
+    { name = "pytest-timing", specifier = "==0.4.0" },
     { name = "pytest-xdist", specifier = ">=3.8,<4" },
 ]
 

@@ -34,6 +34,21 @@ this because it is slow. To run it locally, for example after CI reports a failu
 uv run pytest tests/test_template_manifest.py -m live --run-sample-projects
 ```
 
+## Find slow tests
+
+Every test run saves the time, CPU and memory of each test under `.local/test-timing/`, which git
+ignores:
+
+- `history.csv` has one row per run.
+- `all/latest.html` is a chart of the newest full run. Runs with `-m`, and runs of only some
+  tests, have their own folders.
+
+To compare two runs, test by test:
+
+```bash
+uv run pytest-timing compare <before.json> <after.json>
+```
+
 ## Contribute
 
 [CONTRIBUTING.md](https://github.com/DrollRobot/python-repo-template/blob/main/CONTRIBUTING.md)
