@@ -14,6 +14,12 @@ changes (see the [README](README.md)).
   end-of-run outputs, format aliases, colored levels, secret redaction and
   `-v`/`-q`.
 
+### Changed
+
+- Test runs measure coverage only with `--cov`, which CI passes. A project's
+  coverage goal moves from `--cov-fail-under` in pytest's `addopts` to
+  `fail_under` under `[tool.coverage.report]` in `pyproject.toml`.
+
 ## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
 
 ### Changed
