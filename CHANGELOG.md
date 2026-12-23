@@ -14,6 +14,19 @@ changes (see the [README](README.md)).
   end-of-run outputs, format aliases, colored levels, secret redaction and
   `-v`/`-q`.
 
+### Changed
+
+- Test runs measure coverage only with `--cov`, which CI passes. A project's
+  coverage goal moves from `--cov-fail-under` in pytest's `addopts` to
+  `fail_under` under `[tool.coverage.report]` in `pyproject.toml`.
+
+### Removed
+
+- `.claude/settings.json`, with its rules that stop Claude Code from editing
+  `uv.lock` and `.secrets.baseline`. `update` deletes a project's copy, unless
+  the project edited it. To keep the rules, copy them to your own
+  `~/.claude/settings.json` first.
+
 ## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
 
 ### Changed

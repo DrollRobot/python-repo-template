@@ -19,16 +19,20 @@ uv run pre-commit install --hook-type pre-push
 [AGENTS.TESTING.md](https://github.com/DrollRobot/python-repo-template/blob/main/AGENTS.TESTING.md)
 lists the lint, type-check and test commands, and when to run each one.
 
-A change to `template.toml` or to a template-only block also needs these two checks:
+A change to `template.toml` or to a template-only block also needs this check:
 
 ```bash
 uv run scripts/template_sync.py validate
-uv run pytest tests/test_template_manifest.py -m live
 ```
 
-`validate` checks that `template.toml` classifies every tracked file and that the markers
-balance. The live test makes sample projects from the template and runs each one's checks, as
-CI does.
+It checks that `template.toml` classifies every tracked file and that the markers balance.
+
+CI also makes sample projects from the template and runs each one's checks. Other test runs skip
+this because it is slow. To run it locally, for example after CI reports a failure:
+
+```bash
+uv run pytest tests/test_template_manifest.py -m live --run-sample-projects
+```
 
 ## Contribute
 

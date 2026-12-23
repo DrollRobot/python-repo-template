@@ -414,16 +414,31 @@ def test_real_template_python_versions(real_template: Path, python: str | None) 
     assert set(NOT_THE_PYTHON_VERSION) <= found
 
 
+@pytest.fixture
+def _sample_projects_requested(request: pytest.FixtureRequest) -> None:
+    """Skip a test that runs a whole project's gates unless the run asks for it.
+
+    Each project installs its dependencies and runs its own test suite, which
+    takes more CPU time than all the other tests together. CI asks for it.
+    """
+    if not request.config.getoption("--run-sample-projects"):
+        pytest.skip("needs --run-sample-projects (CI passes it)")
+
+
 @pytest.mark.e2e
 @pytest.mark.slow
 @pytest.mark.live  # the bootstrap's uv sync fetches the project's dependencies
-@pytest.mark.parametrize("choice", ["defaults", "all-off", "all-on", "no-secrets", "pinned"])
+@pytest.mark.usefixtures("_sample_projects_requested")
+@pytest.mark.parametrize("choice", ["defaults", "all-off", "all-on", "no-secrets-pinned"])
 def test_real_template_new_project_passes_its_gates(
     real_template: Path, choice: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = real_template.parent / f"gates-{choice}"
-    if choice == "pinned":  # one Python version, the newest the template supports
-        extra = ["--set", f"python={_supported_pythons(ts.load_manifest(real_template))[-1]}"]
+    if choice == "no-secrets-pinned":
+        # Two independent choices in one project, because each project is slow:
+        # no secret storage, and one Python version, the newest supported.
+        newest = _supported_pythons(ts.load_manifest(real_template))[-1]
+        extra = [*_features("no-secrets"), "--set", f"python={newest}"]
     else:
         extra = _features(choice)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)

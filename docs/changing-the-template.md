@@ -108,8 +108,9 @@ their aliases and their literals in the files together:
 
 - `uv run scripts/template_sync.py validate` checks all of the above; the
   pre-commit hook and CI run it too.
-- CI also makes five projects from the template (defaults, every feature off,
-  every feature on, no secret storage, one pinned Python version) and runs
-  each one's gates. Run the same check
-  locally with `uv run pytest tests/test_template_manifest.py -m live`.
+- CI also makes four projects from the template (defaults, every feature off,
+  every feature on, no secret storage with one pinned Python version) and runs
+  each one's gates. This takes several minutes of CPU time, so other test runs
+  skip it. To run it locally:
+  `uv run pytest tests/test_template_manifest.py -m live --run-sample-projects`.
 - `uv run zensical build --strict` builds this site.

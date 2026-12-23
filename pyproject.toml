@@ -112,13 +112,6 @@ testpaths = ["tests", ".local/tests"]  # .local/tests: personal tests kept out o
 pythonpath = ["."]
 addopts = [
     "-n", "auto",  # run tests in parallel (pytest-xdist); pass -n 0 to run in series
-    "--cov=python_repo_template",
-    "--cov=scripts",
-    # <template-only feature="container_job">
-    "--cov=container_deploy",
-    # </template-only>
-    "--cov-report=term-missing",
-    "--cov-fail-under=0", # FIXME set coverage goal
     "--strict-markers",
     "--strict-config",
 ]
@@ -138,9 +131,21 @@ markers = [
     "slow: long-running",
 ]
 
+# Coverage slows the tests down, so only a run with --cov measures it. CI passes --cov.
 [tool.coverage.run]
+source = [
+    "python_repo_template",
+    "scripts",
+    # <template-only feature="container_job">
+    "container_deploy",
+    # </template-only>
+]
 patch = ["subprocess"]
 data_file = ".coverage-data/.coverage"
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 0 # FIXME set coverage goal
 
 [tool.ruff]
 line-length = 100

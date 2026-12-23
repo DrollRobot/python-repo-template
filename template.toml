@@ -170,7 +170,6 @@ merge = [
   "CONTRIBUTING.md",                 # project layout and conventions
   "pyproject.toml",                  # dependencies, version, coverage floor
   ".gitignore",                      # projects add their own ignores
-  ".claude/settings.json",           # projects add permissions
   ".python-version",                 # a project may pin another Python
   "tests/conftest.py",               # projects add fixtures
   "tests/test_unwanted_strings.py",  # projects add patterns
