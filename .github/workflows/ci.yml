@@ -110,11 +110,9 @@ jobs:
   # The template's own self-check: every tracked file classified in
   # template.toml, markers balanced, features and tokens valid. The tool's
   # tests run in the check matrix above.
-  # Then five projects made from the template (defaults, every feature off,
-  # every feature on, no secret storage, one pinned Python version) must each
-  # pass their own gates. Those tests
-  # are marked live, because they download each project's dependencies, so the
-  # check matrix skips them.
+  # Then four projects made from the template (defaults, every feature off,
+  # every feature on, no secret storage with one pinned Python version) must
+  # each pass their own gates. Those tests run only with --run-sample-projects.
   template:
     runs-on: ubuntu-latest
     steps:
@@ -129,5 +127,5 @@ jobs:
         run: uv run scripts/template_sync.py validate
 
       - name: Make sample projects and run their gates
-        run: uv run pytest tests/test_template_manifest.py -m live --no-cov
+        run: uv run pytest tests/test_template_manifest.py -m live --run-sample-projects
   # </template-only>

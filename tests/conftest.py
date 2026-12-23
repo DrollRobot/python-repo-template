@@ -70,6 +70,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "(still requires tests/verify_remote_disposable.py to exit 0)"
         ),
     )
+    # <template-only>
+    parser.addoption(
+        "--run-sample-projects",
+        action="store_true",
+        default=False,
+        help="make sample projects from the template and run their gates (slow; CI does this)",
+    )
+    # </template-only>
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
