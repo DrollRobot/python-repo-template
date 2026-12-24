@@ -8,14 +8,18 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
+
 ### Added
 
 - `logging`: a managed logging module with terminal, file, memory and
-  end-of-run outputs, format aliases, colored levels, secret redaction and
-  `-v`/`-q`.
+  end-of-run outputs, secret redaction and `-v`/`-q`. An existing project adds
+  the [setup lines](docs/logging.md#setting-it-up) to its own `main()`.
 
 ### Changed
 
+- Ruff checks logging calls (rules `G` and `LOG`). In an existing project, fix
+  the calls it reports, such as f-strings in log messages.
 - Test runs measure coverage only with `--cov`, which CI passes. A project's
   coverage goal moves from `--cov-fail-under` in pytest's `addopts` to
   `fail_under` under `[tool.coverage.report]` in `pyproject.toml`.
@@ -26,6 +30,8 @@ changes (see the [README](README.md)).
   `uv.lock` and `.secrets.baseline`. `update` deletes a project's copy, unless
   the project edited it. To keep the rules, copy them to your own
   `~/.claude/settings.json` first.
+- `AGENTS.WORKTREE.md`, the agent instructions for worktrees. `update` deletes a
+  project's copy, unless the project edited it.
 
 ## [2.3.0] - 2026-12-19 - All supported Pythons, new docs pages and suppression settings
 
@@ -646,7 +652,8 @@ Initial release: a Python project template scaffold.
   scaffolding for settings and keyring-backed credentials.
 - `AGENTS.md` agent instructions.
 
-[Unreleased]: https://github.com/DrollRobot/python-repo-template/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/DrollRobot/python-repo-template/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/DrollRobot/python-repo-template/compare/v2.0.0...v2.1.0
