@@ -244,7 +244,7 @@ jaraco-context = { safe-floor = "6.1.0", used-by = ["keyring"] }
 jinja2 = { safe-floor = "3.1.6", used-by = ["mkdocstrings-python", "zensical"] }
 markdown = { safe-floor = "3.8.1", used-by = ["mkdocstrings-python", "zensical"] }
 mkdocs = { safe-floor = "1.2.3", used-by = ["mkdocstrings-python"] }
-pygments = { safe-floor = "2.20.0", used-by = ["pytest", "pytest-cov", "pytest-xdist", "zensical"] }
+pygments = { safe-floor = "2.20.0", used-by = ["pytest", "pytest-cov", "pytest-timing", "pytest-xdist", "zensical"] }
 pyjwt = { safe-floor = "2.15.0", used-by = ["azure-identity"] }
 pymdown-extensions = { safe-floor = "11.0.1", used-by = ["mkdocstrings-python", "zensical"] }
 pyyaml = { safe-floor = "5.4", used-by = ["detect-secrets", "mkdocstrings-python", "pre-commit", "zensical"] }
