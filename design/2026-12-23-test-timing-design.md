@@ -13,7 +13,7 @@ branch first, and the user then decided to keep it.
 
 - Every pytest run records time, CPU and memory for each test, child processes
   included, and the setup time of shared fixtures.
-- Runs are saved under `.local/test-timing/`, which git ignores:
+- Runs are saved under `.local/pytest-timing/`, which git ignores:
 
   ```
   history.csv                         one row per run

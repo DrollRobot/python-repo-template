@@ -167,7 +167,7 @@ def _run_pytest(project: Path, env: dict[str, str], *args: str) -> None:
 
 
 def _history(project: Path) -> list[dict[str, str]]:
-    path = project / ".local" / "test-timing" / "history.csv"
+    path = project / ".local" / "pytest-timing" / "history.csv"
     if not path.exists():
         return []
     with path.open(encoding="utf-8", newline="") as stream:
@@ -193,7 +193,7 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
     assert full["slowest_test"] == "checks/test_sample.py::test_slow"
     assert offline["arguments"].endswith("-m 'not live'")
 
-    results = project / ".local" / "test-timing"
+    results = project / ".local" / "pytest-timing"
     for row in (full, offline, partial):
         saved = results / row["folder"] / row["file"]
         assert saved.name.endswith(f"_{commit}.json")

@@ -1,10 +1,10 @@
-"""Save the timings of every pytest run under .local/test-timing/.
+"""Save the timings of every pytest run under .local/pytest-timing/.
 
 pytest-timing measures the tests and writes one JSON file per run. Its settings
 hold a single output path, so each run would replace the last one. The hooks
 here choose a new path for each run, and add a row to a history file.
 
-    .local/test-timing/
+    .local/pytest-timing/
         history.csv                         one row per run, oldest first
         all/2026-12-23T154512_0fa8def.json  a run of the whole suite
         all/latest.html                     chart of the newest run in this folder
@@ -33,7 +33,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-RESULTS_DIR = Path(".local") / "test-timing"
+RESULTS_DIR = Path(".local") / "pytest-timing"
 HISTORY_COLUMNS = (
     "started",
     "commit",

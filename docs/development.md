@@ -36,7 +36,7 @@ uv run pytest tests/test_template_manifest.py -m live --run-sample-projects
 
 ## Find slow tests
 
-Every test run saves the time, CPU and memory of each test under `.local/test-timing/`, which git
+Every test run saves the time, CPU and memory of each test under `.local/pytest-timing/`, which git
 ignores:
 
 - `history.csv` has one row per run.
