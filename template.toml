@@ -150,7 +150,6 @@ managed = [
   ".github/PULL_REQUEST_TEMPLATE.md",
   "AGENTS.RELEASING.md",
   "AGENTS.TESTING.md",
-  "AGENTS.WORKTREE.md",
   "CLAUDE.md",
   "tests/detect_secrets_hook.py",
   "tests/test_detect_secrets_hook.py",
