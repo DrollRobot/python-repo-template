@@ -86,17 +86,19 @@ def measurements(doc: dict[str, Any]) -> dict[str, str | int | float]:
 
     Returns:
         Values by column name. ``cpu_seconds`` adds up every test's CPU time,
-        child processes included. It is blank when no test was measured.
+        child processes included. It is blank when no test was measured, and on
+        Windows, where pytest-timing leaves the child processes out.
     """
     tests = doc["tests"]
-    cpu = [t["cpu"]["work"] for t in tests if t.get("cpu")]
+    cpu = [t["cpu"] for t in tests if t.get("cpu")]
+    cpu_is_complete = bool(cpu) and all(c["coverage"] == "tree" for c in cpu)
     slowest = max(tests, key=lambda t: t["stop"] - t["start"], default=None)
     return {
         "finished": "yes" if doc["run"]["complete"] else "no",
         "tests": len(tests),
         "failures": sum(t["outcome"] in _FAILURES for t in tests),
         "wall_seconds": round(doc["summary"]["wall"], 2),
-        "cpu_seconds": round(sum(cpu), 2) if cpu else "",
+        "cpu_seconds": round(sum(c["work"] for c in cpu), 2) if cpu_is_complete else "",
         "slowest_seconds": round(slowest["stop"] - slowest["start"], 2) if slowest else 0,
         "slowest_test": slowest["nodeid"] if slowest else "",
     }

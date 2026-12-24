@@ -39,6 +39,11 @@ branch first, and the user then decided to keep it.
   wheel was searched before use: it has no network access, starts no processes
   and runs no dynamically built code. The user accepted that check and the
   locked hash in place of isolating the test runs.
+- On Windows, 0.4.0 records no memory use, and its CPU time leaves out the
+  processes a test starts. `history.csv` leaves `cpu_seconds` blank there. The
+  elapsed times are complete. Installing `psutil` would add memory use, but it
+  counts only child processes that are still running, and it lists the
+  processes several times per test.
 
 ## Approaches
 

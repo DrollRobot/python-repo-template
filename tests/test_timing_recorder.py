@@ -70,14 +70,14 @@ def test_measurements_total_the_run_and_name_its_slowest_test() -> None:
                 "outcome": "passed",
                 "start": 0.0,
                 "stop": 2.0,
-                "cpu": {"work": 1.25},
+                "cpu": {"work": 1.25, "coverage": "tree"},
             },
             {
                 "nodeid": "a::two",
                 "outcome": "failed",
                 "start": 2.0,
                 "stop": 9.5,
-                "cpu": {"work": 0.5},
+                "cpu": {"work": 0.5, "coverage": "tree"},
             },
             {"nodeid": "a::three", "outcome": "error", "start": 9.5, "stop": 10.0},
         ],
@@ -101,8 +101,17 @@ def test_measurements_of_a_run_with_no_tests() -> None:
 
 
 @pytest.mark.unit
-def test_cpu_time_that_was_not_measured_is_left_blank() -> None:
-    test = {"nodeid": "a::one", "outcome": "passed", "start": 0.0, "stop": 2.0}
+@pytest.mark.parametrize(
+    "measured",
+    [
+        {},
+        # On Windows the plugin sees only the test process, not the ones it starts.
+        {"cpu": {"work": 0.1, "coverage": "self"}},
+    ],
+    ids=["not-measured", "without-child-processes"],
+)
+def test_cpu_time_that_is_missing_or_incomplete_is_left_blank(measured: dict[str, object]) -> None:
+    test = {"nodeid": "a::one", "outcome": "passed", "start": 0.0, "stop": 2.0} | measured
     doc = {"run": {"complete": True}, "summary": {"wall": 2.0}, "tests": [test]}
     assert recorder.measurements(doc)["cpu_seconds"] == ""
 
@@ -191,7 +200,10 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
         tests = json.loads(saved.read_text(encoding="utf-8"))["tests"]
         assert len(tests) == int(row["tests"])
         # The first run uses parallel workers, which must measure as well.
-        assert all("cpu" in t and "memory" in t for t in tests)
+        # pytest-timing 0.4.0 cannot read memory use on Windows.
+        measured = {"cpu"} if sys.platform == "win32" else {"cpu", "memory"}
+        assert all(measured <= t.keys() for t in tests)
+        assert (row["cpu_seconds"] == "") == (sys.platform == "win32")
         quick = next(t for t in tests if t["nodeid"].endswith("::test_quick"))
         assert "shared" in json.dumps(quick["fixtures"])
         assert (results / row["folder"] / "latest.html").is_file()

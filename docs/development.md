@@ -49,6 +49,9 @@ To compare two runs, test by test:
 uv run pytest-timing compare <before.json> <after.json>
 ```
 
+On Windows, only the elapsed times are complete. There is no memory use, and the CPU time leaves out
+the processes a test starts.
+
 ## Contribute
 
 [CONTRIBUTING.md](https://github.com/DrollRobot/python-repo-template/blob/main/CONTRIBUTING.md)
