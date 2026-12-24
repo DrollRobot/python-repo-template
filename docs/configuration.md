@@ -36,6 +36,7 @@ steps for the `python` value.
 | `github_pages` | Publishes the docs site to GitHub Pages. The site is public, even for a private repo. Requires `mkdocs`. | off |
 | `config_system` | A per-user `config.toml` for the package's own settings, with a config command. See [Config system](config-system.md). | on |
 | `secret_storage` | Secret backends for the config system. Requires `config_system`. | on |
+| `logging` | Logging setup with terminal, file, memory and end-of-run outputs. See [Logging](logging.md). | on |
 | `keyring` | The OS keyring secret backend. Requires `secret_storage`. | on |
 | `keyvault` | The Azure Key Vault secret backend. Requires `secret_storage`. | on |
 | `private_repo_deps` | CI and Dependabot steps that read private git dependencies. See [Private dependencies](private-dependencies.md). | on |

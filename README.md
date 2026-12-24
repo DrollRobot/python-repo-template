@@ -36,12 +36,20 @@ tools in the Python ecosystem.
 
 # Features
 
+- **Template sync.** A script creates a project from the template, asking which optional
+  features to include. Later, it brings the template's changes into the project. It merges
+  them into files the project has also edited, such as `pyproject.toml`.
+  See the [usage](https://drollrobot.github.io/python-repo-template/usage/) docs.
 - **Configuration system.** An optional feature that allows keeping a project's settings
   in a `config.toml` file in the OS's user config folder. A config command creates and
   edits the file. The config system integrates with the chosen secrets backend, keyring or
   Keyvault.
   See the [config system](https://drollrobot.github.io/python-repo-template/config-system/)
   docs.
+- **Logging.** An optional feature that sets up logging to the terminal and to a file in the
+  OS's user log folder. It hides secrets read from the secrets backend, and adds `-v` and
+  `-q` to the command line.
+  See the [logging](https://drollrobot.github.io/python-repo-template/logging/) docs.
 - **Azure container jobs.** An optional feature that runs the package as one or more
   scheduled Azure Container Apps jobs. CI builds the image and points the jobs at it.
   See the [container job](https://drollrobot.github.io/python-repo-template/container-job/)
