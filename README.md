@@ -12,6 +12,8 @@ useful themselves?
 NOTE: Versions follow `major.minor.patch`, but minor releases often include breaking changes.
 Check the [changelog](CHANGELOG.md)'s **Breaking** entries before syncing.
 
+NOTE: I am not a professional developer! This is very much a learning project.
+
 # Tool choices
 Based on personal preference, and what I understand are the most widely used
 tools in the Python ecosystem.
@@ -24,18 +26,15 @@ tools in the Python ecosystem.
 - **vulture** for dead code detection.
 - **pytest** for testing. Runs tests in parallel with **pytest-xdist**.
 - **Zensical and mkdocs** for documentation, with optional publishing to GitHub
-   Pages.
+   Pages. (Zensical is beta, replacing mkdocs-material)
 - **keyring** for local credential storage (optional backend). Cross-platform. Allows
    never keeping secrets in the repo.
 - **Azure Keyvault** for remote secret storage (optional backend).
 - **detect-secrets** for real-time secret scanning. Helps prevent accidental leaks.
 - **GitHub Actions** for CI and docs deployment. Free for public repos, and widely used.
 - **VSCode** for development. Most popular IDE. Lots of documentation. Many extensions.
-- **Claude Code** as the coding agent.
 
-
-# Design choices
-Some of the design choices I've made for this project:
+# Features
 
 - **Configuration system.** An optional feature that allows keeping a project's settings
   in a `config.toml` file in the OS's user config folder. A config command creates and
