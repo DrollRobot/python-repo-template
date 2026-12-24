@@ -6,12 +6,11 @@ here choose a new path for each run, and add a row to a history file.
 
     .local/pytest-timing/
         history.csv                         one row per run, oldest first
-        all/2026-12-23T154512_0fa8def.json  a run of the whole suite
-        all/latest.html                     chart of the newest run in this folder
-        not-live/                           runs with -m "not live"
-        partial/                            runs of named files or tests
+        2026-12-23T154512-123_0fa8def.json  one run: when it started, and its commit
+        latest.html                         chart of the newest run
 
-Compare two runs, test by test:
+The arguments column in history.csv tells which tests a run chose. Compare only
+runs with the same choice:
 
     uv run pytest-timing compare <before.json> <after.json>
 
@@ -23,7 +22,6 @@ from __future__ import annotations
 import csv
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -38,7 +36,6 @@ HISTORY_COLUMNS = (
     "started",
     "commit",
     "uncommitted_changes",
-    "folder",
     "finished",
     "tests",
     "failures",
@@ -61,21 +58,6 @@ class _Recording(NamedTuple):
 
 
 _RECORDING = pytest.StashKey[_Recording]()
-
-
-def run_folder(markexpr: str, *, whole_suite: bool) -> str:
-    """Name the folder for a run, so that each folder holds comparable runs.
-
-    Args:
-        markexpr: The run's ``-m`` expression, or an empty string.
-        whole_suite: Whether nothing but ``-m`` narrows down the tests.
-
-    Returns:
-        ``partial``, ``all``, or the expression with a hyphen between its words.
-    """
-    if not whole_suite:
-        return "partial"
-    return re.sub(r"[^A-Za-z0-9_]+", "-", markexpr).strip("-") or "all"
 
 
 def measurements(doc: dict[str, Any]) -> dict[str, str | int | float]:
@@ -115,14 +97,6 @@ def _git(root: Path, *args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _runs_whole_suite(config: pytest.Config) -> bool:
-    """Return whether nothing but ``-m`` narrows down which tests run."""
-    narrowing = ("keyword", "deselect", "ignore", "ignore_glob", "lf")
-    return config.args_source is pytest.Config.ArgsSource.TESTPATHS and not any(
-        config.getoption(name, None) for name in narrowing
-    )
-
-
 def _is_recorded(config: pytest.Config) -> bool:
     """Return whether the run this process belongs to should be saved."""
     return (
@@ -145,13 +119,14 @@ def pytest_configure(config: pytest.Config) -> None:
         config.option.timing = True
         return
     root = config.rootpath
-    folder = run_folder(config.getoption("markexpr"), whole_suite=_runs_whole_suite(config))
     started = datetime.now().astimezone()
     commit = _git(root, "rev-parse", "--short", "HEAD") or "no-commit"
     results = root / RESULTS_DIR
-    json_path = results / folder / f"{started:%Y-%m-%dT%H%M%S}_{commit}.json"
+    # Milliseconds, so that two runs started in the same second do not collide.
+    milliseconds = started.microsecond // 1000
+    json_path = results / f"{started:%Y-%m-%dT%H%M%S}-{milliseconds:03d}_{commit}.json"
     config.option.timing_json_file = str(json_path)
-    config.option.timing_html_file = str(results / folder / "latest.html")
+    config.option.timing_html_file = str(results / "latest.html")
     config.stash[_RECORDING] = _Recording(
         json_path=json_path,
         history_path=results / "history.csv",
@@ -159,7 +134,6 @@ def pytest_configure(config: pytest.Config) -> None:
             "started": started.isoformat(timespec="seconds"),
             "commit": commit,
             "uncommitted_changes": "yes" if _git(root, "status", "--porcelain") else "no",
-            "folder": folder,
             "arguments": shlex.join(config.invocation_params.args),
             "file": json_path.name,
         },

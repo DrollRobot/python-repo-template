@@ -39,13 +39,16 @@ uv run pytest tests/test_template_manifest.py -m live --run-sample-projects
 Every test run saves the time, CPU and memory of each test under `.local/pytest-timing/`, which git
 ignores:
 
-- `history.csv` has one row per run.
-- `all/latest.html` is a chart of the newest full run. Runs with `-m`, and runs of only some
-  tests, have their own folders.
+- `history.csv` has one row per run. Its `arguments` column tells which tests the run chose, and
+  its `file` column names the run's JSON file.
+- The JSON files hold the figures for each test.
+- `latest.html` is a chart of the newest run. The commit hooks run a few tests too, so that may be
+  a small run.
 
-To compare two runs, test by test:
+To draw the chart of another run, or compare two runs of the same tests:
 
 ```bash
+uv run pytest-timing render <run.json> --html <chart.html>
 uv run pytest-timing compare <before.json> <after.json>
 ```
 

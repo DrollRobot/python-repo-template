@@ -17,13 +17,12 @@ branch first, and the user then decided to keep it.
 
   ```
   history.csv                         one row per run
-  all/2026-12-23T154512_0fa8def.json  full runs
-  all/latest.html                     chart of the newest run in this folder
-  not-live/                           one folder per `-m` selection
-  partial/                            runs of named files or tests
+  2026-12-23T154512-123_0fa8def.json  one run
+  latest.html                         chart of the newest run
   ```
 
-- Each folder holds one kind of run, so that runs in it can be compared.
+- `history.csv` holds each run's arguments and file name, so that runs of the
+  same tests can be found and compared.
 
 ## Non-goals
 
@@ -60,11 +59,12 @@ for each run instead.
 
 ## Builder's calls
 
-- File names carry seconds, so that two runs in one minute do not collide.
+- File names carry milliseconds, so that two runs started in the same second do
+  not collide.
+- All runs share one folder. Folders named after the `-m` expression could grow
+  past the path length that Windows allows.
 - `history.csv` has a `finished` column. An interrupted run looks fast, so it
   must be possible to leave it out.
-- A run counts as partial when it names files or tests, or uses `-k`,
-  `--deselect`, `--ignore`, `--ignore-glob` or `--last-failed`.
 - A pytest run started by a test is not recorded. Its cost is part of that
   test's record.
 - A run that sets its own `--timing-json-file`, only collects tests, or turns

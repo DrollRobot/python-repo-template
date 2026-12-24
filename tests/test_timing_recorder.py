@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,22 +42,6 @@ def test_slow():
 def test_live():
     assert False
 """
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("markexpr", "whole_suite", "folder"),
-    [
-        ("", True, "all"),
-        ("not live", True, "not-live"),
-        ("not slow and not live", True, "not-slow-and-not-live"),
-        ("(live or slow)", True, "live-or-slow"),
-        ("", False, "partial"),
-        ("not live", False, "partial"),
-    ],
-)
-def test_run_folder_names_the_kind_of_run(markexpr: str, whole_suite: bool, folder: str) -> None:
-    assert recorder.run_folder(markexpr, whole_suite=whole_suite) == folder
 
 
 @pytest.mark.unit
@@ -184,7 +169,6 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
 
     full, offline, partial = _history(project)
     assert list(full) == list(recorder.HISTORY_COLUMNS)
-    assert [r["folder"] for r in (full, offline, partial)] == ["all", "not-live", "partial"]
     assert [r["tests"] for r in (full, offline, partial)] == ["3", "2", "1"]
     assert [r["failures"] for r in (full, offline, partial)] == ["1", "0", "0"]
     assert [r["uncommitted_changes"] for r in (full, offline, partial)] == ["no", "yes", "yes"]
@@ -194,9 +178,11 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
     assert offline["arguments"].endswith("-m 'not live'")
 
     results = project / ".local" / "pytest-timing"
+    names = {row["file"] for row in (full, offline, partial)}
+    assert {p.name for p in results.iterdir()} == names | {"history.csv", "latest.html"}
     for row in (full, offline, partial):
-        saved = results / row["folder"] / row["file"]
-        assert saved.name.endswith(f"_{commit}.json")
+        saved = results / row["file"]
+        assert re.fullmatch(rf"\d{{4}}-\d\d-\d\dT\d{{6}}-\d{{3}}_{commit}\.json", saved.name)
         tests = json.loads(saved.read_text(encoding="utf-8"))["tests"]
         assert len(tests) == int(row["tests"])
         # The first run uses parallel workers, which must measure as well.
@@ -206,7 +192,6 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
         assert (row["cpu_seconds"] == "") == (sys.platform == "win32")
         quick = next(t for t in tests if t["nodeid"].endswith("::test_quick"))
         assert "shared" in json.dumps(quick["fixtures"])
-        assert (results / row["folder"] / "latest.html").is_file()
 
 
 @pytest.mark.integration
