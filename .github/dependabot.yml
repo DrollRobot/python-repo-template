@@ -71,6 +71,11 @@ updates:
       # </template-only>
       - dependency-name: "uv-build"
         update-types: ["version-update:semver-minor"]
+      # <template-only>
+      # alpha, pinned exactly: a person reviews every upgrade
+      - dependency-name: "pytest-timing"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+      # </template-only>
       # <template-only feature="mkdocs">
       - dependency-name: "zensical"
         update-types: ["version-update:semver-minor"]

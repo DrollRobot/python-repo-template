@@ -21,6 +21,8 @@ exclude = [
   "scripts/template_sync.py",
   "tests/test_template_sync.py",
   "tests/test_template_manifest.py",
+  "tests/timing_recorder.py",        # saves the template's own test timings
+  "tests/test_timing_recorder.py",
   "README.md",                       # the template's own; projects get child/README.md
   "CHANGELOG.md",                    # the template's own; projects get child/CHANGELOG.md
   "uv.lock",                         # each project locks its own (uv sync)
