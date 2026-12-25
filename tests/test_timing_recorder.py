@@ -40,8 +40,8 @@ def test_quick(shared):
     pass
 
 
-def test_slow():
-    time.sleep(0.2)
+def test_other():
+    pass
 
 
 @pytest.mark.live
@@ -180,7 +180,6 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
     assert [r["uncommitted_changes"] for r in (full, offline, partial)] == ["no", "yes", "yes"]
     assert {r["commit"] for r in (full, offline, partial)} == {commit}
     assert {r["finished"] for r in (full, offline, partial)} == {"yes"}
-    assert full["slowest_test"] == "checks/test_sample.py::test_slow"
     assert offline["arguments"].endswith("-m 'not live'")
 
     results = project / ".local" / "pytest-timing"
@@ -191,6 +190,8 @@ def test_each_run_is_saved_and_added_to_the_history(tmp_path: Path) -> None:
         assert re.fullmatch(rf"\d{{4}}-\d\d-\d\dT\d{{6}}-\d{{3}}_{commit}\.json", saved.name)
         tests = json.loads(saved.read_text(encoding="utf-8"))["tests"]
         assert len(tests) == int(row["tests"])
+        # Which test is slowest depends on the machine's load, so read it from the file.
+        assert row["slowest_test"] == max(tests, key=lambda t: t["stop"] - t["start"])["nodeid"]
         # The first run uses parallel workers, which must measure as well.
         # pytest-timing 0.4.0 cannot read memory use on Windows.
         measured = {"cpu"} if sys.platform == "win32" else {"cpu", "memory"}
