@@ -136,7 +136,9 @@ their aliases and their literals in the files together:
   pre-commit hook and CI run it too.
 - CI also makes four projects from the template (defaults, every feature off,
   every feature on, no secret storage with one pinned Python version) and runs
-  each one's gates. This takes several minutes of CPU time, so other test runs
-  skip it. To run it locally:
+  lint and type checks in each. It runs all the tests with every feature on and
+  off, only the config system's tests with no secret storage, and no tests with
+  the default features. This takes several minutes of CPU time, so other test
+  runs skip it. To run it locally:
   `uv run pytest tests/test_template_manifest.py -m live --run-sample-projects`.
 - `uv run zensical build --strict` builds this site.

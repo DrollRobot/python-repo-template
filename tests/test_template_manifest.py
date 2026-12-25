@@ -142,6 +142,32 @@ def _features(choice: str) -> list[str]:
     return flags
 
 
+def _sample_tests(choice: str) -> list[str] | None:
+    """Return the test files the gate test runs in one of its sample projects.
+
+    A sample runs only the tests its feature set is there to check, since each
+    run costs about as much as this repo's own suite.
+
+    Args:
+        choice: The sample's feature set.
+
+    Returns:
+        ``None`` to run no tests, an empty list to run every test the sample
+        has, or the files to run.
+    """
+    if choice in ("all-on", "all-off"):
+        return []
+    if choice == "no-secrets-pinned":
+        files = [
+            rule.pattern
+            for rule in ts.load_manifest(ROOT).rules
+            if rule.feature == "config_system" and rule.pattern.startswith("tests/test_")
+        ]
+        assert files, "an empty list would run every test"
+        return files
+    return None
+
+
 def _supported_pythons(manifest: ts.Manifest) -> list[str]:
     """Return the Python versions the template supports, oldest first.
 
@@ -536,8 +562,8 @@ def test_real_template_python_versions(real_template: Path, python: str | None) 
 def _sample_projects_requested(request: pytest.FixtureRequest) -> None:
     """Skip a test that runs a whole project's gates unless the run asks for it.
 
-    Each project installs its dependencies and runs its own test suite, which
-    takes more CPU time than all the other tests together. CI asks for it.
+    Each project installs its dependencies and runs its gates, which takes
+    several minutes of CPU time. CI asks for it.
     """
     if not request.config.getoption("--run-sample-projects"):
         pytest.skip("needs --run-sample-projects (CI passes it)")
@@ -578,22 +604,28 @@ def test_real_template_new_project_passes_its_gates(
     assert (project / ".git" / "hooks" / "pre-push").is_file()
     assert "detect-secrets audit .secrets.baseline" in out
     uv = shutil.which("uv") or "uv"
-    for args in (
+    gates = [
         ["sync", "--all-groups", "--all-extras"],
         ["run", "ruff", "check", "."],
         ["run", "ruff", "format", "--check", "."],
         ["run", "mypy"],
         ["run", "vulture"],
-        ["run", "pytest", "-m", "not live", "-q", "-rs", "-p", "no:cacheprovider"],
-    ):
+    ]
+    tests = _sample_tests(choice)
+    if tests is not None:
+        gates.append(
+            ["run", "pytest", "-m", "not live", "-q", "-rs", "-p", "no:cacheprovider", *tests]
+        )
+    for args in gates:
         proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
             [uv, *args], cwd=project, capture_output=True, text=True, check=False
         )
         assert proc.returncode == 0, f"uv {' '.join(args)}:\n{proc.stdout}\n{proc.stderr}"
-    # A feature's tests ship with the feature, so none skips because secret
-    # storage is missing. proc is the pytest run; -rs lists each skip's reason.
-    skips = [line for line in proc.stdout.splitlines() if line.startswith("SKIPPED")]
-    assert [line for line in skips if "secret" in line.split(": ", 1)[-1].lower()] == []
+    if tests is not None:
+        # A feature's tests ship with the feature, so none skips because secret
+        # storage is missing. proc is the pytest run; -rs lists each skip's reason.
+        skips = [line for line in proc.stdout.splitlines() if line.startswith("SKIPPED")]
+        assert [line for line in skips if "secret" in line.split(": ", 1)[-1].lower()] == []
 
 
 # --- image.yml: a security merge with no release never moves a version tag ---

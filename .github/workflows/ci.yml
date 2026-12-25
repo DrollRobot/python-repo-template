@@ -117,7 +117,9 @@ jobs:
   # tests run in the check matrix above.
   # Then four projects made from the template (defaults, every feature off,
   # every feature on, no secret storage with one pinned Python version) must
-  # each pass their own gates. Those tests run only with --run-sample-projects.
+  # each pass their own lint and type checks. Only some of them also run tests
+  # (_sample_tests in tests/test_template_manifest.py). These checks run only
+  # with --run-sample-projects.
   template:
     runs-on: ubuntu-latest
     steps:
