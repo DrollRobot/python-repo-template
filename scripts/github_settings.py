@@ -1207,10 +1207,18 @@ def _actions_app_id(gh: Gh) -> int:
 
     Returns:
         The known id on github.com, and the id the host reports on ghe.com.
+
+    Raises:
+        SettingsError: When the host's reply holds no id.
     """
     if gh.host == GITHUB_COM:
         return ACTIONS_APP_ID
-    return int(gh.api("GET", "/apps/github-actions")["id"])
+    try:
+        return int(gh.api("GET", "/apps/github-actions")["id"])
+    except (KeyError, TypeError, ValueError):  # fmt: skip
+        raise SettingsError(
+            f"{gh.host} did not give the id of its GitHub Actions app, which the rulesets need"
+        ) from None
 
 
 def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:

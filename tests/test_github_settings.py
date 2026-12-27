@@ -1135,6 +1135,15 @@ def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("reply", [None, {}, {"id": None}, {"id": "x"}, []])
+def test_an_actions_app_reply_without_an_id_is_a_settings_error(reply: object) -> None:
+    gh = FakeGh({("GET", RULESETS_URL): [], ("GET", "/apps/github-actions"): reply}, host=GHE)
+    with pytest.raises(gs.SettingsError, match=r"octo\.ghe\.com.*GitHub Actions app"):
+        gs.ensure_rulesets(gh, a_repo(host=GHE), None)
+    assert [method for method, _, _ in gh.calls if method != "GET"] == []
+
+
+@pytest.mark.unit
 def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
