@@ -126,14 +126,14 @@ NO_HOST = "none"
 _GITHUB_HOST_RE = re.compile(r"github\.com|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com")
 _HTTPS_REMOTE_RE = re.compile(
     r"https://(?:[^@/]+@)?(?P<host>[A-Za-z0-9.-]+)/"
-    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
+    r"(?P<owner>[A-Za-z0-9_-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
 )
 # An SSH remote on any host, as a URL or scp-like (HOST:OWNER/NAME). The host may be an
 # alias from ~/.ssh/config. It cannot start with "-", so ssh never reads it as an option.
 _SSH_REMOTE_RE = re.compile(
     r"(?:ssh://(?:[^@/]+@)?(?P<url_host>[A-Za-z0-9][A-Za-z0-9._-]*)(?::\d+)?/"
     r"|(?:[^@/:]+@)?(?P<scp_host>[A-Za-z0-9][A-Za-z0-9._-]*):)"
-    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
+    r"(?P<owner>[A-Za-z0-9_-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
 )
 # A remote URL that may hold a secret: HTTPS with any user part, SSH with a password.
 _CREDENTIALS_RE = re.compile(r"https?://[^/]*@|ssh://[^/@]*:[^/]*@", re.IGNORECASE)
@@ -397,7 +397,14 @@ def resolve_remote(given: str | None, target: Path, *, yes: bool) -> tuple[Remot
     if origin:
         if given:
             raise ConfigError(f"{target} already has an 'origin' remote: leave out --remote-url")
-        return parse_remote(origin), ""
+        remote = parse_remote(origin)
+        if remote is None:
+            print(
+                f"note: the folder's 'origin' remote is not on {GITHUB_COM} or <org>.ghe.com, "
+                "so it does not set the project's github_host",
+                file=sys.stderr,
+            )
+        return remote, ""
     if given is None and not yes and sys.stdin.isatty():
         while True:
             given = input("Remote URL (blank for none): ").strip()

@@ -82,17 +82,17 @@ FAILED_STEP = frozenset({"failure", "cancelled", "timed_out"})
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 # The hosts the script reads: github.com, and one name below ghe.com.
 _GITHUB_HOST = re.compile(r"github\.com|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com")
-_REPO = re.compile(r"(?:(?P<host>[^/]+)/)?(?P<repo>[A-Za-z0-9-]+/[A-Za-z0-9._-]+)")
+_REPO = re.compile(r"(?:(?P<host>[^/]+)/)?(?P<repo>[A-Za-z0-9_-]+/[A-Za-z0-9._-]+)")
 _HTTPS_REMOTE = re.compile(
     r"https://(?:[^@/]+@)?(?P<host>[A-Za-z0-9.-]+)/"
-    r"(?P<repo>[A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?"
+    r"(?P<repo>[A-Za-z0-9_-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?"
 )
 # An SSH remote on any host, as a URL or scp-like (HOST:OWNER/NAME). The host may be an alias
 # from ~/.ssh/config. It cannot start with "-", so ssh never reads it as an option.
 _SSH_REMOTE = re.compile(
     r"(?:ssh://(?:[^@/]+@)?(?P<url_host>[A-Za-z0-9][A-Za-z0-9._-]*)(?::\d+)?/"
     r"|(?:[^@/:]+@)?(?P<scp_host>[A-Za-z0-9][A-Za-z0-9._-]*):)"
-    r"(?P<repo>[A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?"
+    r"(?P<repo>[A-Za-z0-9_-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?"
 )
 _SHA = re.compile(r"[0-9a-f]{40}")
 

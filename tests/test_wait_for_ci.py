@@ -583,6 +583,23 @@ def test_repo_on_the_command_line_is_refused_otherwise(ci: ModuleType, repo: str
         ci.resolve_repo(repo)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://octo.ghe.com/mona_octo/repo.git",
+        "octo@octo.ghe.com:mona_octo/repo.git",
+        "ssh://octo@octo.ghe.com/mona_octo/repo",
+    ],
+)
+def test_a_managed_users_repo_is_accepted(
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    # A managed user's name, as on every ghe.com host, ends in _shortcode.
+    monkeypatch.setattr(ci, "_git", lambda *args: url)
+    assert ci.resolve_repo(None) == (GHE, "mona_octo/repo")
+    assert ci.resolve_repo("octo.ghe.com/mona_octo/repo") == (GHE, "mona_octo/repo")
+
+
 def test_a_full_sha_needs_no_git(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     def no_git(*args: str) -> str:
         raise AssertionError("git was run")

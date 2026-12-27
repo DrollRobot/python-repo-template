@@ -2676,6 +2676,9 @@ def clone_empty(fx: Fixture, origin: str) -> None:
         ("git@github.com:acme/w.git", ("github.com", "acme", "w")),
         ("octo@octo.ghe.com:acme/w.git", ("octo.ghe.com", "acme", "w")),
         ("ssh://git@github.com:22/acme/w.git", ("github.com", "acme", "w")),
+        # A managed user's name, as on every ghe.com host, ends in _shortcode.
+        ("https://octo.ghe.com/mona_octo/w", ("octo.ghe.com", "mona_octo", "w")),
+        ("octo@octo.ghe.com:mona_octo/w.git", ("octo.ghe.com", "mona_octo", "w")),
         ("work:acme/w.git", ("octo.ghe.com", "acme", "w")),
         ("ssh://git@work/acme/w", ("octo.ghe.com", "acme", "w")),
         ("https://work/acme/w", None),
@@ -2862,6 +2865,8 @@ def test_new_into_a_clone_from_another_host_has_no_github_host(fxw: Fixture) -> 
     clone_empty(fxw, "https://gitlab.com/jane/other.git")
     code, _out, err = new_widget(fxw)
     assert code == 0, err
+    assert "note: the folder's 'origin' remote is not on github.com or <org>.ghe.com" in err
+    assert "gitlab.com" not in err
     assert child_values(fxw)["github_host"] == "none"
     assert child_values(fxw)["repo"] == "widget"
 
