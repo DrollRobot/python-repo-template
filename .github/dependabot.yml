@@ -47,7 +47,9 @@ updates:
   - package-ecosystem: "uv"
     directory: "/"
     target-branch: "develop"
+    # <template-only github_host="!none">
     assignees: ["DrollRobot"]
+    # </template-only>
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -88,7 +90,11 @@ updates:
   # updates.
   - package-ecosystem: "uv"
     directory: "/"
+    # </template-only>
+    # <template-only feature="security_automerge" github_host="!none">
     assignees: ["DrollRobot"]
+    # </template-only>
+    # <template-only feature="security_automerge">
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 0
@@ -101,7 +107,9 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "develop"
+    # <template-only github_host="!none">
     assignees: ["DrollRobot"]
+    # </template-only>
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5

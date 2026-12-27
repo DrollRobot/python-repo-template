@@ -39,7 +39,8 @@ into a child: ``<template-only>`` blocks are stripped (always; or, when tagged
 ``feature="!x"``, only when it took it; ``feature="x|y"`` keeps the block when
 any listed term holds; a tag that names a ``[values]`` key instead,
 ``python="3.15|all-supported"``, keeps the block when the child's value for
-that key is one of those listed), and each ``[tokens]`` literal is replaced by
+that key is one of those listed, and ``github_host="!none"`` when it is any
+other; a tag with two conditions needs both), and each ``[tokens]`` literal is replaced by
 the child's value, in contents and paths. A token may derive its replacement from
 the value (``transform = "snake"``, ``"kebab"`` or ``"upper"``), so one value
 feeds several spellings; may place it in surrounding text (``format``), which
@@ -118,10 +119,24 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 # A token format's reference to another value key: {github_user}.
 _FORMAT_REF_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
-# The last path segment of a git remote URL, less any .git: the repository's name.
-_REPO_NAME_RE = re.compile(r"([^/:]+?)(?:\.git)?/*$")
-# The path segment before the repository's name: the account that owns it.
-_REPO_OWNER_RE = re.compile(r"([^/:]+)/[^/:]+?(?:\.git)?/*$")
+GITHUB_COM = "github.com"
+# The github_host value of a project with no GitHub repo.
+NO_HOST = "none"
+# The accepted hosts: github.com, and one name below ghe.com.
+_GITHUB_HOST_RE = re.compile(r"github\.com|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com")
+_HTTPS_REMOTE_RE = re.compile(
+    r"https://(?:[^@/]+@)?(?P<host>[A-Za-z0-9.-]+)/"
+    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
+)
+# An SSH remote on any host, as a URL or scp-like (HOST:OWNER/NAME). The host may be an
+# alias from ~/.ssh/config. It cannot start with "-", so ssh never reads it as an option.
+_SSH_REMOTE_RE = re.compile(
+    r"(?:ssh://(?:[^@/]+@)?(?P<url_host>[A-Za-z0-9][A-Za-z0-9._-]*)(?::\d+)?/"
+    r"|(?:[^@/:]+@)?(?P<scp_host>[A-Za-z0-9][A-Za-z0-9._-]*):)"
+    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+?)(?:\.git)?/?"
+)
+# A remote URL that may hold a secret: HTTPS with any user part, SSH with a password.
+_CREDENTIALS_RE = re.compile(r"https?://[^/]*@|ssh://[^/@]*:[^/]*@", re.IGNORECASE)
 # Leftover conflict markers from an earlier update. Only the labelled forms:
 # a bare "=======" is a legitimate setext heading in Markdown.
 _CONFLICT_RE = re.compile(rb"^(?:<{7}|>{7}) ", re.MULTILINE)
@@ -277,24 +292,126 @@ def target_origin_url(target: Path) -> str:
     return origin_url(target) if (target / ".git").is_dir() else ""
 
 
-def repo_name(target: Path) -> str:
-    """Return the name of the repository ``target`` was cloned from, else ``target``'s name.
+@dataclass(frozen=True)
+class Remote:
+    """The parts of a GitHub remote URL.
 
-    Cloning names the folder after the repository, so the fallback is usually
-    right too.
+    Attributes:
+        host: ``github.com`` or ``<org>.ghe.com``.
+        owner: The account that owns the repository.
+        repo: The repository's name.
     """
-    match = _REPO_NAME_RE.search(target_origin_url(target))
-    return match.group(1) if match else target.name
+
+    host: str
+    owner: str
+    repo: str
 
 
-def repo_owner(target: Path) -> str:
-    """Return the account that owns the repository ``target`` was cloned from, or ``""``.
+def github_host(name: str) -> str | None:
+    """Return ``name`` in lower case if it is an accepted GitHub host, else ``None``."""
+    name = name.lower()
+    return name if _GITHUB_HOST_RE.fullmatch(name) else None
 
-    The owner is the URL's path segment before the repository's name: ``jane``
-    in ``https://github.com/jane/widget.git`` or ``git@github.com:jane/widget.git``.
+
+def _ssh_hostname(host: str) -> str | None:
+    """Return the host name ssh connects to for ``host``, after ~/.ssh/config applies.
+
+    ``ssh -G`` prints the settings ssh would use for the host, without connecting.
+
+    Args:
+        host: A host name or a ``Host`` alias.
+
+    Returns:
+        The ``hostname`` setting in lower case, or ``None`` if ssh is missing or fails.
     """
-    match = _REPO_OWNER_RE.search(target_origin_url(target))
-    return match.group(1) if match else ""
+    ssh = shutil.which("ssh")
+    if ssh is None:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+            [ssh, "-G", host],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    settings = (line.partition(" ") for line in proc.stdout.splitlines())
+    return next((value.strip().lower() for key, _, value in settings if key == "hostname"), None)
+
+
+def parse_remote(url: str) -> Remote | None:
+    """Return the parts of a git remote URL, or ``None`` if it is not on an accepted host.
+
+    An SSH host that is not an accepted one counts when ssh resolves it, an alias, to one.
+
+    Args:
+        url: An HTTPS or SSH remote URL, or the scp-like form (``git@HOST:OWNER/NAME``).
+    """
+    if found := _HTTPS_REMOTE_RE.fullmatch(url):
+        host = github_host(found["host"])
+    elif found := _SSH_REMOTE_RE.fullmatch(url):
+        written = found["url_host"] or found["scp_host"]
+        host = github_host(written) or github_host(_ssh_hostname(written) or "")
+    else:
+        return None
+    return Remote(host, found["owner"], found["repo"]) if host else None
+
+
+def refuse_remote(url: str) -> str | None:
+    """Say why ``new`` cannot use the remote URL ``url``, or return ``None`` if it can.
+
+    The reason never holds the URL, which may hold a token.
+    """
+    if _CREDENTIALS_RE.match(url):
+        return "the remote URL holds a user name, password or token; give it without one"
+    if parse_remote(url) is None:
+        return (
+            f"the remote URL is not on {GITHUB_COM} or <org>.ghe.com; "
+            "leave it out and add the remote yourself after"
+        )
+    return None
+
+
+def resolve_remote(given: str | None, target: Path, *, yes: bool) -> tuple[Remote | None, str]:
+    """Settle a new project's remote: an empty clone's origin, ``--remote-url``, or a prompt.
+
+    Args:
+        given: The URL from ``--remote-url``, or ``None``.
+        target: The directory being created, or an empty clone.
+        yes: Never prompt.
+
+    Returns:
+        The remote's parts, or ``None`` when there is no remote on an accepted host. Then the
+        URL to add as ``origin``, or ``""`` when there is none to add.
+
+    Raises:
+        ConfigError: If the URL given cannot be used, or ``target`` already has an origin.
+    """
+    origin = target_origin_url(target)
+    if origin:
+        if given:
+            raise ConfigError(f"{target} already has an 'origin' remote: leave out --remote-url")
+        return parse_remote(origin), ""
+    if given is None and not yes and sys.stdin.isatty():
+        while True:
+            given = input("Remote URL (blank for none): ").strip()
+            reason = refuse_remote(given) if given else None
+            if reason is None:
+                break
+            print(f"error: {reason}", file=sys.stderr)
+    url = (given or "").strip()
+    if not url:
+        return None, ""
+    reason = refuse_remote(url)
+    if reason:
+        raise ConfigError(reason)
+    return parse_remote(url), url
 
 
 def gitlink_sha(root: Path, treeish: str, path: str) -> str | None:
@@ -1576,6 +1693,22 @@ def child_config_skeleton(manifest: Manifest) -> str:
     )
 
 
+def accepted_host(value: str, where: str) -> str:
+    """Return a ``github_host`` value in lower case.
+
+    Args:
+        value: The value given.
+        where: Label for the error message.
+
+    Raises:
+        ConfigError: If it is neither an accepted GitHub host nor :data:`NO_HOST`.
+    """
+    host = NO_HOST if value == NO_HOST else github_host(value)
+    if host is None:
+        raise ConfigError(f"{where} github_host must be {GITHUB_COM}, <org>.ghe.com or {NO_HOST}")
+    return host
+
+
 def load_child_config(root: Path, manifest: Manifest) -> ChildConfig:
     """Read the child's ``.template.toml`` from the first of :data:`CHILD_CONFIG_PATHS`.
 
@@ -1611,6 +1744,8 @@ def load_child_config(root: Path, manifest: Manifest) -> ChildConfig:
         raise ConfigError(f"{w}: [template] needs url (string) and commit (a template commit hash)")
 
     values = _table(raw.get("values", {}), f"{w}: [values]")
+    if "github_host" in manifest.value_keys:
+        values.setdefault("github_host", GITHUB_COM)  # made before the template had the key
     missing = [k for k in manifest.value_keys if k not in values]
     if missing:
         lines = "\n".join(f'  {k} = "..."' for k in missing)
@@ -1621,6 +1756,13 @@ def load_child_config(root: Path, manifest: Manifest) -> ChildConfig:
     _reject_unknown(values, manifest.value_keys, f"{w}: [values]")
     if not all(isinstance(v, str) for v in values.values()):
         raise ConfigError(f"{w}: [values] must all be strings")
+    if "github_host" in values:
+        values["github_host"] = accepted_host(values["github_host"], f"{w}: [values]")
+        empty = [k for k in ("github_user", "repo", "repo_owner") if values.get(k) == ""]
+        if values["github_host"] != NO_HOST and empty:
+            raise ConfigError(
+                f"{w}: [values] {', '.join(empty)} needs a value when github_host is not {NO_HOST}"
+            )
 
     features = _table(raw.get("features", {}), f"{w}: [features]")
     features = {k: v for k, v in features.items() if k not in RETIRED_FEATURES}
@@ -2764,22 +2906,56 @@ def parse_assignments(items: list[str], allowed: Iterable[str], flag: str) -> di
     return result
 
 
+def _remote_values(
+    given: dict[str, str], target: Path, remote: Remote | None
+) -> tuple[dict[str, str], bool]:
+    """Settle ``github_host`` and ``repo``, and ``repo_owner`` if the remote or ``--set`` has it.
+
+    Args:
+        given: Values from ``--set``, which win over the remote's parts.
+        target: The directory being created.
+        remote: The project's remote, or ``None``.
+
+    Returns:
+        The values, and whether the project has a GitHub host.
+
+    Raises:
+        ConfigError: If the host is not accepted, or ``--set`` names a repo without a host.
+    """
+    host = accepted_host(
+        given.get("github_host", remote.host if remote else NO_HOST), "--set github_host:"
+    )
+    repo_keys = [key for key in ("repo", "repo_owner") if key in given]
+    if host == NO_HOST and repo_keys:
+        raise ConfigError(
+            f"--set {repo_keys[0]} needs a GitHub host: "
+            "pass --remote-url, or --set github_host=HOST"
+        )
+    values = {"github_host": host, "repo": remote.repo if remote else target.name}
+    if host == NO_HOST:
+        values["repo_owner"] = ""
+    elif remote:
+        values["repo_owner"] = remote.owner
+    return values | {key: given[key] for key in repo_keys}, host != NO_HOST
+
+
 def resolve_values(
     manifest: Manifest,
     given: dict[str, str],
     target: Path,
     *,
     yes: bool,
+    remote: Remote | None = None,
     ask: set[str] | None = None,
 ) -> dict[str, str]:
-    """Settle token values for a new child: ``--set``, else a prompt, else the default.
+    """Settle token values for a new project: ``--set``, else a prompt, else the default.
 
-    The default for ``project`` is the target directory's name; for ``repo``,
-    the name of the repository the target was cloned from, else the target
-    directory's name (:func:`repo_name`); for ``repo_owner``, the account that
-    owns that repository (:func:`repo_owner`), else the ``github_user`` value,
-    so it is settled after ``github_user``; for any other key it is the
-    template's own literal, so an unset placeholder stays a visible
+    ``github_host``, ``repo`` and ``repo_owner`` are never prompted for: they come from
+    ``remote``. Without one the host is :data:`NO_HOST`, and ``github_user`` is neither asked
+    for nor required. A host with no known owner takes ``github_user`` as the ``repo_owner``.
+
+    The default for ``project`` is the target directory's name; for any other key it is
+    the template's own literal, so an unset placeholder stays a visible
     placeholder rather than being guessed. Only the keys in ``ask``
     are prompted for; the rest take their defaults. A ``required`` key has no
     default: it is prompted for until answered, whether in ``ask`` or not, and
@@ -2790,27 +2966,30 @@ def resolve_values(
         given: Values from ``--set``.
         target: The directory being created.
         yes: Never prompt.
+        remote: The project's remote, or ``None``.
         ask: The keys to prompt for, or ``None`` for every key.
 
     Returns:
         One value per :attr:`Manifest.value_keys`.
 
     Raises:
-        ConfigError: If a required value is missing or empty, or a value gives an
-            invalid name under one of its transforms.
+        ConfigError: If a required value is missing or empty, the GitHub host is not an
+            accepted one, or a value gives an invalid name under one of its transforms.
     """
     defaults = manifest.placeholder_values()
     if "project" in defaults:
         defaults["project"] = target.name
-    if "repo" in defaults:
-        defaults["repo"] = repo_name(target)
-    owner = repo_owner(target) if "repo_owner" in defaults else ""
     required = manifest.required_keys
-    interactive = not yes and sys.stdin.isatty()
     values: dict[str, str] = {}
-    for key in sorted(manifest.value_keys, key=lambda k: k == "repo_owner"):
-        if key == "repo_owner":
-            defaults[key] = owner or values.get("github_user") or defaults[key]
+    if "github_host" in defaults:
+        values, has_host = _remote_values(given, target, remote)
+        if not has_host:
+            required.discard("github_user")
+            values["github_user"] = given.get("github_user", "")
+    interactive = not yes and sys.stdin.isatty()
+    for key in manifest.value_keys:
+        if key in values or key == "repo_owner":
+            continue
         if key in given:
             values[key] = given[key]
         elif key in required and interactive:
@@ -2827,6 +3006,8 @@ def resolve_values(
             values[key] = defaults[key]
         if key in required and not values[key].strip():
             raise ConfigError(f"--set {key}=: {key} needs a non-empty value")
+    values.setdefault("repo_owner", given.get("repo_owner") or values.get("github_user", ""))
+    values = {key: values[key] for key in manifest.value_keys}
     manifest.replacements(values)  # fail before anything is written
     return values
 
@@ -3049,7 +3230,9 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
     """Create a project from the template: write every shipped file, git init, stage.
 
     Features are settled first, so only the values the project's files use are
-    asked for. Then the manifest's ``[new].bootstrap`` commands run in the project
+    asked for. The remote URL comes next. It is optional, gives the project's GitHub
+    host, owner and repo name, and is added as ``origin``; nothing contacts it.
+    Then the manifest's ``[new].bootstrap`` commands run in the project
     (unless ``--no-bootstrap``) and their results are staged too. Nothing is
     committed: the author identity is the user's.
 
@@ -3059,7 +3242,7 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
 
     Raises:
         ConfigError: If the target is not empty, the template is dirty (without
-            ``--force``), or a value or feature choice is invalid.
+            ``--force``), or the remote URL, a value or a feature choice is invalid.
     """
     manifest = load_manifest(root)
     target = Path(args.child).resolve()
@@ -3089,7 +3272,9 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
     ]
     used = manifest.keys_in(unsubstituted_texts(root, manifest, shipping, enabled))
     used |= marker_keys(root, shipping)
-    values = resolve_values(manifest, given, target, yes=args.yes, ask=used)
+    has_host_key = "github_host" in manifest.value_keys
+    remote, remote_url = resolve_remote(args.remote_url, target, yes=args.yes or not has_host_key)
+    values = resolve_values(manifest, given, target, yes=args.yes, remote=remote, ask=used)
     replacements = manifest.replacements(values)
     shipped = [(path, map_path(path, manifest, replacements)) for path in shipping]
     clashes = path_clashes(shipped)
@@ -3121,6 +3306,10 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
 
     git(target, "init", "-q")
     git(target, "symbolic-ref", "HEAD", "refs/heads/main")
+    if remote_url:
+        added = git(target, "remote", "add", "origin", remote_url, check=False)
+        if added.returncode != 0:  # not git()'s own error, which would show the URL
+            raise ConfigError(f"git could not add the 'origin' remote to {target}")
     sub_notes: list[str] = []
     if add_submodules:
         sub_notes = _add_submodules(root, target)
@@ -3340,6 +3529,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "token value (repeatable); unset keys default to the directory name for `project`, "
             "else the template's literal, except required keys, which have no default"
+        ),
+    )
+    p.add_argument(
+        "--remote-url",
+        metavar="URL",
+        help=(
+            "the project's git remote on github.com or <org>.ghe.com, added as `origin`; "
+            "links in the project's files point to it; without one the project gets no such links"
         ),
     )
     p.add_argument(

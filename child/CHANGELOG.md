@@ -7,4 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+<!-- <template-only github_host="!none"> -->
 [Unreleased]: https://github.com/DrollRobot/python-repo-template/commits/HEAD
+<!-- </template-only> -->

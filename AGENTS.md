@@ -40,17 +40,22 @@ from it and keeps them in sync, as `template.toml` directs.
   `<template-only feature="x">` to tie it to a feature, or
   `<template-only python="3.15|all-supported">` to tie it to the values of a
   `[tokens]` key) in the file's comment syntax, closed by `</template-only>`.
+  `!` before a term means every other one: `github_host="!none"`. A marker can
+  hold two conditions, and both must hold:
+  `<template-only feature="x" github_host="github.com">`.
   Blocks do not nest. Every file must
   stay valid, and the template must keep working, with the markers in place.
 - `python_repo_template`, `python-repo-template` and `DrollRobot` are tokens:
   every occurrence is replaced by the project's own value. Do not write them
   in shipped prose outside a template-only block unless the project's value
   belongs there.
-- Links to a project's repo take its repo owner and name, which may differ
-  from its GitHub user and package name: write
-  `DrollRobot/python-repo-template`,
+- Links to a project's repo take its GitHub host, repo owner and name, which may
+  differ from its GitHub user and package name: write
+  `github.com/DrollRobot/python-repo-template`,
   `DrollRobot.github.io/python-repo-template` or `cd python-repo-template`.
   A bare `DrollRobot` is the project's GitHub user, never the repo owner.
+- A project may have no GitHub repo. Put every link to its repo, and its GitHub
+  user, in a `github_host="!none"` block.
 - `validate` fails on a token's literal outside the files that token lists in
   `files`, such as a bare `3.15` outside `.python-version`. Decide what the
   text means. If it is the project's value, write it in a form a longer token

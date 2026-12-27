@@ -104,6 +104,17 @@ Before a manual release, pull `main` and `develop`. The workflow may have
 released since you last looked, and a merge-back pull request may still be
 open.
 
+### On ghe.com
+
+The workflow and both scripts are written to work with a repo on
+`<org>.ghe.com`, but have not been run there. These points are not confirmed:
+
+- Dependabot security updates run there.
+- The `actions/create-github-app-token` action works there.
+- Commit addresses end in `users.noreply.<org>.ghe.com`.
+- `scripts/github_settings.py` can register the App and find the id of the
+  GitHub Actions app.
+
 ## Turn it on
 
 1. Turn on the `security_automerge` and `security_autorelease` features in

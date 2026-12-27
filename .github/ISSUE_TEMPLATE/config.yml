@@ -8,7 +8,7 @@
 # blank_issues_enabled: false forces contributors to use one of the issue
 # forms (bug_report.yml, feature_request.yml) rather than opening a blank
 # issue. The contact_links entry points them to your docs site first; it
-# ships only with the github_pages feature.
+# ships only with the github_pages feature, to projects on github.com.
 #
 # To customize:
 #   - The GitHub username and repository name in the docs URL are tokens;
@@ -20,7 +20,7 @@
 # .github/ISSUE_TEMPLATE/config.yml
 
 blank_issues_enabled: false
-# <template-only feature="github_pages">
+# <template-only feature="github_pages" github_host="github.com">
 contact_links:
   - name: Documentation
     url: https://DrollRobot.github.io/python-repo-template/

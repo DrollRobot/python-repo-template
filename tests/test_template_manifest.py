@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -101,7 +102,7 @@ TEMPLATE_TRACES = (
 PROJECT_VALUES = (
     "--set", "project=my-widget", "--set", "github_user=octo-dev",
     "--set", "copyright_holder=Jane Doe", "--set", "copyright_year=2026",
-    "--set", "company=Widget Co",
+    "--set", "company=Widget Co", "--remote-url", "https://github.com/octo-dev/my-widget",
 )  # fmt: skip
 # Integration tests skip the bootstrap ([new] in template.toml): it needs uv and
 # the network. The live e2e test runs it.
@@ -226,7 +227,7 @@ def test_real_template_links_use_the_repo_owner_and_name(real_template: Path) ->
     project = real_template.parent / "repo-links"
     code, _out, err = run(
         "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES,
-        "--set", "project=my_widget", "--set", "repo=my-widget", "--set", "repo_owner=acme-org",
+        "--set", "project=my_widget", "--remote-url", "git@github.com:acme-org/my-widget.git",
         *_features("all-on"),
     )  # fmt: skip
     assert code == 0, err
@@ -246,6 +247,84 @@ def test_real_template_links_use_the_repo_owner_and_name(real_template: Path) ->
         assert "github.com/acme-org/my-widget.git\ncd my-widget\n" in (project / rel).read_text()
     assert 'assignees: ["octo-dev"]' in (project / ".github/dependabot.yml").read_text()
     assert "[octo-dev](https://github.com/octo-dev)" in (project / "SECURITY.md").read_text()
+
+
+def shipped_texts(project: Path) -> dict[str, str]:
+    """Return the text of every file ``new`` wrote, less the project config."""
+    names = sh(project, "ls-files").split()
+    return {
+        name: (project / name).read_text("utf-8", "replace")
+        for name in names
+        if name != ts.CHILD_CONFIG_NAME
+    }
+
+
+@pytest.mark.integration
+def test_real_template_links_use_the_projects_ghe_com_host(real_template: Path) -> None:
+    project = real_template.parent / "ghe-links"
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES,
+        "--remote-url", "octo@octo.ghe.com:acme-org/my-widget.git", *_features("all-on"),
+    )  # fmt: skip
+    assert code == 0, err
+    texts = shipped_texts(project)
+    for rel in (
+        "README.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "mkdocs.yml",
+        "docs/development.md",
+    ):
+        assert "https://octo.ghe.com/acme-org/my-widget" in texts[rel], rel
+    assert "[octo-dev](https://octo.ghe.com/octo-dev)" in texts["SECURITY.md"]
+    assert texts[".github/dependabot.yml"].count('assignees: ["octo-dev"]') == 3
+    wrong = re.compile(r"github\.com[/:](?:acme-org|octo-dev)|github\.io")
+    assert [rel for rel, text in texts.items() if wrong.search(text)] == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("choice", ["defaults", "all-on", "all-off"])
+def test_real_template_without_a_remote_has_no_repo_links(real_template: Path, choice: str) -> None:
+    project = real_template.parent / f"offline-{choice}"
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *_features(choice),
+        "--set", "copyright_holder=Jane Doe", "--set", "copyright_year=2026",
+        "--set", "company=Widget Co",
+    )  # fmt: skip
+    assert code == 0, err
+    assert sh(project, "remote") == ""
+    texts = shipped_texts(project)
+    left_out = (
+        *TEMPLATE_TRACES, "https://none", "github.io", "assignees:", "ci.yml/badge.svg",
+        "git clone", "repo_url", "[Unreleased]: ",
+    )  # fmt: skip
+    # The scripts and their tests handle such links; they do not hold the project's own.
+    prose = {rel: text for rel, text in texts.items() if not rel.endswith(".py")}
+    hits = [f"{rel}: {text}" for rel, body in prose.items() for text in left_out if text in body]
+    assert hits == []
+    assert [rel for rel, text in prose.items() if "[](" in text or "\n\n\n\n" in text] == []
+    assert ".github/workflows/ci.yml" in texts
+    for rel, text in texts.items():
+        if rel.startswith(".github/") and rel.endswith(".yml"):
+            assert yaml.safe_load(text), rel
+    if choice != "all-off":
+        assert "`CONTRIBUTING.md`" in texts["docs/development.md"]
+        assert "**Email:** FIXME" in texts["SECURITY.md"]
+
+
+@pytest.mark.unit
+def test_the_host_token_matches_only_the_projects_own_links() -> None:
+    # The token has no owner in it, so a link to someone else's repo would get the
+    # project's host too.
+    manifest = ts.load_manifest(ROOT)
+    tracked = [t.path for t in ts.tracked_files(ROOT) if not t.gitlink]
+    strays = []
+    for path, rule in ts.classify(manifest, tracked).items():
+        data = (ROOT / path).read_bytes()
+        if rule.kind != "exclude" and not ts.is_binary(data):
+            text = data.decode("utf-8")
+            strays += [path] * len(re.findall(r"\]\(https://github\.com/(?!DrollRobot\b)", text))
+    assert strays == []
 
 
 @pytest.mark.integration
@@ -323,7 +402,7 @@ def test_real_template_asks_only_for_the_values_its_license_uses(
     )  # fmt: skip
     assert code == 0, err
     asked = {c.args[0].split(" ", 1)[0] for c in ask.call_args_list}
-    assert asked == {"license", "python", "repo", "repo_owner", *license_keys}
+    assert asked == {"license", "python", "Remote", *license_keys}
     # No license: no LICENSE file, and no License section in the README.
     licensed = license_answer != "none"
     assert (project / "LICENSE").exists() is licensed
@@ -442,7 +521,12 @@ def test_real_template_new_project_passes_its_gates(
     else:
         extra = _features(choice)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
-    code, out, err = run("--template", real_template, "new", project, "-y", *PROJECT_VALUES, *extra)
+    # No origin: with one, the settings script that runs after `new` would ask GitHub
+    # about a repo that is not ours.
+    code, out, err = run(
+        "--template", real_template, "new", project, "-y", *PROJECT_VALUES,
+        "--remote-url", "", "--set", "github_host=github.com", *extra,
+    )  # fmt: skip
     assert code == 0, err
     # The bootstrap ran: version reset, dependencies locked, baseline scanned, hooks
     # installed, and all of it staged.

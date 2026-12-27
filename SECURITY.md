@@ -38,8 +38,13 @@ Use one of the following:
 - **GitHub private vulnerability reporting:** On this repository's Security tab,
   click "Report a vulnerability". This keeps the report private and creates a
   coordinated disclosure process.
+<!-- <template-only github_host="!none"> -->
 - **Email:** Contact the maintainer at the email address listed on the GitHub
   profile for [DrollRobot](https://github.com/DrollRobot).
+<!-- </template-only> -->
+<!-- <template-only github_host="none"> -->
+- **Email:** FIXME: the maintainer's email address.
+<!-- </template-only> -->
 
 Please include:
 

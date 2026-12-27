@@ -1,7 +1,9 @@
 # FIXME: set site_description for your project
 site_name: python-repo-template
 site_description: FIXME
+# <template-only github_host="!none">
 repo_url: https://github.com/DrollRobot/python-repo-template
+# </template-only>
 
 theme:
   name: material

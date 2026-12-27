@@ -2,9 +2,14 @@
 
 ## Set up a development environment
 
+<!-- <template-only github_host="!none"> -->
 ```bash
 git clone https://github.com/DrollRobot/python-repo-template.git
 cd python-repo-template
+```
+
+<!-- </template-only> -->
+```bash
 uv sync                                     # create the venv, install dev/test deps
 uv run pre-commit install                   # commit hooks
 uv run pre-commit install --hook-type pre-push
@@ -15,13 +20,23 @@ uv run pre-commit install --hook-type pre-push
 
 ## Run the tests
 
+<!-- <template-only github_host="!none"> -->
 [AGENTS.TESTING.md](https://github.com/DrollRobot/python-repo-template/blob/main/AGENTS.TESTING.md)
 lists the commands that run the checks and tests.
+<!-- </template-only> -->
+<!-- <template-only github_host="none"> -->
+`AGENTS.TESTING.md` lists the commands that run the checks and tests.
+<!-- </template-only> -->
 
 ## Contribute
 
+<!-- <template-only github_host="!none"> -->
 [CONTRIBUTING.md](https://github.com/DrollRobot/python-repo-template/blob/main/CONTRIBUTING.md)
 gives the rules for commits and pull requests.
+<!-- </template-only> -->
+<!-- <template-only github_host="none"> -->
+`CONTRIBUTING.md` gives the rules for commits and pull requests.
+<!-- </template-only> -->
 <!-- <template-only feature="container_job"> -->
 
 ## Run as a container job

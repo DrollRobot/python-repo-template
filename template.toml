@@ -12,9 +12,10 @@
 # `<template-only feature="x">` blocks do the same for parts of a file. A
 # feature with `options` is one choice among them, or none: `new` asks once.
 # A `<template-only python="3.15|all-supported">` block reaches only projects
-# whose python value is one of those listed; any [tokens] key works.
+# whose python value is one of those listed; any [tokens] key works. `!` before a
+# value means every other value. A block with two conditions needs both.
 
-manifest_format = 7
+manifest_format = 8
 
 exclude = [
   "template.toml",
@@ -64,12 +65,21 @@ next_steps = [
 "<COPYRIGHT YEAR>" = "copyright_year"
 "<COMPANY>" = "company"
 
-# The GitHub repository's owner and name, for links. The owner may be an
-# organization rather than the github_user; the name may be spelled unlike the
-# package. `new` offers the owner and name of the repository the project was
-# cloned from, else the github_user and the project folder's name. Each
+# The GitHub repository's host, owner and name, for links. `new` takes them from
+# the project's remote URL. The host is github.com, <org>.ghe.com, or none for a
+# project with no GitHub repo: put each link to the repo in a
+# <template-only github_host="!none"> block. The owner may be an organization
+# rather than the github_user; the name may be spelled unlike the package. Each
 # literal holds the whole link part, since the bare name is also the project's
 # kebab spelling.
+[tokens."](https://github.com/"]  # a Markdown link to the github_user's profile
+key = "github_host"
+format = "](https://{}/"
+
+[tokens."github.com/DrollRobot/python-repo-template"]
+key = "repo_owner"
+format = "{github_host}/{}/{repo}"
+
 [tokens."DrollRobot/python-repo-template"]
 key = "repo_owner"
 format = "{}/{repo}"

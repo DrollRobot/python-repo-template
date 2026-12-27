@@ -56,13 +56,22 @@ hand instead.
 
 ## Linking to a project's repo
 
-A project's repository may be owned by an organization rather than its GitHub
-user, and its name may be spelled unlike its package. Write a link to the
-project's repo as `DrollRobot/python-repo-template`, or
-`DrollRobot.github.io/python-repo-template` for its docs site, and `cd` into a
-clone as `cd python-repo-template`: these take the repository's owner and
-name. Anywhere else, `DrollRobot` is the project's GitHub user and
-`python_repo_template` is the package name.
+A project's repository may be on `github.com` or `<org>.ghe.com`, or the project
+may have none. It may be owned by an organization rather than the project's GitHub
+user, and its name may be spelled unlike its package. Write these forms, which take
+the repository's host, owner and name:
+
+- A link to the repo: `https://github.com/DrollRobot/python-repo-template`. Put it in a
+  `<template-only github_host="!none">` block, so a project with no GitHub repo
+  does not get it. If the text is needed without the link, add a
+  `<template-only github_host="none">` block.
+- A link to its docs site: `DrollRobot.github.io/python-repo-template`. Put it in a
+  `<template-only feature="github_pages" github_host="github.com">` block.
+- `cd` into a clone: `cd python-repo-template`.
+
+Anywhere else, `DrollRobot` is the project's GitHub user and
+`python_repo_template` is the package name. A project with no GitHub repo may have
+no GitHub user, so put that in a `github_host="!none"` block too.
 
 ## Tokens that match other text
 

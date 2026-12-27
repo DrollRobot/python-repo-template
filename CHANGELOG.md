@@ -8,6 +8,18 @@ changes (see the [README](README.md)).
 
 ## [Unreleased]
 
+### Added
+
+- The scripts work with repos on `<org>.ghe.com`.
+- `new --remote-url` sets the project's `origin` and links. Leave it out for an
+  offline project.
+
+### Changed
+
+- `new` without a remote URL leaves out the GitHub links. It no longer asks for
+  `repo` and `repo_owner`.
+- `scripts/github_settings.py` works when `origin` uses an SSH host alias.
+
 ## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
 
 ### Added

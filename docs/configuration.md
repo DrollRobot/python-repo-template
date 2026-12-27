@@ -7,14 +7,16 @@ template commit, and adds the features the template gained since then to `[featu
 ## Values
 
 `new` asks for each value, or takes it from `--set KEY=VALUE`. Every occurrence of a token in
-the template's files is replaced by the project's value.
+the template's files is replaced by the project's value. `github_host`, `repo` and `repo_owner`
+come from the remote URL that `new` asks for. `--set` for one of them wins over the URL.
 
 | Value | What it sets | Default |
 | --- | --- | --- |
 | `project` | The project name. `My Widget`, `my-widget` and `my_widget` all give the package `my_widget` and the distribution `my-widget`. | The folder's name. |
-| `github_user` | Your GitHub user. | None. `new` refuses to run without it. |
-| `repo` | The GitHub repository's name, used in links. | The name of the repository the folder was cloned from, else the folder's name. |
-| `repo_owner` | The GitHub user or organization that owns the repository, used in links. | The owner of the repository the folder was cloned from, else `github_user`. |
+| `github_host` | The GitHub host in links: `github.com`, `<org>.ghe.com`, or `none` for a project with no GitHub repo. A project config without it counts as `github.com`. | The remote URL's host, else `none`. |
+| `github_user` | Your GitHub user. | None. `new` refuses to run without it, unless `github_host` is `none`. |
+| `repo` | The GitHub repository's name, used in links. | The name in the remote URL, else the folder's name. |
+| `repo_owner` | The GitHub user or organization that owns the repository, used in links. | The owner in the remote URL, else `github_user`. |
 | `python` | The Python version. `all-supported` supports every maintained Python version, develops and type-checks on the oldest, and runs CI on all of them. A version such as `3.13` sets `requires-python = "==3.13.*"` and runs CI on that version only. | `all-supported` |
 | `copyright_holder` | The name in the license. `new` asks for it only when the chosen license uses it. | `<COPYRIGHT HOLDER>`, left in the license as text to replace. |
 | `copyright_year` | The year in the license. `new` asks for it only when the chosen license uses it. | `<COPYRIGHT YEAR>`, left in the license as text to replace. |
@@ -24,6 +26,18 @@ To change a value in an existing project, edit it in `[values]` and run `update`
 rewrites the managed files. It keeps the project copy of every merge file and seed file, so
 change the value in those by hand. [Usage](usage.md#move-to-another-python-version) gives the
 steps for the `python` value.
+
+### Put an offline project on GitHub
+
+A project made without a remote URL has `github_host = "none"` and no links to a GitHub repo. To
+add them:
+
+1. Add the remote: `git remote add origin <url>`.
+2. In `[values]`, set `github_host`, `github_user`, `repo_owner` and `repo`.
+3. Run `update`.
+4. Copy the links you want into the merge files and seed files by hand, from a project made
+   with a remote URL. They are in `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
+   `mkdocs.yml`, `docs/` and `.github/dependabot.yml`.
 
 ## Features
 

@@ -19,18 +19,20 @@ uv run scripts/template_sync.py new ../<new repo name>
 
 It asks which optional features to keep, and which license to use: MIT (the
 default), Apache 2.0, GPL 3.0, proprietary, or none, which leaves out the
-`LICENSE` file. Then it asks for each value that `--set` didn't give and the
-project's files use:
+`LICENSE` file. Next it asks for the project's remote URL, which is optional:
+
+- **With a URL** on `github.com` or `<org>.ghe.com`, `new` adds it as `origin`, and
+  the links in the project's files point to that repo. The repo does not have to
+  exist yet.
+- **Without one**, the project gets no links to a GitHub repo. To put it on
+  GitHub later, see [Configuration](configuration.md#put-an-offline-project-on-github).
+
+Then it asks for each value that `--set` didn't give and the project's files use:
 
 - the project name (default: the directory's name). Any of `My Widget`,
   `my-widget` or `my_widget` gives both the `my_widget` package and the
   `my-widget` distribution.
-- your GitHub user (no default).
-- the GitHub repository's name, for links (default: the name of the
-  repository the directory was cloned from, else the directory's name).
-- the GitHub repository's owner, for links: a user or organization (default:
-  the owner of the repository the directory was cloned from, else your GitHub
-  user).
+- your GitHub user (no default). It asks only when the project has a remote URL.
 - the Python version.
 - whatever the chosen license names: the copyright holder and year, and for
   the proprietary license, also the company.
@@ -43,7 +45,8 @@ version such as `3.13` pins the project to exactly that Python
 
 `-y` takes every default without asking; `--feature NAME=false` turns a
 feature off. The target must not exist, or be empty, or be an empty git
-repository (as cloning a newly created GitHub repo leaves). It writes the
+repository (as cloning a newly created GitHub repo leaves). An empty clone
+already has a remote, so `new` uses that and does not ask for the URL. It writes the
 project, creates an empty `.local/` folder for files kept out of git, runs
 `git init` on `main`, and stages everything.
 

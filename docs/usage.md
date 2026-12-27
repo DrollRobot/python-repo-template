@@ -27,9 +27,10 @@ after it.
 | Argument | What it does |
 | --- | --- |
 | `DIR` | The folder to create. It must not exist, or must be empty, or must be an empty git repository. |
+| `--remote-url URL` | Gives the project's git remote instead of asking for it: a repo on `github.com` or `<org>.ghe.com`, over HTTPS or SSH. `new` adds it as `origin` and points the project's links to it. |
 | `--set KEY=VALUE` | Gives a value instead of asking for it. Repeat it for each value. |
 | `--feature NAME=true\|false` | Turns a feature on or off instead of asking. Repeat it for each feature. |
-| `-y`, `--yes` | Asks nothing. Every value and feature you did not give takes its default. |
+| `-y`, `--yes` | Asks nothing. Every value and feature you did not give takes its default. Without `--remote-url`, the project has no remote. |
 | `--no-bootstrap` | Skips the commands listed under `[new]` in `template.toml` and prints them instead. |
 | `--no-submodules` | Skips `git submodule add`. Use it with no network. |
 | `--force` | Runs even when the template checkout has uncommitted changes. |

@@ -19,9 +19,15 @@ Thank you for your interest in contributing!
 
 ## Setting up a development environment
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
+
+<!-- <template-only github_host="!none"> -->
 ```
 git clone https://github.com/DrollRobot/python-repo-template.git
 cd python-repo-template
+```
+
+<!-- </template-only> -->
+```
 uv sync --all-groups --all-extras
 uv run pre-commit install
 uv run pre-commit install --hook-type pre-push

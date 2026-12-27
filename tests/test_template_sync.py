@@ -2493,15 +2493,19 @@ def test_limited_token_validate_warns_about_unused_entries(fxl: Fixture) -> None
 
 # The format-3 template plus a repo name, which links use. Its literals hold the
 # whole link part: the bare name is also the project's snake spelling.
-MANIFEST_REPO = MANIFEST_V3.replace("manifest_format = 3", "manifest_format = 4").replace(
+MANIFEST_REPO = MANIFEST_V3.replace("manifest_format = 3", "manifest_format = 8").replace(
     '"<HOLDER>" = "holder"\n',
     '"<HOLDER>" = "holder"\n'
+    '"https://github.com/" = { key = "github_host", format = "https://{}/" }\n'
     '"Octocat/demo_template" = { key = "repo", format = "{github_user}/{}" }\n'
     '"cd demo_template" = { key = "repo", format = "cd {}" }\n',
 )
 FILES_REPO = {
     **FILES_V3,
-    "README.md": "# demo-template\n\ngit clone https://github.com/Octocat/demo_template\n"
+    "README.md": "# demo-template\n\n"
+    '<!-- <template-only github_host="!none"> -->\n'
+    "git clone https://github.com/Octocat/demo_template\n"
+    "<!-- </template-only> -->\n"
     "cd demo_template\n",
 }
 
@@ -2524,7 +2528,10 @@ def test_token_render_and_unformat_with_refs() -> None:
 def test_repo_tokens_replace_whole_links() -> None:
     manifest = ts.parse_manifest(MANIFEST_REPO, Path("."), where="t")
     assert manifest.placeholder_values()["repo"] == "demo_template"
-    values = {"project": "My Widget", "github_user": "jane", "holder": "J", "repo": "Widget"}
+    values = {
+        "project": "My Widget", "github_user": "jane", "holder": "J", "repo": "Widget",
+        "github_host": "github.com",
+    }  # fmt: skip
     replacements = manifest.replacements(values)
     text = "github.com/Octocat/demo_template\ncd demo_template\nimport demo_template\n"
     assert ts.substitute(text, replacements) == (
@@ -2564,61 +2571,16 @@ def test_parse_manifest_rejects_bad_format_refs(tokens: str, fmt: int, message: 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("origin", "name"),
-    [
-        ("https://github.com/jane/Widget.Repo.git", "Widget.Repo"),
-        ("git@github.com:jane/widget-repo.git", "widget-repo"),
-        ("https://github.com/jane/widget_repo/", "widget_repo"),
-        (None, "widget"),
-    ],
-)
-def test_repo_name_reads_the_origin_remote(tmp_path: Path, origin: str | None, name: str) -> None:
-    target = tmp_path / "widget"
-    assert ts.repo_name(target) == "widget"  # not created yet
-    target.mkdir()
-    sh(target, "init", "-q")
-    if origin:
-        sh(target, "remote", "add", "origin", origin)
-    assert ts.repo_name(target) == name
-
-
-@pytest.mark.integration
-def test_repo_name_ignores_a_repository_the_target_sits_in(tmp_path: Path) -> None:
-    sh(tmp_path, "init", "-q")
-    sh(tmp_path, "remote", "add", "origin", "https://github.com/jane/outer.git")
-    (tmp_path / "widget").mkdir()
-    assert ts.repo_name(tmp_path / "widget") == "widget"
-
-
-@pytest.mark.integration
 def test_new_fills_repo_links(fxr: Fixture) -> None:
     code, _out, err = run(
         "--template", fxr.template, "new", fxr.child, "-y", "--set", "project=My Widget",
-        "--set", "github_user=jane", "--set", "repo=widget-repo",
+        "--set", "github_user=jane", "--remote-url", "https://github.com/acme/widget-repo.git",
     )  # fmt: skip
     assert code == 0, err
     assert fxr.read("README.md") == (
         "# my-widget\n\ngit clone https://github.com/jane/widget-repo\ncd widget-repo\n"
     )
     assert fxr.exists("pkg/my_widget/__init__.py")
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("origin", [None, "https://github.com/jane/Widget.Repo.git"])
-def test_new_repo_defaults_to_the_cloned_repository(fxr: Fixture, origin: str | None) -> None:
-    if origin:
-        # An empty clone of a new GitHub repository.
-        fxr.child.mkdir()
-        sh(fxr.child, "init", "-q")
-        sh(fxr.child, "remote", "add", "origin", origin)
-    code, _out, err = run(
-        "--template", fxr.template, "new", fxr.child, "-y", "--set", "github_user=jane"
-    )
-    assert code == 0, err
-    repo = "Widget.Repo" if origin else "widget"
-    assert tomllib.loads(fxr.read(".template.toml"))["values"]["repo"] == repo
-    assert f"https://github.com/jane/{repo}\n" in fxr.read("README.md")
 
 
 @pytest.mark.integration
@@ -2642,16 +2604,20 @@ def test_update_names_a_value_the_project_lacks(fx3: Fixture) -> None:
 # ---------------------------------------------------------------------------
 
 # The format-3 template plus a repo owner and name, which links use.
-MANIFEST_OWNER = MANIFEST_V3.replace("manifest_format = 3", "manifest_format = 4").replace(
+MANIFEST_OWNER = MANIFEST_V3.replace("manifest_format = 3", "manifest_format = 8").replace(
     '"<HOLDER>" = "holder"\n',
     '"<HOLDER>" = "holder"\n'
+    '"https://github.com/" = { key = "github_host", format = "https://{}/" }\n'
     '"Octocat/demo_template" = { key = "repo_owner", format = "{}/{repo}" }\n'
     '"cd demo_template" = { key = "repo", format = "cd {}" }\n',
 )
 FILES_OWNER = {
     **FILES_V3,
-    "README.md": "# demo-template\n\nby Octocat\n"
-    "git clone https://github.com/Octocat/demo_template\ncd demo_template\n",
+    "README.md": "# demo-template\n\n"
+    '<!-- <template-only github_host="!none"> -->\nby Octocat\n'
+    "git clone https://github.com/Octocat/demo_template\n"
+    "<!-- </template-only> -->\n"
+    "cd demo_template\n",
 }
 
 
@@ -2666,80 +2632,316 @@ def test_repo_owner_tokens_replace_whole_links() -> None:
     assert manifest.placeholder_values()["repo_owner"] == "Octocat"
     values = {
         "project": "My Widget", "github_user": "jane", "holder": "J",
-        "repo": "Widget", "repo_owner": "acme",
+        "repo": "Widget", "repo_owner": "acme", "github_host": "octo.ghe.com",
     }  # fmt: skip
     replacements = manifest.replacements(values)
-    text = "by Octocat\ngithub.com/Octocat/demo_template\ncd demo_template\n"
-    assert ts.substitute(text, replacements) == "by jane\ngithub.com/acme/Widget\ncd Widget\n"
+    text = "by Octocat\nhttps://github.com/Octocat/demo_template\ncd demo_template\n"
+    assert ts.substitute(text, replacements) == (
+        "by jane\nhttps://octo.ghe.com/acme/Widget\ncd Widget\n"
+    )
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("origin", "owner"),
-    [
-        ("https://github.com/acme/Widget.Repo.git", "acme"),
-        ("git@github.com:acme/widget-repo.git", "acme"),
-        ("https://github.com/acme/widget_repo/", "acme"),
-        ("git@example.com:widget.git", ""),
-        (None, ""),
-    ],
-)
-def test_repo_owner_reads_the_origin_remote(tmp_path: Path, origin: str | None, owner: str) -> None:
-    target = tmp_path / "widget"
-    assert ts.repo_owner(target) == ""  # not created yet
-    target.mkdir()
-    sh(target, "init", "-q")
-    if origin:
-        sh(target, "remote", "add", "origin", origin)
-    assert ts.repo_owner(target) == owner
+# ---------------------------------------------------------------------------
+# The remote URL a new project is given: its host, owner and repo name
+# ---------------------------------------------------------------------------
+
+GHE_URL = "octo@octo.ghe.com:acme/widget-repo.git"
+URL_PROMPT = "Remote URL (blank for none): "
 
 
-@pytest.mark.integration
-def test_repo_owner_ignores_a_repository_the_target_sits_in(tmp_path: Path) -> None:
-    sh(tmp_path, "init", "-q")
-    sh(tmp_path, "remote", "add", "origin", "https://github.com/acme/outer.git")
-    (tmp_path / "widget").mkdir()
-    assert ts.repo_owner(tmp_path / "widget") == ""
+def new_widget(fx: Fixture, *extra: object) -> tuple[int, str, str]:
+    """Run ``new`` without prompts, giving no value but those in ``extra``."""
+    return run("--template", fx.template, "new", fx.child, "-y", *extra)
+
+
+def child_values(fx: Fixture) -> dict[str, str]:
+    values: dict[str, str] = tomllib.loads(fx.read(".template.toml"))["values"]
+    return values
+
+
+def clone_empty(fx: Fixture, origin: str) -> None:
+    """Make the project folder an empty clone of ``origin``."""
+    fx.child.mkdir()
+    sh(fx.child, "init", "-q")
+    sh(fx.child, "remote", "add", "origin", origin)
 
 
 @pytest.mark.unit
-def test_resolve_values_offers_the_github_user_as_the_repo_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/acme/Widget.Repo.git", ("github.com", "acme", "Widget.Repo")),
+        ("https://GitHub.com/acme/w/", ("github.com", "acme", "w")),
+        ("https://octo.ghe.com/acme/w", ("octo.ghe.com", "acme", "w")),
+        ("git@github.com:acme/w.git", ("github.com", "acme", "w")),
+        ("octo@octo.ghe.com:acme/w.git", ("octo.ghe.com", "acme", "w")),
+        ("ssh://git@github.com:22/acme/w.git", ("github.com", "acme", "w")),
+        ("work:acme/w.git", ("octo.ghe.com", "acme", "w")),
+        ("ssh://git@work/acme/w", ("octo.ghe.com", "acme", "w")),
+        ("https://work/acme/w", None),
+        ("https://gitlab.com/a/b", None),
+        ("git@gitlab.com:a/b", None),
+        ("https://api.octo.ghe.com/a/b", None),
+        ("https://octo.ghe.com.example.net/a/b", None),
+        ("https://github.com/a", None),
+        ("https://github.com/a/b/c", None),
+        ("not a url", None),
+        ("", None),
+    ],
+)
+def test_parse_remote(
+    monkeypatch: pytest.MonkeyPatch, url: str, expected: tuple[str, str, str] | None
 ) -> None:
-    # No remote: the owner prompt offers the github_user typed before it.
-    manifest = ts.parse_manifest(MANIFEST_OWNER, Path("."), where="t")
-    ask = tty(monkeypatch, ["jane", "", "", "", ""])
-    values = ts.resolve_values(manifest, {}, tmp_path / "widget", yes=False)
-    assert [c.args[0] for c in ask.call_args_list] == [
-        "github_user (required): ",
-        "holder [<HOLDER>]: ",
-        "project [widget]: ",
-        "repo [widget]: ",
-        "repo_owner [jane]: ",
-    ]
-    assert values["repo_owner"] == "jane"
+    hosts = {"work": "octo.ghe.com"}
+    monkeypatch.setattr(ts, "_ssh_hostname", lambda host: hosts.get(host, host))
+    assert ts.parse_remote(url) == (ts.Remote(*expected) if expected else None)
+
+
+@pytest.mark.unit
+def test_parse_remote_never_gives_ssh_an_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_ssh(host: str) -> str:
+        raise AssertionError("ssh was run")
+
+    monkeypatch.setattr(ts, "_ssh_hostname", no_ssh)
+    assert ts.parse_remote("-oProxyCommand=x:acme/w.git") is None
+    assert ts.parse_remote("ssh://-oProxyCommand=x/acme/w.git") is None
+
+
+@pytest.mark.unit
+def test_ssh_hostname_reads_the_hostname_ssh_would_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    def answer(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv == ["/usr/bin/ssh", "-G", "work"]
+        return subprocess.CompletedProcess(argv, 0, "user git\nhostname Octo.ghe.com\n", "")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ssh")
+    monkeypatch.setattr(subprocess, "run", answer)
+    assert ts._ssh_hostname("work") == "octo.ghe.com"
+
+
+@pytest.mark.unit
+def test_ssh_hostname_is_none_when_ssh_is_missing_or_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 255, "", "bad config")
+
+    def hang(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ssh")
+    for reply in (fail, hang):
+        monkeypatch.setattr(subprocess, "run", reply)
+        assert ts._ssh_hostname("work") is None
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert ts._ssh_hostname("work") is None
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("origin", "owner"), [(None, "jane"), ("https://github.com/acme/widget.git", "acme")]
+    ("url", "host", "owner", "repo"),
+    [
+        (GHE_URL, "octo.ghe.com", "acme", "widget-repo"),
+        ("https://github.com/jane/Widget.Repo.git", "github.com", "jane", "Widget.Repo"),
+    ],
 )
-def test_new_repo_owner_defaults_to_the_cloned_repositorys_owner(
-    fxw: Fixture, origin: str | None, owner: str
+def test_new_with_a_remote_url(fxw: Fixture, url: str, host: str, owner: str, repo: str) -> None:
+    code, _out, err = new_widget(fxw, "--set", "github_user=jane", "--remote-url", url)
+    assert code == 0, err
+    values = child_values(fxw)
+    assert (values["github_host"], values["repo_owner"], values["repo"]) == (host, owner, repo)
+    assert sh(fxw.child, "remote", "get-url", "origin").strip() == url
+    readme = fxw.read("README.md")
+    assert f"by jane\ngit clone https://{host}/{owner}/{repo}\ncd {repo}\n" in readme
+    assert "[remote" not in fxw.read(".template.toml")
+    assert url not in fxw.read(".template.toml")
+
+
+@pytest.mark.integration
+def test_new_without_a_remote(fxw: Fixture) -> None:
+    code, _out, err = new_widget(fxw)
+    assert code == 0, err
+    values = child_values(fxw)
+    assert values["github_host"] == "none"
+    assert values["github_user"] == values["repo_owner"] == ""
+    assert values["repo"] == "widget"
+    assert sh(fxw.child, "remote") == ""
+    assert fxw.read("README.md") == "# widget\n\ncd widget\n"
+    # The project it made can be checked and updated.
+    fxw.child_commit()
+    code, _out, err = fxw.check("--strict")
+    assert code == 0, err
+
+
+@pytest.mark.integration
+def test_new_asks_for_the_remote_url_once(fxw: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    ask = tty(monkeypatch, ["", "", "", "", "", "", ""])
+    code, _out, err = run("--template", fxw.template, "new", fxw.child, *all_features_off())
+    assert code == 0, err
+    assert [c.args[0] for c in ask.call_args_list] == [URL_PROMPT, "project [widget]: "]
+    assert child_values(fxw)["github_host"] == "none"
+
+
+def all_features_off() -> list[str]:
+    """The choices that turn off every feature of the format-3 template."""
+    names = ("license_mit", "license_apache", "alpha", "beta")
+    return [arg for name in names for arg in ("--feature", f"{name}=false")]
+
+
+@pytest.mark.integration
+def test_new_asks_for_the_github_user_after_a_remote_url(
+    fxw: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if origin:
-        # An empty clone of a new GitHub repository.
-        fxw.child.mkdir()
-        sh(fxw.child, "init", "-q")
-        sh(fxw.child, "remote", "add", "origin", origin)
-    code, _out, err = run(
-        "--template", fxw.template, "new", fxw.child, "-y", "--set", "github_user=jane"
+    ask = tty(monkeypatch, [f"  {GHE_URL} ", "jane", ""])
+    code, _out, err = run("--template", fxw.template, "new", fxw.child, *all_features_off())
+    assert code == 0, err
+    assert [c.args[0] for c in ask.call_args_list] == [
+        URL_PROMPT,
+        "github_user (required): ",
+        "project [widget]: ",
+    ]
+    assert child_values(fxw)["repo_owner"] == "acme"
+    assert sh(fxw.child, "remote", "get-url", "origin").strip() == GHE_URL
+
+
+@pytest.mark.integration
+def test_new_asks_again_after_a_url_it_cannot_use(
+    fxw: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = ["https://gitlab.com/a/b", "https://s3cret@github.com/a/b", "https://github.com/a/b"]
+    ask = tty(monkeypatch, [*answers, "jane", ""])
+    code, out, err = run("--template", fxw.template, "new", fxw.child, *all_features_off())
+    assert code == 0, err
+    assert [c.args[0] for c in ask.call_args_list][:3] == [URL_PROMPT] * 3
+    assert "not on github.com or <org>.ghe.com" in err
+    assert "holds a user name, password or token" in err
+    assert "gitlab.com" not in out + err
+    assert "s3cret" not in out + err
+    assert child_values(fxw)["repo_owner"] == "a"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        ("https://s3cret@github.com/a/b", "holds a user name, password or token"),
+        ("https://jane:s3cret@github.com/a/b", "holds a user name, password or token"),
+        ("ssh://git:s3cret@github.com/a/b", "holds a user name, password or token"),
+        ("https://s3cret.example.com/a/b", "not on github.com or <org>.ghe.com"),
+    ],
+)
+def test_new_refuses_a_url_it_cannot_use(fxw: Fixture, url: str, message: str) -> None:
+    code, out, err = new_widget(fxw, "--set", "github_user=jane", "--remote-url", url)
+    assert code == 2
+    assert message in err
+    assert "s3cret" not in out + err
+    assert not fxw.child.exists()
+
+
+@pytest.mark.integration
+def test_new_uses_an_empty_clones_origin(fxw: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    clone_empty(fxw, GHE_URL)
+    ask = tty(monkeypatch, ["jane", ""])
+    code, _out, err = run("--template", fxw.template, "new", fxw.child, *all_features_off())
+    assert code == 0, err
+    assert URL_PROMPT not in [c.args[0] for c in ask.call_args_list]
+    values = child_values(fxw)
+    assert values["github_host"] == "octo.ghe.com"
+    assert (values["repo_owner"], values["repo"]) == ("acme", "widget-repo")
+    assert sh(fxw.child, "remote", "get-url", "origin").strip() == GHE_URL
+
+
+@pytest.mark.integration
+def test_new_refuses_a_remote_url_for_an_empty_clone(fxw: Fixture) -> None:
+    clone_empty(fxw, "https://github.com/jane/widget.git")
+    code, _out, err = new_widget(fxw, "--set", "github_user=jane", "--remote-url", GHE_URL)
+    assert code == 2
+    assert "already has an 'origin' remote" in err
+    assert not fxw.exists("README.md")
+
+
+@pytest.mark.integration
+def test_new_into_a_clone_from_another_host_has_no_github_host(fxw: Fixture) -> None:
+    clone_empty(fxw, "https://gitlab.com/jane/other.git")
+    code, _out, err = new_widget(fxw)
+    assert code == 0, err
+    assert child_values(fxw)["github_host"] == "none"
+    assert child_values(fxw)["repo"] == "widget"
+
+
+@pytest.mark.integration
+def test_new_ignores_a_repository_the_target_sits_in(fxw: Fixture) -> None:
+    sh(fxw.dir, "init", "-q")
+    sh(fxw.dir, "remote", "add", "origin", "https://github.com/jane/outer.git")
+    fxw.child.mkdir()
+    code, _out, err = new_widget(fxw)
+    assert code == 0, err
+    assert child_values(fxw)["github_host"] == "none"
+
+
+@pytest.mark.integration
+def test_set_wins_over_the_url(fxw: Fixture) -> None:
+    code, _out, err = new_widget(
+        fxw, "--remote-url", GHE_URL, "--set", "github_user=jane", "--set", "repo=other"
     )
     assert code == 0, err
-    assert tomllib.loads(fxw.read(".template.toml"))["values"]["repo_owner"] == owner
-    readme = fxw.read("README.md")
-    assert "by jane\n" in readme
-    assert f"git clone https://github.com/{owner}/widget\n" in readme
+    values = child_values(fxw)
+    assert (values["repo_owner"], values["repo"]) == ("acme", "other")
+
+
+@pytest.mark.integration
+def test_set_host_without_a_url_takes_the_github_user_as_the_owner(fxw: Fixture) -> None:
+    code, _out, err = new_widget(
+        fxw, "--set", "github_host=Octo.ghe.com", "--set", "github_user=jane"
+    )
+    assert code == 0, err
+    values = child_values(fxw)
+    assert values["github_host"] == "octo.ghe.com"
+    assert (values["repo_owner"], values["repo"]) == ("jane", "widget")
+    assert sh(fxw.child, "remote") == ""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("key", ["repo", "repo_owner"])
+def test_set_repo_without_a_host_is_an_error(fxw: Fixture, key: str) -> None:
+    code, _out, err = new_widget(fxw, "--set", f"{key}=x")
+    assert code == 2
+    assert f"--set {key}" in err
+    assert "--remote-url" in err
+    assert not fxw.child.exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("host", ["gitlab.com", "", "https://github.com"])
+def test_set_host_must_be_accepted(fxw: Fixture, host: str) -> None:
+    code, _out, err = new_widget(fxw, "--set", f"github_host={host}", "--set", "github_user=jane")
+    assert code == 2
+    assert "github_host must be github.com, <org>.ghe.com or none" in err
+
+
+@pytest.mark.integration
+def test_a_project_config_without_a_host_means_github_com(fxw: Fixture) -> None:
+    code, _out, err = new_widget(
+        fxw, "--set", "github_user=jane", "--remote-url", "https://github.com/acme/widget"
+    )
+    assert code == 0, err
+    config = fxw.read(".template.toml")
+    assert 'github_host = "github.com"\n' in config
+    fxw.edit_child(".template.toml", config.replace('github_host = "github.com"\n', ""))
+    code, out, err = fxw.check("--strict")
+    assert code == 0, out + err
+
+
+@pytest.mark.integration
+def test_a_host_needs_the_other_github_values(fxw: Fixture) -> None:
+    code, _out, err = new_widget(fxw)
+    assert code == 0, err
+    config = fxw.read(".template.toml")
+    fxw.edit_child(".template.toml", config.replace('"none"', '"github.com"'))
+    code, _out, err = fxw.check()
+    assert code == 2
+    assert "github_user, repo_owner" in err
+    fxw.edit_child(".template.toml", config.replace('"none"', '"gitlab.com"'))
+    code, _out, err = fxw.check()
+    assert code == 2
+    assert "github_host must be github.com, <org>.ghe.com or none" in err
 
 
 # ---------------------------------------------------------------------------
