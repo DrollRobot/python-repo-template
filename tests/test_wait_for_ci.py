@@ -19,6 +19,8 @@ pytestmark = pytest.mark.unit
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 REPO = "owner/repo"
+GITHUB = "github.com"
+GHE = "octo.ghe.com"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
 # One state: the runs on the commit, and each run's jobs by run id.
@@ -414,22 +416,52 @@ def test_a_refusal_is_not_tried_again(ci: ModuleType) -> None:
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("name", "host"),
     [
-        "https://github.com/owner/repo.git",
-        "https://github.com/owner/repo",
-        "https://github.com/owner/repo/",
-        "https://x-access-token:abc@github.com/owner/repo.git",
-        "git@github.com:owner/repo.git",
-        "ssh://git@github.com/owner/repo.git",
+        ("github.com", "github.com"),
+        ("GitHub.com", "github.com"),
+        ("octo-corp.ghe.com", "octo-corp.ghe.com"),
+        ("Octo.GHE.com", "octo.ghe.com"),
+        ("ghe.com", None),
+        (".ghe.com", None),
+        ("-x.ghe.com", None),
+        ("api.octo.ghe.com", None),
+        ("octo.ghe.com.example.net", None),
+        ("notgithub.com", None),
+        ("github.com\n", None),
+    ],
+)
+def test_github_host_accepts_only_github_com_and_ghe_com(
+    ci: ModuleType, name: str, host: str | None
+) -> None:
+    assert ci.github_host(name) == host
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("https://github.com/owner/repo.git", GITHUB),
+        ("https://github.com/owner/repo", GITHUB),
+        ("https://github.com/owner/repo/", GITHUB),
+        ("https://x-access-token:abc@github.com/owner/repo.git", GITHUB),
+        ("git@github.com:owner/repo.git", GITHUB),
+        ("ssh://git@github.com/owner/repo.git", GITHUB),
+        ("https://octo.ghe.com/owner/repo.git", GHE),
+        ("https://Octo.ghe.com/owner/repo", GHE),
+        ("octo@octo.ghe.com:owner/repo.git", GHE),
+        ("ssh://octo@octo.ghe.com/owner/repo.git", GHE),
     ],
 )
 def test_the_repository_comes_from_origin(
-    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, url: str
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, url: str, host: str
 ) -> None:
-    monkeypatch.setattr(ci, "_git", lambda *args: url)
+    def no_ssh(name: str) -> str:
+        raise AssertionError("ssh was run for a host that is accepted as written")
 
-    assert ci.resolve_repo(None) == REPO
+    monkeypatch.setattr(ci, "_git", lambda *args: url)
+    monkeypatch.setattr(ci, "_ssh_hostname", no_ssh)
+
+    assert ci.resolve_repo(None) == (host, REPO)
 
 
 def test_an_origin_off_github_is_refused_without_showing_the_url(
@@ -452,19 +484,20 @@ def test_an_origin_off_github_is_refused_without_showing_the_url(
         ("ssh://github_work:2222/owner/repo", "github_work"),
     ],
 )
+@pytest.mark.parametrize("resolved", [GITHUB, GHE])
 def test_an_ssh_alias_for_github_is_followed(
-    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, url: str, host: str
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, url: str, host: str, resolved: str
 ) -> None:
     asked: list[str] = []
 
     def ssh_hostname(name: str) -> str:
         asked.append(name)
-        return "github.com"
+        return resolved
 
     monkeypatch.setattr(ci, "_git", lambda *args: url)
     monkeypatch.setattr(ci, "_ssh_hostname", ssh_hostname)
 
-    assert ci.resolve_repo(None) == REPO
+    assert ci.resolve_repo(None) == (resolved, REPO)
     assert asked == [host]
 
 
@@ -536,9 +569,18 @@ def test_ssh_hostname_runs_the_real_ssh(ci: ModuleType) -> None:
 
 
 def test_repo_on_the_command_line_must_be_owner_slash_name(ci: ModuleType) -> None:
-    assert ci.resolve_repo("Owner-1/repo.name_2") == "Owner-1/repo.name_2"
-    with pytest.raises(ci.CannotCheck, match="OWNER/NAME"):
-        ci.resolve_repo("owner/repo/extra")
+    assert ci.resolve_repo("Owner-1/repo.name_2") == (GITHUB, "Owner-1/repo.name_2")
+
+
+def test_repo_on_the_command_line_can_name_the_host(ci: ModuleType) -> None:
+    assert ci.resolve_repo("Octo.ghe.com/owner/repo") == (GHE, REPO)
+    assert ci.resolve_repo("github.com/owner/repo") == (GITHUB, REPO)
+
+
+@pytest.mark.parametrize("repo", ["owner", "gitlab.com/owner/repo", "owner/repo/extra", "a/b/c/d"])
+def test_repo_on_the_command_line_is_refused_otherwise(ci: ModuleType, repo: str) -> None:
+    with pytest.raises(ci.CannotCheck, match="HOST/OWNER/NAME"):
+        ci.resolve_repo(repo)
 
 
 def test_a_full_sha_needs_no_git(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -608,7 +650,7 @@ def probes(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
 
 def test_gh_is_used_when_it_can_read_the_repository(ci: ModuleType, probes: dict[str, Any]) -> None:
-    api = ci.choose_api(REPO)
+    api = ci.choose_api(GITHUB, REPO)
 
     assert isinstance(api, ci.GhApi)
     assert api.interval == 10
@@ -619,7 +661,7 @@ def test_without_gh_the_api_is_read_signed_out(
 ) -> None:
     probes["gh_path"] = None
 
-    api = ci.choose_api(REPO)
+    api = ci.choose_api(GITHUB, REPO)
 
     assert isinstance(api, ci.PublicApi)
     assert api.interval == 60
@@ -631,22 +673,22 @@ def test_gh_not_logged_in_falls_back_to_signed_out(
 ) -> None:
     probes["gh"] = ci.ApiError("not logged in", status=401)
 
-    assert isinstance(ci.choose_api(REPO), ci.PublicApi)
+    assert isinstance(ci.choose_api(GITHUB, REPO), ci.PublicApi)
     assert "gh is not logged in" in capsys.readouterr().err
 
 
 def test_gh_without_access_is_an_error(ci: ModuleType, probes: dict[str, Any]) -> None:
     probes["gh"] = ci.ApiError("Not Found", status=404)
 
-    with pytest.raises(ci.CannotCheck, match="gh is logged in, but cannot see owner/repo"):
-        ci.choose_api(REPO)
+    with pytest.raises(ci.CannotCheck, match="gh cannot see owner/repo"):
+        ci.choose_api(GITHUB, REPO)
 
 
 def test_gh_failing_otherwise_is_an_error(ci: ModuleType, probes: dict[str, Any]) -> None:
     probes["gh"] = ci.ApiError("no answer")
 
     with pytest.raises(ci.ApiError, match="no answer"):
-        ci.choose_api(REPO)
+        ci.choose_api(GITHUB, REPO)
 
 
 def test_a_private_repository_without_gh_is_an_error(
@@ -656,7 +698,7 @@ def test_a_private_repository_without_gh_is_an_error(
     probes["public"] = ci.ApiError("Not Found", status=404)
 
     with pytest.raises(ci.CannotCheck, match=r"private or does not exist\..*gh auth login"):
-        ci.choose_api(REPO)
+        ci.choose_api(GITHUB, REPO)
 
 
 def test_the_signed_out_api_failing_otherwise_is_an_error(
@@ -666,7 +708,26 @@ def test_the_signed_out_api_failing_otherwise_is_an_error(
     probes["public"] = ci.RateLimited("used up", status=403)
 
     with pytest.raises(ci.RateLimited):
-        ci.choose_api(REPO)
+        ci.choose_api(GITHUB, REPO)
+
+
+def test_gh_reads_a_ghe_com_repository(ci: ModuleType, probes: dict[str, Any]) -> None:
+    assert isinstance(ci.choose_api(GHE, REPO), ci.GhApi)
+
+
+@pytest.mark.parametrize("gh_status", [None, 401, 404])
+def test_ghe_com_is_never_read_signed_out(
+    ci: ModuleType, probes: dict[str, Any], gh_status: int | None
+) -> None:
+    # Nothing on ghe.com is public. gh logged in to github.com alone gets 401 or 404 here.
+    if gh_status is None:
+        probes["gh_path"] = None
+    else:
+        probes["gh"] = ci.ApiError("refused", status=gh_status)
+    probes["public"] = AssertionError("the signed-out API was asked")
+
+    with pytest.raises(ci.CannotCheck, match=r"gh auth login --hostname octo\.ghe\.com"):
+        ci.choose_api(GHE, REPO)
 
 
 @pytest.mark.parametrize("status", [404, 422])
@@ -707,15 +768,23 @@ def gh_answers(
 def test_gh_api_returns_the_body(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     commands = gh_answers(ci, monkeypatch, 0, out='{"full_name": "owner/repo"}')
 
-    assert ci.GhApi("gh").get(f"repos/{REPO}") == {"full_name": REPO}
-    assert commands == [["gh", "api", "-H", "X-GitHub-Api-Version: 2022-11-28", f"repos/{REPO}"]]
+    assert ci.GhApi("gh", GITHUB).get(f"repos/{REPO}") == {"full_name": REPO}
+    version = "X-GitHub-Api-Version: 2022-11-28"
+    assert commands == [["gh", "api", "--hostname", GITHUB, "-H", version, f"repos/{REPO}"]]
+
+
+def test_gh_is_told_the_host(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = gh_answers(ci, monkeypatch, 0, out="{}")
+
+    ci.GhApi("gh", GHE).get(f"repos/{REPO}")
+    assert commands[0][2:4] == ["--hostname", GHE]
 
 
 def test_gh_not_logged_in_is_status_401(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     gh_answers(ci, monkeypatch, 4, err="To get started with GitHub CLI, please run: gh auth login")
 
     with pytest.raises(ci.ApiError) as caught:
-        ci.GhApi("gh").get(f"repos/{REPO}")
+        ci.GhApi("gh", GITHUB).get(f"repos/{REPO}")
     assert caught.value.status == 401
 
 
@@ -723,7 +792,7 @@ def test_gh_http_errors_carry_the_status(ci: ModuleType, monkeypatch: pytest.Mon
     gh_answers(ci, monkeypatch, 1, out='{"message": "Not Found"}', err="gh: Not Found (HTTP 404)\n")
 
     with pytest.raises(ci.ApiError, match="Not Found") as caught:
-        ci.GhApi("gh").get(f"repos/{REPO}")
+        ci.GhApi("gh", GITHUB).get(f"repos/{REPO}")
     assert caught.value.status == 404
     assert not caught.value.transient
 
@@ -732,7 +801,7 @@ def test_gh_rate_limit_is_rate_limited(ci: ModuleType, monkeypatch: pytest.Monke
     gh_answers(ci, monkeypatch, 1, err="gh: API rate limit exceeded for user (HTTP 403)")
 
     with pytest.raises(ci.RateLimited):
-        ci.GhApi("gh").get(f"repos/{REPO}")
+        ci.GhApi("gh", GITHUB).get(f"repos/{REPO}")
 
 
 def test_gh_failing_without_a_status_is_transient(
@@ -741,7 +810,7 @@ def test_gh_failing_without_a_status_is_transient(
     gh_answers(ci, monkeypatch, 1)
 
     with pytest.raises(ci.ApiError, match="gh exited with 1") as caught:
-        ci.GhApi("gh").get(f"repos/{REPO}")
+        ci.GhApi("gh", GITHUB).get(f"repos/{REPO}")
     assert caught.value.transient
 
 
@@ -752,7 +821,7 @@ def test_gh_hanging_is_transient(ci: ModuleType, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(ci.subprocess, "run", hang)
 
     with pytest.raises(ci.ApiError, match="did not answer in time") as caught:
-        ci.GhApi("gh").get(f"repos/{REPO}")
+        ci.GhApi("gh", GITHUB).get(f"repos/{REPO}")
     assert caught.value.transient
 
 
@@ -885,7 +954,7 @@ def test_main_waits_and_reports(ci: ModuleType, capsys: pytest.CaptureFixture[st
 def test_main_picks_the_api_itself(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     api = FakeApi(ci, [([a_run(1)], {1: [a_job(11, "test")]})])
     clock = Clock(api)
-    monkeypatch.setattr(ci, "choose_api", lambda repo: api)
+    monkeypatch.setattr(ci, "choose_api", lambda host, repo: api)
 
     assert ci.main(["--repo", REPO, "--sha", SHA], clock=clock, sleep=clock.sleep) == 0
 
