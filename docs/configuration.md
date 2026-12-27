@@ -57,7 +57,7 @@ add them:
 | `private_repo_deps` | CI and Dependabot steps that read private git dependencies. See [Private dependencies](private-dependencies.md). | on |
 | `remote_disposable_scripts` | A pair of scripts that mark a remote target as disposable and check the mark before destructive remote tests run. | on |
 | `ascii_only` | A test that fails on non-ASCII characters in the repo's files. | on |
-| `pytest_timing` | Saves each test's time, CPU and memory on every test run, with pytest-timing, which is alpha software. | off |
+| `pytest_timing` | Saves each test's time, CPU and memory on every test run, and prints a chart of the run. Uses pytest-timing, which is alpha software. | off |
 | `security_policy` | `SECURITY.md`. | on |
 | `container_job` | Runs the package as one or more scheduled Azure Container Apps jobs. See [Container job](container-job.md). | off |
 | `security_automerge` | Merges Dependabot security fixes once CI passes. See [Security auto-merge](security-automerge.md). | off |
