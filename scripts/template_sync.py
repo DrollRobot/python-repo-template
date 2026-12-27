@@ -2927,7 +2927,8 @@ def _remote_values(
         The values, and whether the project has a GitHub host.
 
     Raises:
-        ConfigError: If the host is not accepted, or ``--set`` names a repo without a host.
+        ConfigError: If the host is not accepted, or ``--set`` names a repo without a host or
+            gives an empty name.
     """
     host = accepted_host(
         given.get("github_host", remote.host if remote else NO_HOST), "--set github_host:"
@@ -2938,6 +2939,9 @@ def _remote_values(
             f"--set {repo_keys[0]} needs a GitHub host: "
             "pass --remote-url, or --set github_host=HOST"
         )
+    for key in repo_keys:
+        if not given[key].strip():
+            raise ConfigError(f"--set {key}=: {key} needs a non-empty value")
     values = {"github_host": host, "repo": remote.repo if remote else target.name}
     if host == NO_HOST:
         values["repo_owner"] = ""

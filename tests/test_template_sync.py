@@ -2914,6 +2914,18 @@ def test_set_repo_without_a_host_is_an_error(fxw: Fixture, key: str) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("key", ["repo", "repo_owner"])
+@pytest.mark.parametrize("value", ["", "  "])
+def test_set_repo_needs_a_value(fxw: Fixture, key: str, value: str) -> None:
+    code, _out, err = new_widget(
+        fxw, "--set", "github_user=jane", "--remote-url", GHE_URL, "--set", f"{key}={value}"
+    )
+    assert code == 2
+    assert f"--set {key}=: {key} needs a non-empty value" in err
+    assert not fxw.child.exists()
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("host", ["gitlab.com", "", "https://github.com"])
 def test_set_host_must_be_accepted(fxw: Fixture, host: str) -> None:
     code, _out, err = new_widget(fxw, "--set", f"github_host={host}", "--set", "github_user=jane")
@@ -2931,6 +2943,33 @@ def test_a_project_config_without_a_host_means_github_com(fxw: Fixture) -> None:
     assert 'github_host = "github.com"\n' in config
     fxw.edit_child(".template.toml", config.replace('github_host = "github.com"\n', ""))
     code, out, err = fxw.check("--strict")
+    assert code == 0, out + err
+
+
+@pytest.mark.integration
+def test_a_project_pinned_before_the_host_token_keeps_its_links(tmp_path: Path) -> None:
+    # The pinned template commit has a format 7 manifest, with no github_host at all.
+    kept = [line for line in MANIFEST_OWNER.splitlines() if "github_host" not in line]
+    before = "\n".join(kept).replace("manifest_format = 8", "manifest_format = 7")
+    links = "by Octocat\ngit clone https://github.com/Octocat/demo_template\n"
+    fx = Fixture(tmp_path, before, {**FILES_OWNER, "README.md": f"# demo-template\n\n{links}"})
+    code, _out, err = new_widget(
+        fx, "--set", "github_user=jane", "--set", "repo_owner=acme", "--set", "repo=w"
+    )
+    assert code == 0, err
+    assert "github_host" not in child_values(fx)
+    fx.child_commit()
+
+    write(fx.template, "README.md", FILES_OWNER["README.md"])
+    fx.set_manifest(MANIFEST_OWNER)
+    code, out, err = fx.update()
+    assert code == 0, out + err
+    assert fx.pin() == fx.head
+    assert fx.read("README.md") == (
+        "# widget\n\nby jane\ngit clone https://github.com/acme/w\ncd w\n"
+    )
+    fx.child_commit()
+    code, out, err = fx.check("--strict")
     assert code == 0, out + err
 
 
