@@ -22,8 +22,6 @@ exclude = [
   "scripts/template_sync.py",
   "tests/test_template_sync.py",
   "tests/test_template_manifest.py",
-  "tests/timing_recorder.py",        # saves the template's own test timings
-  "tests/test_timing_recorder.py",
   "README.md",                       # the template's own; projects get child/README.md
   "CHANGELOG.md",                    # the template's own; projects get child/CHANGELOG.md
   "uv.lock",                         # each project locks its own (uv sync)
@@ -292,6 +290,14 @@ seed = [  # each project implements them for its own remote target
 [features.ascii_only]
 description = "test that fails on non-ASCII characters in repo files"
 merge = ["tests/test_ascii_only.py"]  # projects add exempt paths
+
+[features.pytest_timing]
+description = "save each test's time, CPU and memory on every run (alpha dependency)"
+default = false
+managed = [
+  "tests/timing_recorder.py",
+  "tests/test_timing_recorder.py",
+]
 
 [features.security_policy]
 description = "SECURITY.md"

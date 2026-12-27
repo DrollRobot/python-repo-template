@@ -385,6 +385,26 @@ def test_real_template_publishes_docs_only_with_github_pages(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(("flag", "on"), [("true", True), ("false", False), (None, False)])
+def test_real_template_records_timings_only_with_pytest_timing(
+    real_template: Path, flag: str | None, on: bool
+) -> None:
+    # pytest-timing is alpha software, so a project gets it only by asking.
+    project = real_template.parent / f"timing-{flag or 'default'}"
+    choice = [] if flag is None else ["--feature", f"pytest_timing={flag}"]
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES, *choice
+    )
+    assert code == 0, err
+    assert (project / "tests/timing_recorder.py").is_file() is on
+    assert (project / "tests/test_timing_recorder.py").is_file() is on
+    assert ("tests.timing_recorder" in (project / "tests/conftest.py").read_text()) is on
+    groups = tomllib.loads((project / "pyproject.toml").read_text())["dependency-groups"]
+    assert ("pytest-timing==0.4.0" in groups["test"]) is on
+    assert ('"pytest-timing"' in (project / ".github/dependabot.yml").read_text()) is on
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("license_answer", "license_keys"),
     [

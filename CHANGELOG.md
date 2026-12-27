@@ -10,6 +10,8 @@ changes (see the [README](README.md)).
 
 ### Added
 
+- `pytest_timing`: saves each test's time, CPU and memory on every test run. Off
+  by default.
 - The scripts work with repos on `<org>.ghe.com`.
 - `new --remote-url` sets the project's `origin` and links. Leave it out for an
   offline project.
