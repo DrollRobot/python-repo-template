@@ -11,8 +11,8 @@ offline.
 
 - `wait_for_ci.py`, `github_settings.py` and `security_release.py` work with a
   repo on either host. Nobody has to configure the host for them.
-- `template_sync.py new` asks for the project's GitHub host. The answer can be
-  "none".
+- `template_sync.py new` asks for the project's remote URL. The answer is
+  optional. A project without one has no GitHub host.
 - The links in a new project's files name its host. A project with no host gets
   no links to a GitHub repo.
 - Existing projects sync without a change to their project config.
@@ -74,23 +74,40 @@ and that name must pass the same check.
   - Uses the host for `gh api`, for changelog links and for the merge commit's
     noreply address.
 
+## Remote URL in `new`
+
+`new` asks one optional question in place of the questions for `repo` and
+`repo_owner`:
+
+```
+Remote URL (blank for none):
+```
+
+- `--remote-url URL` gives it without a prompt. With `-y` and no
+  `--remote-url`, there is no remote.
+- `new` takes the host, the owner and the repo name from the URL. HTTPS URLs,
+  both SSH forms and SSH aliases work.
+- `new` adds the URL to the project as `origin`. It does not contact the remote,
+  so the GitHub repo does not have to exist yet.
+- A URL on any other host is an error, before a file is written. At the prompt,
+  `new` says so and asks again. The message never holds the URL.
+- An HTTPS URL with a user name, password or token in it is refused the same way.
+- `new` also accepts an empty clone of a new GitHub repo as its target. Only then
+  is there an origin to read. `new` uses it and does not ask. `--remote-url` is an
+  error there. If that origin is on another host, the project has no GitHub host.
+
 ## Template value
 
-A new value, `github_host`, holds `github.com`, `<org>.ghe.com` or `none`.
+A new value, `github_host`, holds `github.com`, `<org>.ghe.com` or `none`. `new`
+records it in the project config with `repo_owner` and `repo`. It does not record
+the URL.
 
-```
-github_host (github.com, <org>.ghe.com, or none) [github.com]:
-```
-
-- `new` asks for it before the other GitHub values. `--set github_host=...` gives
-  it without a prompt.
-- The default is origin's host when the folder was cloned from an accepted host.
-  Otherwise it is `github.com`, because `new` is usually run before the GitHub
-  repo exists.
-- With `none`, `new` does not ask for `github_user`, `repo` or `repo_owner`, and
-  does not require `github_user`. It writes them as empty strings. If the host is
-  changed later, `check` and `update` refuse to run until they are filled in.
-- Any other value is an error, before a file is written.
+- `--set` for `github_host`, `repo_owner` or `repo` still works, and wins over the
+  URL's part. `repo_owner` or `repo` without a host is an error, because no link
+  would use it.
+- With `none`, `new` does not ask for or require `github_user`. It writes
+  `github_user` and `repo_owner` as empty strings. If the host is changed later,
+  `check` and `update` refuse to run until they are filled in.
 - A project config without `github_host` counts as `github.com`.
 
 What each project gets:
@@ -105,20 +122,21 @@ What each project gets:
 The docs site address is left out on ghe.com because GitHub's documentation does
 not say what address a site gets there.
 
-The manifest needs three additions, so `manifest_format` becomes 8:
+Template-only blocks need two additions, so `manifest_format` becomes 8:
 
-- a value marker that names the values to leave out, such as
+- a value marker that names a value to leave out, such as
   `<template-only github_host="!none">`
-- a default for a value that an existing project config does not have
-- the values that `new` accepts for a key
+- a marker with two conditions that must both hold, such as
+  `<template-only feature="github_pages" github_host="github.com">`
 
 ## Tests
 
 - Unit tests for each script's host check: HTTPS, both SSH forms, an alias,
   mixed case, and lookalike hosts that must be refused.
 - Tests with a fake `gh` that check the host reaches every call.
-- `new` for each kind of host, with a search of the result for links to the wrong
-  host. For `none`, no link to a repo may be left.
+- `new` with a github.com URL, a ghe.com URL and no URL, with a search of the
+  result for links to the wrong host. With no URL, no link to a repo may be left.
+- `new` into an empty clone, and `new` with a URL on another host.
 - An existing project config without `github_host` syncs with no changes to its
   links.
 
