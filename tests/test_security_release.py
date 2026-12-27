@@ -788,9 +788,12 @@ def test_why_not_refuses_a_major_update(main_repo: Path) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("new", "waits"), [("0.4.1", True), ("0.4.0", False)])
+@pytest.mark.parametrize(
+    ("new", "reason"),
+    [("0.4.1", "a person reviews every version of: pytest-timing"), ("0.4.0", None)],
+)
 def test_why_not_waits_for_a_package_a_person_reviews(
-    main_repo: Path, new: str, waits: bool
+    main_repo: Path, new: str, reason: str | None
 ) -> None:
     def timing(version: str) -> str:
         return f'[[package]]\nname = "pytest-timing"\nversion = "{version}"\n\n'
@@ -799,8 +802,7 @@ def test_why_not_waits_for_a_package_a_person_reviews(
     sh(main_repo, "commit", "-qam", "timing")
     gh, pr = FakeGh(), a_pr()
     serve_pr(gh, pr, head_lock=a_lock("1.0.1", extra=timing(new)))
-    reason = sr.why_not(gh, REPO, pr, main_repo, "my-proj")
-    assert ("pytest-timing" in (reason or "")) is waits
+    assert sr.why_not(gh, REPO, pr, main_repo, "my-proj") == reason
 
 
 @pytest.mark.unit
