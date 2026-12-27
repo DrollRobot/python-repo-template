@@ -40,6 +40,8 @@ from urllib.parse import quote
 DEPENDABOT = "dependabot[bot]"
 CHECK_NAME = "CI summary"
 ALLOWED_DEPENDABOT_FILES = frozenset({"pyproject.toml", "uv.lock"})
+# Packages whose every new version a person must read before it is merged.
+REVIEWED_BY_A_PERSON = frozenset({"pytest-timing"})
 _ACTIONS_PREFIX = "dependabot/github_actions/"
 _MERGE_BACK_PREFIX = "security-merge-back/"
 _MAIN = "main"
@@ -1012,6 +1014,9 @@ def why_not(gh: Gh, repo: str, pr: Mapping[str, Any], git_dir: Path, project: st
         raise
     main_sets = lock_version_sets(main_lock)
     head_sets = lock_version_sets(head_lock)
+    reviewed = sorted(n for n in REVIEWED_BY_A_PERSON if main_sets.get(n) != head_sets.get(n))
+    if reviewed:
+        return f"a person reviews every version of: {', '.join(reviewed)}"
     repeated = sorted(
         name
         for name in main_sets.keys() | head_sets.keys()

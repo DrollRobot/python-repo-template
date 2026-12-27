@@ -36,6 +36,7 @@ The workflow merges a pull request only when all of this holds:
 These wait for you, and the pull request is left assigned to you:
 
 - Major updates.
+- Updates of pytest-timing, which is alpha software.
 - GitHub Actions updates.
 - Draft pull requests.
 - Pull requests that a person pushed a commit to.
