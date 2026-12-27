@@ -105,9 +105,11 @@ security issue.
    - Rename its heading to `## [<version>] - <today> - <title>`.
    - If no entries remain, the section holds one line: "No user-facing changes."
    - Add a new, empty `## [Unreleased]` heading above it.
+<!-- <template-only github_host="!none"> -->
    - Update the link references at the bottom of the file: point `[Unreleased]` at
      `compare/v<version>...HEAD`, and add a `[<version>]` link comparing the previous tag to
      `v<version>` (first release: link the `v<version>` tag).
+<!-- </template-only> -->
    - Do not edit any earlier release's section.
 
 <!-- <template-only feature="security_autorelease"> -->
