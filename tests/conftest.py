@@ -29,8 +29,9 @@ from python_repo_template.config import Settings, load_settings
 
 # </template-only>
 # <template-only>
-# pytest calls these two hooks, which save every run's timings.
-from tests.timing_recorder import pytest_configure, pytest_unconfigure  # noqa: F401
+# Saves every run's timings. Loaded as a plugin, not imported, so that this file
+# can define its own pytest_configure. Add any other plugins to this list.
+pytest_plugins = ["tests.timing_recorder"]
 
 # </template-only>
 # ---------------------------------------------------------------------------
