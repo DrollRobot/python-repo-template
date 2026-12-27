@@ -754,7 +754,9 @@ def test_a_commit_github_lacks_is_an_error(ci: ModuleType, status: int) -> None:
             raise ci.ApiError("missing", status=status)
 
     with pytest.raises(ci.CannotCheck, match=r"does not have commit 0123456 in owner/repo\. Push"):
-        ci.check_commit(Missing(), REPO, SHA)
+        ci.check_commit(Missing(), GITHUB, REPO, SHA)
+    with pytest.raises(ci.CannotCheck, match=r"0123456 in octo\.ghe\.com/owner/repo\. Push"):
+        ci.check_commit(Missing(), GHE, REPO, SHA)
 
 
 def test_a_commit_check_failing_otherwise_is_passed_on(ci: ModuleType) -> None:
@@ -763,7 +765,7 @@ def test_a_commit_check_failing_otherwise_is_passed_on(ci: ModuleType) -> None:
             raise ci.ApiError("server error", status=500)
 
     with pytest.raises(ci.ApiError, match="server error"):
-        ci.check_commit(Broken(), REPO, SHA)
+        ci.check_commit(Broken(), GITHUB, REPO, SHA)
 
 
 # --- gh ---------------------------------------------------------------------------------------

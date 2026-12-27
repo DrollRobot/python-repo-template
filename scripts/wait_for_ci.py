@@ -668,11 +668,12 @@ def choose_api(host: str, repo: str) -> Api:
     return public
 
 
-def check_commit(api: Api, repo: str, sha: str) -> None:
+def check_commit(api: Api, host: str, repo: str, sha: str) -> None:
     """Make sure GitHub has the commit; no run will ever start for one it does not have.
 
     Args:
         api: How to read GitHub.
+        host: The repository's host, for the message.
         repo: OWNER/NAME.
         sha: The full commit SHA.
 
@@ -684,7 +685,7 @@ def check_commit(api: Api, repo: str, sha: str) -> None:
     except ApiError as error:
         if error.status in (404, 422):
             raise CannotCheck(
-                f"GitHub does not have commit {sha[:7]} in {repo}. Push it."
+                f"GitHub does not have commit {sha[:7]} in {full_name(host, repo)}. Push it."
             ) from error
         raise
 
@@ -873,7 +874,7 @@ def main(
         sha = resolve_sha(args.sha)
         if api is None:
             api = choose_api(host, repo)
-        check_commit(api, repo, sha)
+        check_commit(api, host, repo, sha)
         print(
             f"Waiting for GitHub Actions on {sha[:7]} in {full_name(host, repo)}, "
             f"through {api.name}, "
