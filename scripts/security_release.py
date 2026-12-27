@@ -9,11 +9,12 @@ nothing is resolved, installed or built.
 
 Most of it is pure logic: lockfile differences, version numbers and changelog
 edits. The ``select`` command talks to GitHub through the ``gh`` program, which
-reads its token from ``GH_TOKEN``; this script never handles tokens. ``select``
-reads the checked-out ``main`` with plain git commands, and a pull request's
-files through the GitHub API. ``prepare`` reads the files of two checkouts it
-is given, ``main`` and the pull request's head, as text. This script never runs
-a pull request's code.
+reads its token from ``GH_TOKEN``; this script never handles tokens. The repo
+can be on github.com or on <org>.ghe.com: the runner's ``GITHUB_SERVER_URL``
+tells which. ``select`` reads the checked-out ``main`` with plain git commands,
+and a pull request's files through the GitHub API. ``prepare`` reads the files
+of two checkouts it is given, ``main`` and the pull request's head, as text.
+This script never runs a pull request's code.
 """
 
 from __future__ import annotations
@@ -47,6 +48,11 @@ _DEVELOP = "develop"
 _COMMIT_FILE_LIMIT = 300
 # GitHub lists at most this many commits for one pull request, even with paging.
 _COMMIT_LIST_LIMIT = 250
+_GITHUB_COM = "github.com"
+# The servers the script works with: github.com, and one name below ghe.com.
+_SERVER_URL = re.compile(
+    r"https://(github\.com|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com)/?", re.IGNORECASE
+)
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 _NAME_RUNS = re.compile(r"[-_.]+")
 _AUDIT_SCHEMA_VERSION = "preview"
@@ -550,7 +556,9 @@ def _link_label(line: str) -> str:
     return line[1 : line.index("]")]
 
 
-def add_release(changelog: str, section: str, version: str, previous: str, repo: str) -> str:
+def add_release(
+    changelog: str, section: str, version: str, previous: str, repo: str, host: str
+) -> str:
     """Add a release section below an empty ``[Unreleased]`` and update the links.
 
     Args:
@@ -559,6 +567,7 @@ def add_release(changelog: str, section: str, version: str, previous: str, repo:
         version: The new version, such as ``1.2.4``.
         previous: The previous version, such as ``1.2.3``.
         repo: The repo as ``owner/name``.
+        host: The repo's host, for the links.
 
     Returns:
         The updated changelog.
@@ -569,7 +578,7 @@ def add_release(changelog: str, section: str, version: str, previous: str, repo:
     parsed = _parse_changelog(changelog)
     if parsed.body:
         raise ValueError("[Unreleased] must be empty on main")
-    base = f"https://github.com/{repo}/compare"
+    base = f"https://{host}/{repo}/compare"
     links: list[str] = []
     replaced = False
     for line in parsed.links:
@@ -637,13 +646,15 @@ class GhError(Exception):
 class Gh:
     """The ``gh`` command line tool, which reads its token from ``GH_TOKEN``."""
 
-    def __init__(self, exe: str) -> None:
-        """Remember where ``gh`` is.
+    def __init__(self, exe: str, host: str) -> None:
+        """Remember where ``gh`` is and which host to ask.
 
         Args:
             exe: Path to the ``gh`` program.
+            host: ``github.com`` or ``<org>.ghe.com``.
         """
         self.exe = exe
+        self.host = host
 
     def run(self, *args: str, stdin: str | None = None) -> str:
         """Run ``gh`` and return what it printed.
@@ -667,6 +678,21 @@ class Gh:
             raise GhError(text, int(found.group(1)) if found else None)
         return proc.stdout
 
+    def _api(self, *args: str, stdin: str | None = None) -> str:
+        """Run ``gh api`` against the repo's host. Without a host it asks github.com.
+
+        Args:
+            *args: Arguments after ``gh api``.
+            stdin: Text to send on standard input.
+
+        Returns:
+            Standard output.
+
+        Raises:
+            GhError: When ``gh`` exits non-zero.
+        """
+        return self.run("api", "--hostname", self.host, *args, stdin=stdin)
+
     def api(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
         """Call the GitHub API.
 
@@ -681,10 +707,10 @@ class Gh:
         Raises:
             GhError: When the call fails; ``status`` holds the HTTP status.
         """
-        args = ["api", "-X", method, path]
+        args = ["-X", method, path]
         if body is not None:
             args += ["--input", "-"]
-        out = self.run(*args, stdin=None if body is None else json.dumps(body))
+        out = self._api(*args, stdin=None if body is None else json.dumps(body))
         return json.loads(out) if out.strip() else None
 
     def graphql(self, query: str, variables: Mapping[str, Any]) -> Any:
@@ -701,7 +727,7 @@ class Gh:
             GhError: When the call fails.
         """
         body = json.dumps({"query": query, "variables": dict(variables)})
-        return json.loads(self.run("api", "graphql", "--input", "-", stdin=body))
+        return json.loads(self._api("graphql", "--input", "-", stdin=body))
 
     def api_list(self, path: str, key: str | None = None) -> list[Any]:
         """Read every page of a list endpoint.
@@ -718,7 +744,7 @@ class Gh:
             GhError: When the call fails.
         """
         joiner = "&" if "?" in path else "?"
-        out = self.run("api", "--paginate", "--slurp", f"{path}{joiner}per_page=100")
+        out = self._api("--paginate", "--slurp", f"{path}{joiner}per_page=100")
         items: list[Any] = []
         for page in json.loads(out):
             items.extend(page[key] if key is not None else page)
@@ -736,7 +762,7 @@ class Gh:
         Raises:
             GhError: When the call fails; ``status`` is 404 for a missing file.
         """
-        return self.run("api", "-H", "Accept: application/vnd.github.raw+json", path)
+        return self._api("-H", "Accept: application/vnd.github.raw+json", path)
 
 
 @dataclass(frozen=True)
@@ -1503,6 +1529,7 @@ def _desired_files(
     version: str,
     previous: str,
     repo: str,
+    host: str,
     today: date,
     run_audit: Callable[[Path], str],
     container: bool,
@@ -1516,6 +1543,7 @@ def _desired_files(
         version: The version to release.
         previous: The last released version.
         repo: ``owner/name``.
+        host: The repo's host, for the changelog's links.
         today: The date to use, unless the head's changelog already has this
             version's section.
         run_audit: Runs ``uv audit`` in a directory and returns its output.
@@ -1559,7 +1587,7 @@ def _desired_files(
     return {
         "pyproject.toml": set_project_version(head_pyproject, version),
         "uv.lock": set_lock_version(head_lock, project, version),
-        "CHANGELOG.md": add_release(main_changelog, section, version, previous, repo),
+        "CHANGELOG.md": add_release(main_changelog, section, version, previous, repo, host),
     }
 
 
@@ -1576,6 +1604,7 @@ def prepare(
     autorelease: bool,
     container: bool,
     repo: str,
+    host: str,
     today: date,
     run_audit: Callable[[Path], str] | None = None,
     released: str | None = None,
@@ -1598,6 +1627,7 @@ def prepare(
         autorelease: Whether the project releases security fixes.
         container: Whether the project ships a container image.
         repo: ``owner/name``.
+        host: The repo's host, for the changelog's links.
         today: The release date for a new release section.
         run_audit: Runs ``uv audit`` in a directory and returns its output; the
             real ``uv audit`` when None.
@@ -1631,6 +1661,7 @@ def prepare(
         autorelease=autorelease,
         container=container,
         repo=repo,
+        host=host,
         today=today,
         run_audit=run_audit or uv_audit,
         released=released,
@@ -1652,6 +1683,7 @@ def _decide(
     autorelease: bool,
     container: bool,
     repo: str,
+    host: str,
     today: date,
     run_audit: Callable[[Path], str],
     released: str | None,
@@ -1670,6 +1702,7 @@ def _decide(
         autorelease: Whether the project releases security fixes.
         container: Whether the project ships a container image.
         repo: ``owner/name``.
+        host: The repo's host, for the changelog's links.
         today: The release date for a new release section.
         run_audit: Runs ``uv audit``.
         released: A release this workflow made at ``main_sha``, or None.
@@ -1748,6 +1781,7 @@ def _decide(
         version=version,
         previous=last,
         repo=repo,
+        host=host,
         today=today,
         run_audit=run_audit,
         container=container,
@@ -2623,7 +2657,7 @@ def _bot_identity(gh: Gh, app_slug: str) -> list[str]:
         "-c",
         f"user.name={login}",
         "-c",
-        f"user.email={found['id']}+{login}@users.noreply.github.com",
+        f"user.email={found['id']}+{login}@users.noreply.{gh.host}",
     ]
 
 
@@ -2855,19 +2889,38 @@ def write_outputs(values: Mapping[str, str], path: str | None) -> None:
         handle.write("".join(lines))
 
 
+def server_host(environ: Mapping[str, str]) -> str:
+    """Read the repo's host from the runner's ``GITHUB_SERVER_URL``.
+
+    Args:
+        environ: The environment.
+
+    Returns:
+        ``github.com`` or ``<org>.ghe.com``; ``github.com`` when the variable is not set.
+
+    Raises:
+        ReleaseError: If the variable names any other server.
+    """
+    found = _SERVER_URL.fullmatch(environ.get("GITHUB_SERVER_URL", f"https://{_GITHUB_COM}"))
+    if found is None:
+        raise ReleaseError("GITHUB_SERVER_URL is not https://github.com or https://<org>.ghe.com")
+    return found.group(1).lower()
+
+
 def find_gh() -> Gh:
-    """Find the ``gh`` program.
+    """Find the ``gh`` program, to ask the host the runner works for.
 
     Returns:
         A ready ``Gh``.
 
     Raises:
         GhError: When ``gh`` is not installed.
+        ReleaseError: When the runner works for a server this script does not support.
     """
     exe = shutil.which("gh")
     if exe is None:
         raise GhError("gh is not installed")
-    return Gh(exe)
+    return Gh(exe, server_host(os.environ))
 
 
 def _run_select(args: argparse.Namespace) -> int:
@@ -2907,6 +2960,7 @@ def _run_prepare(args: argparse.Namespace) -> int:
         autorelease=args.autorelease,
         container=args.container,
         repo=args.repo,
+        host=server_host(os.environ),
         today=datetime.now(UTC).date(),
         run_audit=uv_audit,
         released=args.released or None,

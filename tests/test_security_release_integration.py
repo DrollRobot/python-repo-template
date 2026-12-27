@@ -248,6 +248,7 @@ def run(
         autorelease=autorelease,
         container=container,
         repo="o/r",
+        host="github.com",
         today=today,
         run_audit=audit,
         released=released,
@@ -459,6 +460,7 @@ def test_prepare_command_writes_the_plan_and_outputs(
     repo.update_head(req="foo>=2")
     github_output = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://octo.ghe.com")
     monkeypatch.setattr(sr, "uv_audit", fake_audit)
     code = sr.main(
         [
@@ -480,6 +482,8 @@ def test_prepare_command_writes_the_plan_and_outputs(
     lines = github_output.read_text(encoding="utf-8").splitlines()
     assert "action=commit_release" in lines
     assert "release=true" in lines
+    changelog = (repo.out / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "[1.2.4]: https://octo.ghe.com/o/r/compare/v1.2.3...v1.2.4\n" in changelog
     plan = sr.Plan.from_json((repo.out / "plan.json").read_text(encoding="utf-8"))
     assert plan.version == "1.2.4"
 
@@ -748,6 +752,7 @@ class RecordingGh:
     """
 
     def __init__(self) -> None:
+        self.host = "github.com"
         self.routes: dict[str, Any] = {}
         self.calls: list[str] = []
         self.bodies: list[tuple[str, str, Any]] = []
@@ -1118,7 +1123,7 @@ class World:
     def release_main(self, **files: str) -> str:
         update = sr.PackageChange("foo", "1.0.0", "2.0.1")
         section = sr.release_section("1.2.4", date(2026, 12, 12), [update], [])
-        changelog = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", REPO_NAME)
+        changelog = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", REPO_NAME, "github.com")
         commit(self.seed, "Release v1.2.4", CHANGELOG_md=changelog, **files)
         sh(self.seed, "push", "-q", "origin", "main")
         return sh(self.seed, "rev-parse", "HEAD").strip()
@@ -1583,6 +1588,7 @@ class TwoPulls:
             autorelease=True,
             container=False,
             repo=REPO_NAME,
+            host="github.com",
             today=date(2026, 12, 12),
             run_audit=fake_audit,
         )

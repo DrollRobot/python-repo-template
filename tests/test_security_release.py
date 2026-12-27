@@ -42,6 +42,8 @@ def _load_script() -> ModuleType:
 
 
 sr = _load_script()
+GITHUB = "github.com"
+GHE = "octo.ghe.com"
 
 OLD_LOCK = """\
 version = 1
@@ -470,7 +472,7 @@ def test_release_section_refuses_a_fix_without_a_version_change() -> None:
 @pytest.mark.unit
 def test_add_release_goes_below_an_empty_unreleased_and_updates_links() -> None:
     section = sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], [])
-    out = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", "o/r")
+    out = sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", "o/r", GITHUB)
     assert f"## [Unreleased]\n\n## [1.2.4] - 2026-12-12 - {TITLE}\n\n### Security" in out
     assert "- Updates foo from 2.0 to 2.0.1.\n\n## [1.2.3] - 2026-11-01 - Older" in out
     assert "[Unreleased]: https://github.com/o/r/compare/v1.2.4...HEAD\n" in out
@@ -488,7 +490,9 @@ def test_add_release_replaces_a_first_release_unreleased_link() -> None:
         "[Unreleased]: https://github.com/o/r/commits/HEAD\n"
         "[1.0.0]: https://github.com/o/r/releases/tag/v1.0.0\n"
     )
-    out = sr.add_release(text, f"## [1.0.1] - 2026-12-12 - {TITLE}\n", "1.0.1", "1.0.0", "o/r")
+    out = sr.add_release(
+        text, f"## [1.0.1] - 2026-12-12 - {TITLE}\n", "1.0.1", "1.0.0", "o/r", GITHUB
+    )
     assert "[Unreleased]: https://github.com/o/r/compare/v1.0.1...HEAD\n" in out
     assert "[1.0.1]: https://github.com/o/r/compare/v1.0.0...v1.0.1\n" in out
     assert "commits/HEAD" not in out
@@ -498,12 +502,12 @@ def test_add_release_replaces_a_first_release_unreleased_link() -> None:
 def test_add_release_refuses_a_non_empty_unreleased() -> None:
     text = CHANGELOG.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Added\n\n- New.\n")
     with pytest.raises(ValueError, match="empty"):
-        sr.add_release(text, "## [1.2.4] - x\n", "1.2.4", "1.2.3", "o/r")
+        sr.add_release(text, "## [1.2.4] - x\n", "1.2.4", "1.2.3", "o/r", GITHUB)
 
 
 def _released_main() -> str:
     section = sr.release_section("1.2.4", date(2026, 12, 12), [FOO_UPDATE], [])
-    return str(sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", "o/r"))
+    return str(sr.add_release(CHANGELOG, section, "1.2.4", "1.2.3", "o/r", GITHUB))
 
 
 @pytest.mark.unit
@@ -635,6 +639,7 @@ class FakeGh:
     """
 
     def __init__(self) -> None:
+        self.host = GITHUB
         self.routes: dict[str, Any] = {}
         self.files: dict[str, str] = {}
         self.calls: list[str] = []
@@ -1308,30 +1313,95 @@ _REPLY = {"text": ""}
 @pytest.mark.unit
 def test_gh_graphql_sends_the_body_on_stdin(gh_calls: list[dict[str, Any]]) -> None:
     _REPLY["text"] = '{"data": {"x": 1}}'
-    result = sr.Gh("gh").graphql("query { x }", {"a": 1})
+    result = sr.Gh("gh", GITHUB).graphql("query { x }", {"a": 1})
     assert result == {"data": {"x": 1}}
-    assert gh_calls[0]["argv"] == ["gh", "api", "graphql", "--input", "-"]
+    assert gh_calls[0]["argv"] == ["gh", "api", "--hostname", GITHUB, "graphql", "--input", "-"]
     assert json.loads(gh_calls[0]["input"]) == {"query": "query { x }", "variables": {"a": 1}}
 
 
 @pytest.mark.unit
 def test_gh_api_list_flattens_pages_and_wrapped_lists(gh_calls: list[dict[str, Any]]) -> None:
     _REPLY["text"] = "[[1, 2], [3]]"
-    assert sr.Gh("gh").api_list("/x?state=open") == [1, 2, 3]
-    assert gh_calls[0]["argv"][:4] == ["gh", "api", "--paginate", "--slurp"]
-    assert gh_calls[0]["argv"][4] == "/x?state=open&per_page=100"
+    assert sr.Gh("gh", GITHUB).api_list("/x?state=open") == [1, 2, 3]
+    assert gh_calls[0]["argv"][4:6] == ["--paginate", "--slurp"]
+    assert gh_calls[0]["argv"][6] == "/x?state=open&per_page=100"
     _REPLY["text"] = '[{"runs": [1]}, {"runs": [2]}]'
-    assert sr.Gh("gh").api_list("/y", key="runs") == [1, 2]
-    assert gh_calls[1]["argv"][4] == "/y?per_page=100"
+    assert sr.Gh("gh", GITHUB).api_list("/y", key="runs") == [1, 2]
+    assert gh_calls[1]["argv"][6] == "/y?per_page=100"
 
 
 @pytest.mark.unit
 def test_gh_raw_asks_for_the_raw_body(gh_calls: list[dict[str, Any]]) -> None:
     _REPLY["text"] = "file body"
-    assert sr.Gh("gh").raw("/repos/o/r/contents/uv.lock?ref=abc") == "file body"
+    assert sr.Gh("gh", GITHUB).raw("/repos/o/r/contents/uv.lock?ref=abc") == "file body"
     argv = gh_calls[0]["argv"]
     assert argv[-1] == "/repos/o/r/contents/uv.lock?ref=abc"
     assert "Accept: application/vnd.github.raw+json" in argv
+
+
+@pytest.mark.unit
+def test_every_gh_api_call_names_the_host(gh_calls: list[dict[str, Any]]) -> None:
+    gh = sr.Gh("gh", GHE)
+    _REPLY["text"] = "[]"
+    gh.api("GET", "/x")
+    gh.graphql("query { x }", {})
+    gh.api_list("/x")
+    gh.raw("/x")
+    assert [call["argv"][:4] for call in gh_calls] == [["gh", "api", "--hostname", GHE]] * 4
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("environ", "host"),
+    [
+        ({}, GITHUB),
+        ({"GITHUB_SERVER_URL": "https://github.com"}, GITHUB),
+        ({"GITHUB_SERVER_URL": "https://octo.ghe.com"}, GHE),
+        ({"GITHUB_SERVER_URL": "https://Octo.ghe.com/"}, GHE),
+    ],
+)
+def test_server_host_comes_from_the_runner(environ: dict[str, str], host: str) -> None:
+    assert sr.server_host(environ) == host
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://git.example.com",
+        "https://api.octo.ghe.com",
+        "https://octo.ghe.com.example.net",
+        "http://github.com",
+        "github.com",
+    ],
+)
+def test_server_host_refuses_any_other_server(url: str) -> None:
+    with pytest.raises(sr.ReleaseError, match="GITHUB_SERVER_URL"):
+        sr.server_host({"GITHUB_SERVER_URL": url})
+
+
+@pytest.mark.unit
+def test_find_gh_uses_the_runners_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/gh")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://octo.ghe.com")
+    assert sr.find_gh().host == GHE
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("host", [GITHUB, GHE])
+def test_bot_identity_uses_the_hosts_noreply_address(host: str) -> None:
+    gh = FakeGh()
+    gh.host = host
+    gh.routes["/users/app%5Bbot%5D"] = {"id": 42}
+    options = sr._bot_identity(gh, "app")
+    assert options[-1] == f"user.email=42+app[bot]@users.noreply.{host}"
+
+
+@pytest.mark.unit
+def test_add_release_links_to_the_host() -> None:
+    out = sr.add_release(CHANGELOG, "## [1.2.4] - x\n", "1.2.4", "1.2.3", "o/r", GHE)
+    assert "[Unreleased]: https://octo.ghe.com/o/r/compare/v1.2.4...HEAD\n" in out
+    assert "[1.2.4]: https://octo.ghe.com/o/r/compare/v1.2.3...v1.2.4\n" in out
 
 
 @pytest.mark.unit
@@ -1341,7 +1411,7 @@ def test_gh_failure_carries_the_http_status(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr(sr.subprocess, "run", fake_run)
     with pytest.raises(sr.GhError) as raised:
-        sr.Gh("gh").api("GET", "/x")
+        sr.Gh("gh", GITHUB).api("GET", "/x")
     assert raised.value.status == 404
 
 
