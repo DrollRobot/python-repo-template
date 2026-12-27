@@ -30,6 +30,14 @@ block only in projects whose `python` value is `3.15` or `all-supported`. Use
 it for a setting that only one Python version needs. When the template moves
 to a new Python release, check each such block.
 
+A `!` before a value means every other value (needs `manifest_format = 8`).
+`<template-only github_host="!none">` keeps the block in every project whose
+`github_host` value is not `none`.
+
+A block can have two conditions, and is kept only when both hold (needs
+`manifest_format = 8`):
+`<template-only feature="github_pages" github_host="github.com">`.
+
 ## Running commands in projects
 
 `[new].bootstrap` lists commands `new` runs once in a new project. A feature

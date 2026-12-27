@@ -367,7 +367,7 @@ def test_glob_to_regex(pattern: str, path: str, expected: bool) -> None:
     ],
 )
 def test_marker_on_comment_syntaxes(line: str) -> None:
-    assert ts.marker_on(line) == ("open", None)
+    assert ts.marker_on(line) == ("open", ())
 
 
 def feature_tag(expr: str) -> ts.Condition:
@@ -378,16 +378,16 @@ def feature_tag(expr: str) -> ts.Condition:
 @pytest.mark.parametrize(
     ("line", "expected"),
     [
-        ('# <template-only feature="docs">', ("open", feature_tag("docs"))),
-        ('# <template-only feature="!docs">', ("open", feature_tag("!docs"))),
-        ('# <template-only feature="a|!b|c">', ("open", feature_tag("a|!b|c"))),
-        ('# <template-only python="3.15">', ("open", ts.Condition("python", "3.15"))),
+        ('# <template-only feature="docs">', ("open", (feature_tag("docs"),))),
+        ('# <template-only feature="!docs">', ("open", (feature_tag("!docs"),))),
+        ('# <template-only feature="a|!b|c">', ("open", (feature_tag("a|!b|c"),))),
+        ('# <template-only python="3.15">', ("open", (ts.Condition("python", "3.15"),))),
         (
             '# <template-only python="3.15|all-supported">',
-            ("open", ts.Condition("python", "3.15|all-supported")),
+            ("open", (ts.Condition("python", "3.15|all-supported"),)),
         ),
-        ('# <template-only features="x">', ("open", ts.Condition("features", "x"))),
-        ("<!-- </template-only> -->", ("close", None)),
+        ('# <template-only features="x">', ("open", (ts.Condition("features", "x"),))),
+        ("<!-- </template-only> -->", ("close", ())),
         ("See `<template-only>` for markers", None),
         ("- wrap it in <template-only> markers", None),
         ("`# <template-only>`", None),
@@ -400,13 +400,20 @@ def feature_tag(expr: str) -> ts.Condition:
         ('# <template-only feature="a||b">', None),
         ('# <template-only python="">', None),
         ('# <template-only python="3.15|">', None),
-        ('# <template-only python="!3.15">', None),
         ('# <template-only python="3 15">', None),
         ('# <template-only 1python="3.15">', None),
-        ('# <template-only feature="docs" python="3.15">', None),
+        ('# <template-only python="!3.15">', ("open", (ts.Condition("python", "!3.15"),))),
+        (
+            '# <template-only feature="docs" python="3.15">',
+            ("open", (feature_tag("docs"), ts.Condition("python", "3.15"))),
+        ),
+        ('# <template-only python="!!3.15">', None),
+        ('# <template-only python="! 3.15">', None),
+        ('# <template-only feature="docs"python="3.15">', None),
+        ('# <template-only feature="a" python="3.15" host="x">', None),
     ],
 )
-def test_marker_on(line: str, expected: tuple[str, ts.Condition | None] | None) -> None:
+def test_marker_on(line: str, expected: tuple[str, tuple[ts.Condition, ...]] | None) -> None:
     assert ts.marker_on(line) == expected
 
 
@@ -434,8 +441,8 @@ def test_condition_terms_and_str() -> None:
     ],
 )
 def test_block_kept(feature: str | None, enabled: set[str], kept: bool) -> None:
-    tag = feature_tag(feature) if feature else None
-    assert ts.block_kept(tag, frozenset(enabled), {}) is kept
+    tags = (feature_tag(feature),) if feature else ()
+    assert ts.block_kept(tags, frozenset(enabled), {}) is kept
 
 
 @pytest.mark.unit
@@ -453,7 +460,49 @@ def test_block_kept(feature: str | None, enabled: set[str], kept: bool) -> None:
 )
 def test_block_kept_by_value(values: dict[str, str] | None, kept: bool) -> None:
     tag = ts.Condition("python", "3.15|all-supported")
-    assert ts.block_kept(tag, frozenset({"python"}), values) is kept
+    assert ts.block_kept((tag,), frozenset({"python"}), values) is kept
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("values", "kept"),
+    [
+        ({"github_host": "github.com"}, True),
+        ({"github_host": "octo.ghe.com"}, True),
+        ({"github_host": "none"}, False),
+        ({}, True),
+        (None, True),
+    ],
+)
+def test_a_negated_value_block_leaves_out_that_value(
+    values: dict[str, str] | None, kept: bool
+) -> None:
+    tags = (ts.Condition("github_host", "!none"),)
+    assert ts.block_kept(tags, frozenset(), values) is kept
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("enabled", "host", "kept"),
+    [
+        ({"pages"}, "github.com", True),
+        ({"pages"}, "none", False),
+        (set(), "github.com", False),
+    ],
+)
+def test_both_conditions_of_a_marker_must_hold(enabled: set[str], host: str, kept: bool) -> None:
+    marker = ts.marker_on('# <template-only feature="pages" github_host="github.com">')
+    assert marker is not None
+    assert ts.block_kept(marker[1], frozenset(enabled), {"github_host": host}) is kept
+
+
+@pytest.mark.unit
+def test_apply_markers_reports_each_condition_of_a_marker() -> None:
+    text = '# <template-only feature="x" python="!3.15">\nb\n# </template-only>\n'
+    tags = {feature_tag("x"), ts.Condition("python", "!3.15")}
+    assert ts.apply_markers(text, None, None, where="t") == (text, tags)
+    assert ts.apply_markers(text, frozenset({"x"}), {"python": "3.13"}, where="t")[0] == "b\n"
+    assert ts.apply_markers(text, frozenset({"x"}), {"python": "3.15"}, where="t")[0] == ""
 
 
 @pytest.mark.unit
@@ -829,7 +878,7 @@ def test_unknown_key(fx: Fixture) -> None:
 @pytest.mark.parametrize(
     ("value", "message"),
     [
-        ("8", "manifest_format = 8, but this tool reads formats up to 7"),
+        ("9", "manifest_format = 9, but this tool reads formats up to 8"),
         ("0", "positive integer"),
         ("true", "positive integer"),
         ('"2"', "positive integer"),
@@ -842,13 +891,13 @@ def test_bad_format(fx: Fixture, value: str, message: str) -> None:
 
 @pytest.mark.integration
 def test_newer_format_is_refused_before_its_keys(fx: Fixture) -> None:
-    # A format-8 manifest with a key this tool has never heard of: the number is what's reported.
+    # A format-9 manifest with a key this tool has never heard of: the number is what's reported.
     fx.set_manifest(
-        MANIFEST.replace("manifest_format = 2", "manifest_format = 8") + "\n[future]\nx = 1\n"
+        MANIFEST.replace("manifest_format = 2", "manifest_format = 9") + "\n[future]\nx = 1\n"
     )
     code, _out, err = fx.validate()
     assert code == 2, err
-    assert "reads formats up to 7" in err
+    assert "reads formats up to 8" in err
     assert "unknown key" not in err
 
 
@@ -878,6 +927,27 @@ def test_any_of_markers_need_format_3(fx: Fixture) -> None:
     fx.template_commit()
     assert_rejected(fx, 'ci.yml: any-of markers (feature="a|b") need manifest_format = 3')
     fx.set_manifest(MANIFEST.replace("manifest_format = 2", "manifest_format = 3"))
+    code, _out, err = fx.validate()
+    assert code == 0, err
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("tag", "message"),
+    [
+        ('holder="!x"', 'negated value markers (key="!value") need manifest_format = 8'),
+        (
+            'feature="docs" feature="!docs_extra"',
+            "markers with two conditions need manifest_format = 8",
+        ),
+    ],
+)
+def test_validate_needs_format_8_for_the_new_markers(fx: Fixture, tag: str, message: str) -> None:
+    write(fx.template, "ci.yml", f"# <template-only {tag}>\nx\n# </template-only>\n")
+    fx.template_commit()
+    fx.set_manifest(MANIFEST.replace("manifest_format = 2", "manifest_format = 7"))
+    assert_rejected(fx, f"ci.yml: {message}")
+    fx.set_manifest(MANIFEST.replace("manifest_format = 2", "manifest_format = 8"))
     code, _out, err = fx.validate()
     assert code == 0, err
 

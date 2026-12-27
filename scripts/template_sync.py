@@ -77,7 +77,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -104,7 +104,9 @@ CHILD_CONFIG_PATHS = (CHILD_CONFIG_NAME, f"{LOCAL_DIR}/{CHILD_CONFIG_NAME}")
 #   5  value markers, <template-only python="3.15|all-supported">: kept by a child's value
 #   6  [features.x] after_sync
 #   7  token files and exempt: a literal replaced only in listed files
-MANIFEST_FORMAT = 7
+#   8  negated value markers, <template-only github_host="!none">; markers with two
+#      conditions, <template-only feature="x" github_host="github.com">
+MANIFEST_FORMAT = 8
 STRATEGIES = ("managed", "merge", "seed")
 RULE_KINDS = (*STRATEGIES, "exclude")
 CHILD_STRATEGIES = (*STRATEGIES, "ignore")
@@ -346,13 +348,13 @@ def submodule_entries(root: Path) -> list[tuple[str, str, str]]:
 FEATURE_ATTR = "feature"
 _FEATURE_TERM = r"!?[A-Za-z_][A-Za-z0-9_]*"
 # One value a value marker lists: a version, an alias name, ...
-_VALUE_TERM = r"[A-Za-z0-9_.-]+"
-_MARKER_OPEN_RE = re.compile(
-    r"^<template-only(?:"
-    rf'\s+({FEATURE_ATTR})="({_FEATURE_TERM}(?:\|{_FEATURE_TERM})*)"'
-    rf'|\s+(?!{FEATURE_ATTR}=)([A-Za-z_][A-Za-z0-9_]*)="({_VALUE_TERM}(?:\|{_VALUE_TERM})*)"'
-    r")?>$"
+_VALUE_TERM = r"!?[A-Za-z0-9_.-]+"
+_CONDITION = (
+    rf'\s+(?:{FEATURE_ATTR}="{_FEATURE_TERM}(?:\|{_FEATURE_TERM})*"'
+    rf'|(?!{FEATURE_ATTR}=)[A-Za-z_][A-Za-z0-9_]*="{_VALUE_TERM}(?:\|{_VALUE_TERM})*")'
 )
+_MARKER_OPEN_RE = re.compile(rf"^<template-only((?:{_CONDITION}){{0,2}})>$")
+_CONDITION_PARTS_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="([^"]*)"')
 _MARKER_CLOSE = "</template-only>"
 _COMMENT_LEAD_RE = re.compile(r"^(?:#+|//+|<!--|/\*+|\*+|;+|--)\s*")
 _COMMENT_TAIL_RE = re.compile(r"\s*(?:-->|\*/)$")
@@ -360,7 +362,7 @@ _COMMENT_TAIL_RE = re.compile(r"\s*(?:-->|\*/)$")
 
 @dataclass(frozen=True)
 class Condition:
-    """The tag of a ``<template-only>`` marker. It decides which children keep the block.
+    """One condition of a ``<template-only>`` marker, on which projects keep the block.
 
     Attributes:
         attr: ``feature`` for a feature marker. For a value marker (format 5),
@@ -368,7 +370,8 @@ class Condition:
         expr: The quoted text. For a feature marker, feature names joined by
             ``|``, each ``!``-prefixed when negated (``a|!b``). For a value
             marker, the values of :attr:`attr` that keep the block, joined by
-            ``|`` (``3.15|all-supported``).
+            ``|`` (``3.15|all-supported``). ``!none`` (format 8) stands for
+            every value but ``none``.
     """
 
     attr: str
@@ -380,14 +383,38 @@ class Condition:
         return self.expr.split("|")
 
     def __str__(self) -> str:
-        """The tag as the marker spells it: ``feature="a|!b"``."""
+        """The condition as the marker spells it: ``feature="a|!b"``."""
         return f'{self.attr}="{self.expr}"'
 
+    def holds(self, enabled: frozenset[str], values: Mapping[str, str] | None) -> bool:
+        """Whether a project with ``enabled`` features and ``values`` meets the condition.
 
-def marker_on(line: str) -> tuple[str, Condition | None] | None:
-    """Return ``("open", tag)`` or ``("close", None)`` if the whole line is a marker.
+        Any one term is enough. A feature term ``x`` holds when x is enabled. A value term
+        ``x`` holds when x is the project's value for :attr:`attr`. ``!x`` holds when ``x``
+        does not.
 
-    ``tag`` is the marker's :class:`Condition`, or ``None`` for an untagged
+        Args:
+            enabled: The project's effective features.
+            values: The project's ``[values]``. ``None`` means ``new`` has not asked for
+                them yet: every condition on a value holds, so ``new`` sees the tokens
+                inside the block and asks for their values too.
+
+        Returns:
+            True if the condition holds.
+        """
+        if self.attr == FEATURE_ATTR:
+            held: Collection[str | None] = enabled
+        elif values is None:
+            return True
+        else:
+            held = (values.get(self.attr),)
+        return any((term.removeprefix("!") in held) != term.startswith("!") for term in self.terms)
+
+
+def marker_on(line: str) -> tuple[str, tuple[Condition, ...]] | None:
+    """Return ``("open", tags)`` or ``("close", ())`` if the whole line is a marker.
+
+    ``tags`` holds the marker's one or two conditions, and is empty for an untagged
     block. The line may carry the file's comment syntax and nothing else, so
     prose that merely mentions a marker (in backticks, mid-sentence) never
     counts.
@@ -396,49 +423,38 @@ def marker_on(line: str) -> tuple[str, Condition | None] | None:
         line: One line of text, without its newline.
 
     Returns:
-        The marker's kind and tag, or ``None`` for any other line.
+        The marker's kind and conditions, or ``None`` for any other line.
     """
     core = _COMMENT_LEAD_RE.sub("", line.strip(), count=1)
     core = _COMMENT_TAIL_RE.sub("", core, count=1).strip()
     if core == _MARKER_CLOSE:
-        return ("close", None)
+        return ("close", ())
     m = _MARKER_OPEN_RE.match(core)
     if m is None:
         return None
-    attr = m[1] or m[3]
-    return ("open", Condition(attr, m[2] or m[4]) if attr else None)
+    return (
+        "open",
+        tuple(Condition(attr, expr) for attr, expr in _CONDITION_PARTS_RE.findall(m[1])),
+    )
 
 
 def block_kept(
-    tag: Condition | None, enabled: frozenset[str], values: Mapping[str, str] | None
+    tags: tuple[Condition, ...], enabled: frozenset[str], values: Mapping[str, str] | None
 ) -> bool:
-    """Whether a child with ``enabled`` features and ``values`` keeps a block tagged ``tag``.
+    """Whether a project with ``enabled`` features and ``values`` keeps a block tagged ``tags``.
 
-    An untagged block is never kept. A feature block is kept when any of its
-    terms holds: ``x`` when x is enabled, ``!x`` when it is not. A value block
-    is kept when the child's value for the tag's key is one of the listed values.
+    An untagged block is never kept. A tagged block is kept when every one of its
+    conditions holds.
 
     Args:
-        tag: The block's tag, or ``None`` if untagged.
-        enabled: The child's effective features.
-        values: The child's ``[values]``. ``None`` means ``new`` has not asked
-            for them yet: every value block is kept, so ``new`` sees the tokens
-            inside it and asks for their values too.
+        tags: The block's conditions, empty if untagged.
+        enabled: The project's effective features.
+        values: The project's ``[values]``, or ``None`` (see :meth:`Condition.holds`).
 
     Returns:
         True to keep the block's lines, False to drop them.
     """
-    if tag is None:
-        return False
-    if tag.attr != FEATURE_ATTR:
-        return values is None or values.get(tag.attr) in tag.terms
-    for term in tag.terms:
-        if term.startswith("!"):
-            if term[1:] not in enabled:
-                return True
-        elif term in enabled:
-            return True
-    return False
+    return bool(tags) and all(tag.holds(enabled, values) for tag in tags)
 
 
 def apply_markers(
@@ -453,16 +469,16 @@ def apply_markers(
     An untagged block is always dropped. A tagged block is dropped unless
     :func:`block_kept` says otherwise. ``enabled=None`` is validation mode: the
     text is returned unchanged, but balance is still checked and the set of
-    tags used is returned.
+    conditions used is returned.
 
     Args:
         text: File text with LF line endings.
         enabled: The child's effective features, or ``None`` to validate only.
-        values: The child's ``[values]``, or ``None`` (see :func:`block_kept`).
+        values: The child's ``[values]``, or ``None`` (see :meth:`Condition.holds`).
         where: Label for error messages, usually the file's path.
 
     Returns:
-        The resulting text and the set of tags seen.
+        The resulting text and the set of conditions seen.
 
     Raises:
         ConfigError: If markers are unbalanced or nested.
@@ -470,33 +486,32 @@ def apply_markers(
     out: list[str] = []
     seen: set[Condition] = set()
     open_at: int | None = None
-    open_tag: Condition | None = None
+    open_tags: tuple[Condition, ...] = ()
     swallow_blank = False  # a dropped block sat between blank lines: keep only one
     for n, line in enumerate(text.split("\n"), 1):
         marker = marker_on(line)
         if marker is None:
             in_block = open_at is not None
-            keep_block = enabled is None or block_kept(open_tag, enabled, values)
+            keep_block = enabled is None or block_kept(open_tags, enabled, values)
             if not in_block or keep_block:
                 if not (swallow_blank and line == ""):
                     out.append(line)
                 swallow_blank = False
             continue
-        kind, tag = marker
+        kind, tags = marker
         if kind == "open":
             if open_at is not None:
                 raise ConfigError(
                     f"{where}:{n}: <template-only> opened inside the block opened at line {open_at}"
                 )
-            open_at, open_tag = n, tag
-            if tag:
-                seen.add(tag)
+            open_at, open_tags = n, tags
+            seen.update(tags)
         else:
             if open_at is None:
                 raise ConfigError(f"{where}:{n}: </template-only> with no open block")
-            dropped = enabled is not None and not block_kept(open_tag, enabled, values)
+            dropped = enabled is not None and not block_kept(open_tags, enabled, values)
             swallow_blank = dropped and (not out or out[-1] == "")
-            open_at, open_tag = None, None
+            open_at, open_tags = None, ()
         if enabled is None:
             out.append(line)
     if open_at is not None:
@@ -526,8 +541,8 @@ def shippable_lines(text: str) -> list[tuple[int, str]]:
             if not in_untagged:
                 kept.append((n, line))
             continue
-        kind, tag = marker
-        in_untagged = kind == "open" and tag is None
+        kind, tags = marker
+        in_untagged = kind == "open" and not tags
     return kept
 
 
@@ -588,7 +603,7 @@ def normalise(
         data: The template file's bytes.
         replacements: Token literal -> child replacement (:meth:`Manifest.replacements`).
         enabled: The child's effective features.
-        values: The child's ``[values]``, or ``None`` (see :func:`block_kept`).
+        values: The child's ``[values]``, or ``None`` (see :meth:`Condition.holds`).
         where: Label for error messages.
 
     Returns:
@@ -2397,6 +2412,10 @@ def _validate_tags(manifest: Manifest, path: str, tags: set[Condition]) -> list[
                 )
             if manifest.format < 5:
                 errors.append(f'{path}: value markers (key="value") need manifest_format = 5')
+            if manifest.format < 8 and any(t.startswith("!") for t in tag.terms):
+                errors.append(
+                    f'{path}: negated value markers (key="!value") need manifest_format = 8'
+                )
             continue
         terms = tag.terms
         errors += [
@@ -2599,6 +2618,9 @@ def cmd_validate(_args: argparse.Namespace, root: Path) -> int:
             errors.append(str(e))
             continue
         errors += _validate_tags(manifest, path, tags)
+        markers = [marker for line in text.split("\n") if (marker := marker_on(line))]
+        if manifest.format < 8 and any(len(conditions) > 1 for _, conditions in markers):
+            errors.append(f"{path}: markers with two conditions need manifest_format = 8")
 
     shipped = [path for path, cl in classified.items() if cl.kind != "exclude"]
     identity = {literal: literal for literal in manifest.tokens}
