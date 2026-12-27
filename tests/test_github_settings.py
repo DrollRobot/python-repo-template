@@ -50,6 +50,8 @@ gs = _load_script()
 
 Key = tuple[str, str]
 RULESETS_URL = "/repos/o/r/rulesets?per_page=100&page=1"
+GITHUB = "github.com"
+GHE = "octo.ghe.com"
 
 
 class FakeGh:
@@ -59,7 +61,9 @@ class FakeGh:
         self,
         responses: dict[Key, Any] | None = None,
         errors: dict[Key, int] | None = None,
+        host: str = "github.com",
     ) -> None:
+        self.host = host
         self.responses = responses or {}
         self.errors = errors or {}
         self.calls: list[tuple[str, str, Any]] = []
@@ -147,6 +151,7 @@ def make_repo(path: Path, origin: str | None) -> Path:
 def a_repo(**overrides: Any) -> Any:
     """A ``Repo`` for o/r, public by default."""
     values: dict[str, Any] = {
+        "host": "github.com",
         "full_name": "o/r",
         "owner": "o",
         "owner_type": "User",
@@ -175,7 +180,7 @@ def required_contexts(ruleset: dict[str, Any]) -> list[str]:
 def test_find_gh_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gs.shutil, "which", lambda name: None)
     with pytest.raises(gs.SettingsError, match="not installed"):
-        gs.find_gh()
+        gs.find_gh(GITHUB)
 
 
 @pytest.mark.unit
@@ -187,7 +192,7 @@ def test_find_gh_not_logged_in(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
     with pytest.raises(gs.SettingsError, match="gh auth login"):
-        gs.find_gh()
+        gs.find_gh(GITHUB)
 
 
 @pytest.mark.unit
@@ -198,11 +203,24 @@ def test_find_gh_ready(monkeypatch: pytest.MonkeyPatch) -> None:
         return subprocess.CompletedProcess(args, 0, "ok", "")
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
-    assert isinstance(gs.find_gh(), gs.Gh)
+    assert isinstance(gs.find_gh(GITHUB), gs.Gh)
 
 
 @pytest.mark.unit
-def test_find_gh_asks_only_about_github_com(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_find_gh_not_logged_in_to_ghe_com_names_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gs.shutil, "which", lambda name: "/bin/gh")
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, "", "not logged in")
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    with pytest.raises(gs.SettingsError, match=r"gh auth login --hostname octo\.ghe\.com"):
+        gs.find_gh(GHE)
+
+
+@pytest.mark.parametrize("host", [GITHUB, GHE])
+@pytest.mark.unit
+def test_find_gh_asks_only_about_the_repos_host(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
     # A logged-out login on another host must not stop the script.
     seen: list[list[str]] = []
     monkeypatch.setattr(gs.shutil, "which", lambda name: "/bin/gh")
@@ -212,8 +230,9 @@ def test_find_gh_asks_only_about_github_com(monkeypatch: pytest.MonkeyPatch) -> 
         return subprocess.CompletedProcess(args, 0, "ok", "")
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
-    gs.find_gh()
-    assert seen == [["/bin/gh", "auth", "status", "--hostname", "github.com"]]
+    gh = gs.find_gh(host)
+    assert gh.host == host
+    assert seen == [["/bin/gh", "auth", "status", "--hostname", host]]
 
 
 @pytest.mark.unit
@@ -226,10 +245,24 @@ def test_gh_api_sends_body_and_parses_reply(monkeypatch: pytest.MonkeyPatch) -> 
         return subprocess.CompletedProcess(args, 0, '{"a": 1}', "")
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
-    result = gs.Gh("gh").api("PATCH", "/repos/o/r", {"x": True})
+    result = gs.Gh("gh", GITHUB).api("PATCH", "/repos/o/r", {"x": True})
     assert result == {"a": 1}
-    assert seen["args"] == ["gh", "api", "-X", "PATCH", "/repos/o/r", "--input", "-"]
+    command = ["gh", "api", "--hostname", GITHUB, "-X", "PATCH", "/repos/o/r", "--input", "-"]
+    assert seen["args"] == command
     assert seen["input"] == '{"x": true}'
+
+
+@pytest.mark.unit
+def test_gh_api_names_a_ghe_com_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 0, "{}", "")
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    gs.Gh("gh", GHE).api("GET", "/repos/o/r")
+    assert seen == [["gh", "api", "--hostname", GHE, "-X", "GET", "/repos/o/r"]]
 
 
 @pytest.mark.unit
@@ -238,7 +271,7 @@ def test_gh_api_empty_reply_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
-    assert gs.Gh("gh").api("PUT", "/repos/o/r/vulnerability-alerts") is None
+    assert gs.Gh("gh", GITHUB).api("PUT", "/repos/o/r/vulnerability-alerts") is None
 
 
 @pytest.mark.unit
@@ -248,17 +281,90 @@ def test_gh_api_error_carries_status(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
     with pytest.raises(gs.GhError) as info:
-        gs.Gh("gh").api("GET", "/repos/o/r")
+        gs.Gh("gh", GITHUB).api("GET", "/repos/o/r")
     assert info.value.status == 404
 
 
 @pytest.mark.parametrize(
-    "url", ["git@github.com:o/r.git", "https://github.com/o/r", "https://github.com/o/r.git"]
+    ("name", "host"),
+    [
+        ("GitHub.com", "github.com"),
+        ("octo-corp.ghe.com", "octo-corp.ghe.com"),
+        ("Octo.GHE.com", "octo.ghe.com"),
+        ("ghe.com", None),
+        ("-x.ghe.com", None),
+        ("api.octo.ghe.com", None),
+        ("octo.ghe.com.example.net", None),
+        ("notgithub.com", None),
+        ("github.com\n", None),
+    ],
 )
 @pytest.mark.unit
-def test_resolve_repo_reads_origin(tmp_path: Path, url: str) -> None:
+def test_github_host_accepts_only_github_com_and_ghe_com(name: str, host: str | None) -> None:
+    assert gs.github_host(name) == host
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("git@github.com:o/r.git", GITHUB),
+        ("https://github.com/o/r", GITHUB),
+        ("https://github.com/o/r.git", GITHUB),
+        ("https://GitHub.com/o/r.git", GITHUB),
+        ("ssh://git@github.com:22/o/r.git", GITHUB),
+        ("octo@octo.ghe.com:o/r.git", GHE),
+        ("https://octo.ghe.com/o/r", GHE),
+        ("ssh://octo@octo.ghe.com/o/r.git", GHE),
+    ],
+)
+@pytest.mark.unit
+def test_resolve_repo_reads_origin(tmp_path: Path, url: str, host: str) -> None:
     repo = make_repo(tmp_path / "repo", url)
-    assert gs.resolve_repo(repo) == "o/r"
+    assert gs.resolve_repo(repo) == (host, "o/r")
+
+
+@pytest.mark.parametrize("url", ["git@work:o/r.git", "work:o/r.git", "ssh://git@work/o/r"])
+@pytest.mark.parametrize("resolved", [GITHUB, GHE])
+@pytest.mark.unit
+def test_resolve_repo_follows_an_ssh_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str, resolved: str
+) -> None:
+    asked: list[str] = []
+
+    def ssh_hostname(name: str) -> str:
+        asked.append(name)
+        return resolved
+
+    monkeypatch.setattr(gs, "_ssh_hostname", ssh_hostname)
+    assert gs.resolve_repo(make_repo(tmp_path / "repo", url)) == (resolved, "o/r")
+    assert asked == ["work"]
+
+
+@pytest.mark.unit
+def test_a_host_that_looks_like_an_option_never_reaches_ssh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_ssh(host: str) -> str:
+        raise AssertionError("ssh was run")
+
+    monkeypatch.setattr(gs, "_ssh_hostname", no_ssh)
+    repo = make_repo(tmp_path / "repo", "ssh://-oProxyCommand=x/o/r.git")
+    with pytest.raises(gs.SettingsError, match=r"ghe\.com"):
+        gs.resolve_repo(repo)
+
+
+@pytest.mark.integration
+def test_ssh_hostname_runs_the_real_ssh() -> None:
+    # A host no ssh config names resolves to itself. ssh -G does not connect.
+    if shutil.which("ssh") is None:
+        pytest.skip("ssh is not installed")
+    assert gs._ssh_hostname("settings-test.invalid") == "settings-test.invalid"
+
+
+@pytest.mark.unit
+def test_ssh_hostname_is_none_without_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gs.shutil, "which", lambda name: None)
+    assert gs._ssh_hostname("work") is None
 
 
 @pytest.mark.unit
@@ -539,7 +645,7 @@ def test_ensure_rulesets_skips_without_rulesets_and_says_so(
 def test_main_prints_a_loud_error_and_exits_1(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def refuse() -> Any:
+    def refuse(host: str) -> Any:
         raise gs.SettingsError("gh is not installed")
 
     monkeypatch.setattr(gs, "find_gh", refuse)
@@ -565,8 +671,8 @@ def test_main_prints_each_change_and_counts_them(
 def test_main_says_when_nothing_changed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(gs, "find_gh", lambda: FakeGh())
-    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: "o/r")
+    monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
+    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
@@ -584,7 +690,7 @@ def test_gh_api_bad_json_error_does_not_echo_the_reply(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
     with pytest.raises(gs.GhError) as info:
-        gs.Gh("gh").api("GET", "/x")
+        gs.Gh("gh", GITHUB).api("GET", "/x")
     assert "pem-secret-text" not in str(info.value)
 
 
@@ -935,12 +1041,12 @@ def test_gh_api_shows_each_change_but_not_reads_or_quiet_calls(
         return subprocess.CompletedProcess(args, 0, "{}", "")
 
     monkeypatch.setattr(gs.subprocess, "run", fake_run)
-    gh = gs.Gh("/bin/gh")
+    gh = gs.Gh("/bin/gh", GITHUB)
     gh.api("GET", "/repos/o/r")
     gh.api("PATCH", "/repos/o/r", {"has_issues": True})
     gh.api("POST", "/app-manifests/SECRETCODE/conversions", quiet=True)
     out = capsys.readouterr().out
-    assert "> gh api -X PATCH /repos/o/r --input -" in out
+    assert "> gh api --hostname github.com -X PATCH /repos/o/r --input -" in out
     assert "GET" not in out
     assert "SECRETCODE" not in out
 
@@ -1002,6 +1108,33 @@ def test_create_app_posts_to_the_user_or_org_page(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.unit
+def test_create_app_uses_the_repos_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    listed = ("GET", "/orgs/octo-org/installations?per_page=100&page=1")
+    gh = FakeGh({listed: INSTALLED}, host=GHE)
+    repo = a_repo(host=GHE, owner="octo-org", owner_type="Organization")
+    _, opened, got = _create(monkeypatch, gh, repo)
+    assert got["post_url"] == "https://octo.ghe.com/organizations/octo-org/settings/apps/new"
+    assert got["manifest"]["url"] == "https://octo.ghe.com/o/r"
+    assert got["manifest"]["hook_attributes"]["url"] == "https://octo.ghe.com/o/r"
+    assert opened == ["https://octo.ghe.com/apps/my-app/installations/new"]
+    targets = [args[args.index("--repo") + 1] for args, _ in gh.runs]
+    assert targets == ["octo.ghe.com/o/r"] * 3
+
+
+@pytest.mark.unit
+def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
+    # The Actions app has another id on each host. Only its checks may count.
+    listed = {("GET", RULESETS_URL): [], ("GET", "/apps/github-actions"): {"id": 42}}
+    gh = FakeGh(listed, host=GHE)
+    gs.ensure_rulesets(gh, a_repo(host=GHE), None)
+    body = next(body for method, _, body in gh.calls if method == "POST")
+    checks = next(r for r in body["rules"] if r["type"] == "required_status_checks")
+    assert checks["parameters"]["required_status_checks"] == [
+        {"context": "CI summary", "integration_id": 42}
+    ]
+
+
+@pytest.mark.unit
 def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1010,15 +1143,15 @@ def test_create_app_stores_the_key_as_a_secret_and_never_on_disk(
     app, _, _ = _create(monkeypatch, gh)
     assert app == gs.AppInfo(7, "my-app", "Iv1")
     assert gh.runs[0] == (
-        ("secret", "set", "RELEASE_APP_PRIVATE_KEY", "--repo", "o/r"),
+        ("secret", "set", "RELEASE_APP_PRIVATE_KEY", "--repo", "github.com/o/r"),
         "PEMSECRET",
     )
     assert gh.runs[1] == (
-        ("variable", "set", "RELEASE_APP_CLIENT_ID", "--repo", "o/r", "--body", "Iv1"),
+        ("variable", "set", "RELEASE_APP_CLIENT_ID", "--repo", "github.com/o/r", "--body", "Iv1"),
         None,
     )
     assert gh.runs[2] == (
-        ("variable", "set", "RELEASE_APP_ID", "--repo", "o/r", "--body", "7"),
+        ("variable", "set", "RELEASE_APP_ID", "--repo", "github.com/o/r", "--body", "7"),
         None,
     )
     for path in tmp_path.rglob("*"):
@@ -1083,17 +1216,17 @@ def test_create_app_shows_each_command_without_the_key_or_code(
 ) -> None:
     _create(monkeypatch, FakeGh())
     out = capsys.readouterr().out
-    assert "> gh api -X POST /app-manifests/<code>/conversions" in out
-    assert "> gh secret set RELEASE_APP_PRIVATE_KEY --repo o/r (value on stdin)" in out
-    assert "> gh variable set RELEASE_APP_CLIENT_ID --repo o/r --body Iv1" in out
+    assert "> gh api --hostname github.com -X POST /app-manifests/<code>/conversions" in out
+    assert "> gh secret set RELEASE_APP_PRIVATE_KEY --repo github.com/o/r (value on stdin)" in out
+    assert "> gh variable set RELEASE_APP_CLIENT_ID --repo github.com/o/r --body Iv1" in out
     assert "/app-manifests/CODE/" not in out
 
 
 def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) -> list[Any]:
     """Fake everything ``main`` touches; return the list that records ``create_app`` calls."""
     created: list[Any] = []
-    monkeypatch.setattr(gs, "find_gh", lambda: FakeGh())
-    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: "o/r")
+    monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
+    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(
         gs, "ensure_security_updates", lambda gh, repo: [gs.applied("turned on alerts")]
@@ -1198,7 +1331,7 @@ def test_main_gives_the_rulesets_the_app_id_from_the_variable(
     seen: list[Any] = []
     gh = FakeGh({("GET", "/repos/o/r/actions/variables/RELEASE_APP_ID"): {"value": "7"}})
     _main_setup(monkeypatch, False, [])
-    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
 
     def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
         seen.append(app_id)
@@ -1223,7 +1356,7 @@ def test_main_warns_and_exits_0_when_the_installations_list_is_refused(
         },
     )
     _main_setup(monkeypatch, False, [])
-    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
 
     def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
         seen.append(app_id)
@@ -1248,7 +1381,7 @@ def test_main_warns_when_the_app_is_registered_but_not_installed(
     # The App was uninstalled or deleted; its variable and secret are still there.
     gh = FakeGh({CLIENT_ID: {"value": "Iv1"}, APP_ID: {"value": "7"}, INSTALLATIONS: {}})
     _main_setup(monkeypatch, False, [])
-    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
     assert gs.main([]) == 0
     err = capsys.readouterr().err
     assert err.startswith("WARNING: the GitHub App (RELEASE_APP_CLIENT_ID) is not installed on o/r")
@@ -1261,7 +1394,7 @@ def test_main_says_nothing_about_an_installed_app(
 ) -> None:
     gh = FakeGh({CLIENT_ID: {"value": "Iv1"}, APP_ID: {"value": "7"}, INSTALLATIONS: INSTALLED})
     _main_setup(monkeypatch, False, [])
-    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
     assert gs.main([]) == 0
     assert capsys.readouterr().err == ""
 
@@ -1273,7 +1406,7 @@ def test_main_install_check_is_best_effort(
     # The list needs token scopes that gh's login may lack: no warning, no failure.
     gh = FakeGh({CLIENT_ID: {"value": "Iv1"}, APP_ID: {"value": "7"}}, {INSTALLATIONS: 403})
     _main_setup(monkeypatch, False, [])
-    monkeypatch.setattr(gs, "find_gh", lambda: gh)
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
     assert gs.main([]) == 0
     assert capsys.readouterr().err == ""
 

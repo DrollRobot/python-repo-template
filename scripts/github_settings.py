@@ -1,6 +1,7 @@
 """Interactively make the GitHub repo match what automatic security merges need.
 
-Run it with your own ``gh`` login, from the project's git checkout:
+Run it with your own ``gh`` login, from the project's git checkout. The repo can be on
+github.com or on <org>.ghe.com: the ``origin`` remote tells which.
 
     uv run scripts/github_settings.py
     uv run scripts/github_settings.py -y
@@ -57,7 +58,8 @@ CLIENT_ID_VAR = "RELEASE_APP_CLIENT_ID"
 APP_ID_VAR = "RELEASE_APP_ID"
 KEY_SECRET = "RELEASE_APP_PRIVATE_KEY"  # noqa: S105  (the name of a secret, not a secret)
 CHECK_NAME = "CI summary"
-# The GitHub Actions app: only a check it reports counts.
+GITHUB_COM = "github.com"
+# The GitHub Actions app on github.com: only a check it reports counts.
 ACTIONS_APP_ID = 15368
 # GitHub's built-in "Admin" repository role. The id is community-documented, not official.
 ADMIN_ROLE_ID = 5
@@ -66,9 +68,14 @@ PAGE_SIZE = 100
 
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 _MANIFEST_CODE = re.compile(r"[A-Za-z0-9]+")
-_GITHUB_REMOTE = re.compile(
-    r"^(?:git@github\.com:|(?:https?|ssh|git)://(?:[^@/]+@)?github\.com(?::\d+)?/)"
-    r"(?P<owner>[^/\s]+)/(?P<name>[^/\s]+?)(?:\.git)?/?$"
+# The hosts the script works with: github.com, and one name below ghe.com.
+_GITHUB_HOST = re.compile(r"github\.com|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ghe\.com")
+# A remote as a URL, or scp-like (HOST:OWNER/NAME). An SSH host may be an alias from
+# ~/.ssh/config. It cannot start with "-", so ssh never reads it as an option.
+_REMOTE = re.compile(
+    r"(?:(?P<scheme>https?|ssh|git)://(?:[^@/\s]+@)?(?P<url_host>[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"(?::\d+)?/|(?:[^@/:\s]+@)?(?P<scp_host>[A-Za-z0-9][A-Za-z0-9._-]*):)"
+    r"(?P<owner>[^/\s]+)/(?P<name>[^/\s]+?)(?:\.git)?/?"
 )
 
 
@@ -333,13 +340,15 @@ class GhError(SettingsError):
 class Gh:
     """The ``gh`` command line tool."""
 
-    def __init__(self, exe: str) -> None:
+    def __init__(self, exe: str, host: str) -> None:
         """Remember where ``gh`` is.
 
         Args:
             exe: Path to the ``gh`` program.
+            host: The repo's host, ``github.com`` or ``<org>.ghe.com``.
         """
         self.exe = exe
+        self.host = host
 
     def run(self, *args: str, stdin: str | None = None) -> str:
         """Run ``gh`` and return what it printed.
@@ -387,7 +396,7 @@ class Gh:
             GhError: When the call fails or the reply is not JSON; ``status`` holds the HTTP
                 status when there is one.
         """
-        args = ["api", "-X", method, path]
+        args = ["api", "--hostname", self.host, "-X", method, path]
         if body is not None:
             args += ["--input", "-"]
         if method != "GET" and not quiet:
@@ -402,10 +411,13 @@ class Gh:
             raise GhError("gh returned a reply that is not JSON") from None
 
 
-def find_gh() -> Gh:
-    """Find ``gh`` and check that it is logged in to github.com.
+def find_gh(host: str) -> Gh:
+    """Find ``gh`` and check that it is logged in to the repo's host.
 
-    Only github.com is asked about, so a logged-out login on another host does not matter.
+    Only that host is asked about, so a logged-out login on another host does not matter.
+
+    Args:
+        host: ``github.com`` or ``<org>.ghe.com``.
 
     Returns:
         A ready ``Gh``.
@@ -419,27 +431,70 @@ def find_gh() -> Gh:
             "gh is not installed. Install the GitHub CLI from https://cli.github.com"
         )
     proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
-        [exe, "auth", "status", "--hostname", "github.com"],
+        [exe, "auth", "status", "--hostname", host],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
-        raise SettingsError("gh is not logged in: run 'gh auth login' first")
-    return Gh(exe)
+        login = "gh auth login" if host == GITHUB_COM else f"gh auth login --hostname {host}"
+        raise SettingsError(f"gh is not logged in to {host}: run '{login}' first")
+    return Gh(exe, host)
 
 
-def resolve_repo(cwd: Path) -> str:
-    """Read ``owner/name`` from the ``origin`` remote of the repo at ``cwd``.
+def github_host(name: str) -> str | None:
+    """Return ``name`` in lower case if it is a host this script can work with.
+
+    Args:
+        name: A host name.
+
+    Returns:
+        ``github.com`` or ``<org>.ghe.com``, or None for any other host.
+    """
+    name = name.lower()
+    return name if _GITHUB_HOST.fullmatch(name) else None
+
+
+def _ssh_hostname(host: str) -> str | None:
+    """Return the host name ssh connects to for ``host``, after ~/.ssh/config applies.
+
+    ``ssh -G`` prints the settings ssh would use for the host, without connecting.
+
+    Args:
+        host: A host name or a ``Host`` alias.
+
+    Returns:
+        The ``hostname`` setting, or None if ssh is missing or fails.
+    """
+    ssh = shutil.which("ssh")
+    if ssh is None:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+            [ssh, "-G", host], capture_output=True, text=True, check=False, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    settings = (line.partition(" ") for line in proc.stdout.splitlines())
+    return next((value.strip() for key, _, value in settings if key == "hostname"), None)
+
+
+def resolve_repo(cwd: Path) -> tuple[str, str]:
+    """Read the repo's host and name from the ``origin`` remote of the repo at ``cwd``.
+
+    An SSH remote whose host is not a GitHub host counts when ssh resolves the host, an
+    alias, to one.
 
     Args:
         cwd: A directory inside the git checkout.
 
     Returns:
-        The repo as ``owner/name``.
+        The host, ``github.com`` or ``<org>.ghe.com``, and the repo as ``owner/name``.
 
     Raises:
-        SettingsError: When there is no origin, or it is not on github.com. The URL is never
+        SettingsError: When there is no origin, or it is on another host. The URL is never
             printed, as it may name private hosts or people.
     """
     git = shutil.which("git") or "git"
@@ -451,10 +506,15 @@ def resolve_repo(cwd: Path) -> str:
     )
     if proc.returncode != 0:
         raise SettingsError("this git repo has no 'origin' remote")
-    found = _GITHUB_REMOTE.match(proc.stdout.strip())
-    if found is None:
-        raise SettingsError("the 'origin' remote is not a github.com repo")
-    return f"{found.group('owner')}/{found.group('name')}"
+    found = _REMOTE.fullmatch(proc.stdout.strip())
+    if found is not None:
+        written = found.group("url_host") or found.group("scp_host")
+        host = github_host(written)
+        if host is None and found.group("scheme") in (None, "ssh"):
+            host = github_host(_ssh_hostname(written) or "")
+        if host is not None:
+            return host, f"{found.group('owner')}/{found.group('name')}"
+    raise SettingsError("the 'origin' remote is not a github.com or ghe.com repo")
 
 
 @dataclass(frozen=True)
@@ -462,6 +522,7 @@ class Repo:
     """The facts about the repo that the settings depend on.
 
     Attributes:
+        host: ``github.com`` or ``<org>.ghe.com``.
         full_name: ``owner/name``.
         owner: The owner's login.
         owner_type: ``User`` or ``Organization``.
@@ -470,12 +531,18 @@ class Repo:
         plan: The owner's plan name in lower case, or None when it could not be read.
     """
 
+    host: str
     full_name: str
     owner: str
     owner_type: str
     private: bool
     plan_has_rulesets: bool
     plan: str | None = None
+
+    @property
+    def gh_name(self) -> str:
+        """The repo as ``gh --repo`` takes it, with its host: ``host/owner/name``."""
+        return f"{self.host}/{self.full_name}"
 
 
 def read_repo(gh: Gh, full_name: str) -> Repo:
@@ -506,7 +573,7 @@ def read_repo(gh: Gh, full_name: str) -> Repo:
     private = bool(data["private"])
     plan = _plan_name(gh, owner, owner_type)
     has_rulesets = (not private) or plan not in (None, "free")
-    return Repo(full_name, owner, owner_type, private, has_rulesets, plan)
+    return Repo(gh.host, full_name, owner, owner_type, private, has_rulesets, plan)
 
 
 def _plan_name(gh: Gh, owner: str, owner_type: str) -> str | None:
@@ -772,7 +839,7 @@ def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
     Returns:
         The manifest.
     """
-    home = f"https://github.com/{repo.full_name}"
+    home = f"https://{repo.host}/{repo.full_name}"
     return {
         "name": name,
         "url": home,
@@ -957,16 +1024,16 @@ def create_app(
     """
     name = app_name(repo.full_name.split("/")[-1], secrets.token_hex(3))
     if repo.owner_type == "Organization":
-        post_url = f"https://github.com/organizations/{repo.owner}/settings/apps/new"
+        post_url = f"https://{repo.host}/organizations/{repo.owner}/settings/apps/new"
     else:
-        post_url = "https://github.com/settings/apps/new"
+        post_url = f"https://{repo.host}/settings/apps/new"
     manifest = app_manifest(repo, "http://127.0.0.1/done", name)
     code = receive_code(visit_page, post_url, manifest, wait)
     # The code goes into an API path that gh calls with the maintainer's admin login.
     if _MANIFEST_CODE.fullmatch(code) is None:
         raise SettingsError("GitHub sent back a code that is not understood; run this again")
     # The code fetches the App's key, so the command is shown without it.
-    echo("gh api -X POST /app-manifests/<code>/conversions")
+    echo(f"gh api --hostname {gh.host} -X POST /app-manifests/<code>/conversions")
     reply = gh.api("POST", f"/app-manifests/{code}/conversions", quiet=True)
     try:
         app = AppInfo(int(reply["id"]), str(reply["slug"]), str(reply["client_id"]))
@@ -974,17 +1041,17 @@ def create_app(
     except (KeyError, TypeError, ValueError):  # fmt: skip
         raise SettingsError("GitHub's reply to the App request was not understood") from None
     del reply
-    key_args = ("secret", "set", KEY_SECRET, "--repo", repo.full_name)
+    key_args = ("secret", "set", KEY_SECRET, "--repo", repo.gh_name)
     _store(gh, key_args, f"the secret {KEY_SECRET}", pem)
     del pem
     for var, value in ((CLIENT_ID_VAR, app.client_id), (APP_ID_VAR, str(app.id))):
         _store(
             gh,
-            ("variable", "set", var, "--repo", repo.full_name, "--body", value),
+            ("variable", "set", var, "--repo", repo.gh_name, "--body", value),
             f"the variable {var}",
         )
     applied(f"registered the GitHub App '{app.slug}'")
-    install_url = f"https://github.com/apps/{app.slug}/installations/new"
+    install_url = f"https://{repo.host}/apps/{app.slug}/installations/new"
     task = f'Open this page, choose {repo.full_name}, and click "Install". Then answer d.'
     while True:
         visit_page(install_url, task)
@@ -1012,13 +1079,14 @@ def _admin_bypass() -> dict[str, Any]:
     return {"actor_type": "RepositoryRole", "actor_id": ADMIN_ROLE_ID, "bypass_mode": "always"}
 
 
-def _branch_ruleset(branch: str, *, up_to_date: bool) -> dict[str, Any]:
+def _branch_ruleset(branch: str, actions_app_id: int, *, up_to_date: bool) -> dict[str, Any]:
     """A ruleset that needs a pull request and a passing CI summary for one branch.
 
     Only GitHub Actions may report the CI summary, so no other app can post a passing check.
 
     Args:
         branch: The branch name.
+        actions_app_id: The id of the GitHub Actions app on the repo's host.
         up_to_date: Whether a pull request must hold the branch's latest commit before it
             merges, so the check ran on the code that lands.
 
@@ -1047,7 +1115,7 @@ def _branch_ruleset(branch: str, *, up_to_date: bool) -> dict[str, Any]:
                 "parameters": {
                     "strict_required_status_checks_policy": up_to_date,
                     "required_status_checks": [
-                        {"context": CHECK_NAME, "integration_id": ACTIONS_APP_ID}
+                        {"context": CHECK_NAME, "integration_id": actions_app_id}
                     ],
                 },
             },
@@ -1076,7 +1144,9 @@ def _tag_ruleset(name: str, rules: list[str], bypass: list[dict[str, Any]]) -> d
     }
 
 
-def desired_rulesets(app_id: int | None) -> list[dict[str, Any]]:
+def desired_rulesets(
+    app_id: int | None, actions_app_id: int = ACTIONS_APP_ID
+) -> list[dict[str, Any]]:
     """The rulesets this script owns.
 
     A pull request to ``main`` must be up to date with it, as releases land there. Tag
@@ -1086,13 +1156,14 @@ def desired_rulesets(app_id: int | None) -> list[dict[str, Any]]:
 
     Args:
         app_id: The release App's id, or None when there is no App yet.
+        actions_app_id: The id of the GitHub Actions app on the repo's host.
 
     Returns:
         The ruleset bodies, in creation order.
     """
     rulesets = [
-        _branch_ruleset("main", up_to_date=True),
-        _branch_ruleset("develop", up_to_date=False),
+        _branch_ruleset("main", actions_app_id, up_to_date=True),
+        _branch_ruleset("develop", actions_app_id, up_to_date=False),
     ]
     if app_id is not None:
         app = {"actor_type": "Integration", "actor_id": app_id, "bypass_mode": "always"}
@@ -1128,6 +1199,20 @@ def _holds(actual: Any, wanted: Any) -> bool:
     return bool(actual == wanted)
 
 
+def _actions_app_id(gh: Gh) -> int:
+    """The id of the GitHub Actions app, which differs from host to host.
+
+    Args:
+        gh: The GitHub client.
+
+    Returns:
+        The known id on github.com, and the id the host reports on ghe.com.
+    """
+    if gh.host == GITHUB_COM:
+        return ACTIONS_APP_ID
+    return int(gh.api("GET", "/apps/github-actions")["id"])
+
+
 def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
     """Create the rulesets that are missing and update the ones that differ.
 
@@ -1154,7 +1239,7 @@ def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
     # The list holds no rules or bypass list; the details of each owned ruleset do.
     existing = {item["name"]: item["id"] for item in _pages(gh, path)}
     lines = []
-    for ruleset in desired_rulesets(app_id):
+    for ruleset in desired_rulesets(app_id, _actions_app_id(gh)):
         name = ruleset["name"]
         if name not in existing:
             step(f"Create ruleset '{name}'?")
@@ -1297,9 +1382,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         warn("Run via 'winpty python ...', or use PowerShell or VS Code's terminal.")
     try:
         section("GitHub settings setup")
-        gh = find_gh()
-        repo = read_repo(gh, resolve_repo(Path.cwd()))
-        info("Repo", repo.full_name)
+        host, name = resolve_repo(Path.cwd())
+        gh = find_gh(host)
+        repo = read_repo(gh, name)
+        info("Repo", repo.full_name if host == GITHUB_COM else repo.gh_name)
         info("Owner", f"{repo.owner} ({repo.owner_type})")
         info("Visibility", "private" if repo.private else "public")
         info("Plan", repo.plan or "not shown")
