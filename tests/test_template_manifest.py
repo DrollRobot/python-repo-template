@@ -313,18 +313,33 @@ def test_real_template_without_a_remote_has_no_repo_links(real_template: Path, c
 
 
 @pytest.mark.unit
-def test_the_host_token_matches_only_the_projects_own_links() -> None:
-    # The token has no owner in it, so a link to someone else's repo would get the
-    # project's host too.
+def test_a_link_to_someone_elses_repo_keeps_its_host() -> None:
     manifest = ts.load_manifest(ROOT)
-    tracked = [t.path for t in ts.tracked_files(ROOT) if not t.gitlink]
-    strays = []
-    for path, rule in ts.classify(manifest, tracked).items():
-        data = (ROOT / path).read_bytes()
-        if rule.kind != "exclude" and not ts.is_binary(data):
-            text = data.decode("utf-8")
-            strays += [path] * len(re.findall(r"\]\(https://github\.com/(?!DrollRobot\b)", text))
-    assert strays == []
+    values = manifest.placeholder_values() | {
+        "github_host": "octo.ghe.com", "github_user": "jane", "repo_owner": "acme", "repo": "w",
+    }  # fmt: skip
+    in_readme = manifest.replacements_in(manifest.replacements(values), "child/README.md")
+    other = "[uv](https://github.com/astral-sh/uv)"
+    own = "[CI](https://github.com/DrollRobot/python-repo-template/actions)"
+    assert ts.substitute(other, in_readme) == other
+    assert ts.substitute(own, in_readme) == "[CI](https://octo.ghe.com/acme/w/actions)"
+    # validate reports such a link, so its author decides what it means.
+    errors, _warnings = ts._validate_limited_tokens(
+        manifest, {"child/README.md": f"{own}\n{other}\n"}
+    )
+    assert [e.split(": ")[0] for e in errors] == ["child/README.md:2"]
+
+
+@pytest.mark.unit
+def test_the_host_tokens_own_file_links_only_to_the_github_user() -> None:
+    # validate does not check a limited token inside its own files.
+    manifest = ts.load_manifest(ROOT)
+    literal = "](https://github.com/"
+    globs = manifest.tokens[literal].files
+    assert globs
+    for path in globs:
+        text = (ROOT / path).read_text("utf-8")
+        assert text.count(literal) == text.count(f"{literal}DrollRobot"), path
 
 
 @pytest.mark.integration

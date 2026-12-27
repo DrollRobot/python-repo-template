@@ -37,7 +37,8 @@ add them:
 3. Run `update`.
 4. Copy the links you want into the merge files and seed files by hand, from a project made
    with a remote URL. They are in `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
-   `mkdocs.yml`, `docs/` and `.github/dependabot.yml`.
+   `mkdocs.yml`, `docs/` and `.github/dependabot.yml`. With `security_autorelease` on,
+   `CHANGELOG.md` must have its `[Unreleased]:` link line, because each release updates it.
 
 ## Features
 

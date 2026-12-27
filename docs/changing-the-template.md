@@ -69,6 +69,11 @@ the repository's host, owner and name:
   `<template-only feature="github_pages" github_host="github.com">` block.
 - `cd` into a clone: `cd python-repo-template`.
 
+A link to someone else's repo stays as written. When it is a Markdown link to
+github.com, `validate` reports it. Add its text, such as
+`](https://github.com/astral-sh/uv`, to the `exempt` list of the
+`](https://github.com/` token.
+
 Anywhere else, `DrollRobot` is the project's GitHub user and
 `python_repo_template` is the package name. A project with no GitHub repo may have
 no GitHub user, so put that in a `github_host="!none"` block too.

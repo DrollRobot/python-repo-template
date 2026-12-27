@@ -72,9 +72,17 @@ next_steps = [
 # rather than the github_user; the name may be spelled unlike the package. Each
 # literal holds the whole link part, since the bare name is also the project's
 # kebab spelling.
-[tokens."](https://github.com/"]  # a Markdown link to the github_user's profile
+# A Markdown link to the github_user's profile. It names no owner, so it is
+# replaced only in the file that has that link. Elsewhere it would also match a
+# link to someone else's repo: validate reports those, to add to exempt.
+[tokens."](https://github.com/"]
 key = "github_host"
 format = "](https://{}/"
+files = ["SECURITY.md"]
+
+[tokens."](https://github.com/DrollRobot/python-repo-template"]
+key = "repo_owner"
+format = "](https://{github_host}/{}/{repo}"
 
 [tokens."github.com/DrollRobot/python-repo-template"]
 key = "repo_owner"
