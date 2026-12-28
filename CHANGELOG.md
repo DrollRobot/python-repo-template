@@ -27,12 +27,16 @@ changes (see the [README](README.md)).
 - `new --set repo=` or `--set repo_owner=` also needs `--remote-url` or
   `--set github_host=`.
 - `scripts/github_settings.py` works when `origin` uses an SSH host alias.
-- Every project gets Dependabot security pull requests, against `main`.
+- Every project gets Dependabot security pull requests, against `main`. If the
+  project has private dependencies, uncomment `registries` in the new `uv` entry
+  of `dependabot.yml`.
 - The rulesets named `security-automerge: ...` are renamed to `template: ...`.
 - Private dependencies can be in several accounts: each library has its own App,
   key and workflow steps. On a sync conflict, a project whose libraries are all in
   one account can keep its own steps, except in `image.yml`, where it takes the
   template's side and fills in the new steps.
+- The `Dockerfile` takes the build secret `gitconfig`, a git config file, in
+  place of `gh_token`. Change your own `docker build --secret` commands.
 
 ## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
 

@@ -26,7 +26,8 @@ It also runs on its own:
 
 If it fails or is stopped there, the sync or the release carries on.
 
-A project with no `origin` remote is skipped. A clone with no project config gets only the
+A project with no `origin` remote is skipped. So is one whose `origin` is not on GitHub, when its
+project config has `github_host = "none"`. A clone with no project config gets only the
 settings that every project gets.
 
 ## The settings

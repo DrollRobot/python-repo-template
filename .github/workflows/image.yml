@@ -42,7 +42,8 @@ jobs:
 
       # One pair of steps for each private library. `add-library` in
       # scripts/github_settings.py prints the values. For each further library,
-      # copy both steps and give the copy its own id.
+      # copy both steps and give the copy its own id. Spell LIBRARY as the
+      # dependency's address in pyproject.toml, capitals included.
       - name: Get a token for private library 1
         id: library-1
         if: ${{ vars.LIB_OWNER_LIBRARY_CLIENT_ID != '' }} #FIXME private library

@@ -71,7 +71,9 @@ git grep -n "FIXME private library"
 
 - **Workflows:** each has one pair of steps for a library. Fill in the values `add-library`
   printed. For each further library, copy the pair and give the copy its own `id`, such as
-  `library-2`. Use the new id in the second step too.
+  `library-2`. Use the new id in the second step too. Spell `LIBRARY` as the dependency's address in
+  `pyproject.toml`, capitals included. git treats two spellings as two addresses, and then does not
+  use the token.
 - **`.github/dependabot.yml`:** uncomment the `registries` block and both `registries: "*"` lines.
   Fill in the values `add-library` printed. Add one registry for each further account that owns a
   library.

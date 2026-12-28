@@ -44,11 +44,12 @@ the project depends on through git:
       token (PAT) that Dependabot needs, and prints what to fill in in the workflows. The PAT is
       not shown, and goes straight into a repo secret.
 
-It exits 0 when done. The settings run also exits 0 when the repo has no ``origin`` remote. It
-exits 1 with an ERROR line on stderr when it cannot finish: ``gh`` missing or logged out, the repo
-not on GitHub yet, a login without admin rights, a prompt answered 'n', or the GitHub App missing
-with no terminal to register it in. It warns, and still exits 0, when the App is registered but no
-longer installed on the repo.
+It exits 0 when done. The settings run also exits 0 when the repo has no ``origin`` remote, or
+when that is on another host and the project config has ``github_host = "none"``. It exits 1 with
+an ERROR line on stderr when it cannot finish: ``gh`` missing or logged out, the repo not on GitHub
+yet, a login without admin rights, a prompt answered 'n', or the GitHub App missing with no
+terminal to register it in. It warns, and still exits 0, when the App is registered but no longer
+installed on the repo.
 
 Standard library only.
 """
@@ -282,6 +283,10 @@ class SettingsError(Exception):
 
 class NoOrigin(SettingsError):
     """The git repo has no ``origin`` remote, so there is no GitHub repo to set up."""
+
+
+class OtherHost(SettingsError):
+    """The ``origin`` remote is not on a GitHub host."""
 
 
 class Aborted(Exception):
@@ -542,7 +547,7 @@ def resolve_repo(cwd: Path) -> tuple[str, str]:
 
     Raises:
         NoOrigin: When there is no origin.
-        SettingsError: When the origin is on another host. The URL is never printed, as it may
+        OtherHost: When the origin is on another host. The URL is never printed, as it may
             name private hosts or people.
     """
     git = shutil.which("git") or "git"
@@ -562,7 +567,7 @@ def resolve_repo(cwd: Path) -> tuple[str, str]:
             host = github_host(_ssh_hostname(written) or "")
         if host is not None:
             return host, f"{found.group('owner')}/{found.group('name')}"
-    raise SettingsError("the 'origin' remote is not a github.com or ghe.com repo")
+    raise OtherHost("the 'origin' remote is not a github.com or ghe.com repo")
 
 
 def checkout_root(cwd: Path) -> Path:
@@ -589,6 +594,33 @@ def checkout_root(cwd: Path) -> Path:
     return Path(proc.stdout.strip())
 
 
+def _read_config(root: Path, table: str) -> dict[str, Any] | None:
+    """Read one table of the project config.
+
+    Args:
+        root: The checkout's top folder.
+        table: The table's name.
+
+    Returns:
+        The table, empty when the config has none, or None when this checkout has no config.
+
+    Raises:
+        SettingsError: When the config cannot be read or is not valid.
+    """
+    for name in PROJECT_CONFIG_PATHS:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            found = tomllib.loads(path.read_text("utf-8")).get(table, {})
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
+            raise SettingsError(f"cannot read {name}: {err}") from err
+        if not isinstance(found, dict):
+            raise SettingsError(f"cannot read {name}: [{table}] is not a table")
+        return found
+    return None
+
+
 def read_features(root: Path) -> frozenset[str] | None:
     """Read which template features the project has on.
 
@@ -605,17 +637,13 @@ def read_features(root: Path) -> frozenset[str] | None:
     Raises:
         SettingsError: When the config cannot be read or is not valid.
     """
-    for name in PROJECT_CONFIG_PATHS:
-        path = root / name
-        if not path.is_file():
-            continue
-        try:
-            features = tomllib.loads(path.read_text("utf-8")).get("features", {})
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
-            raise SettingsError(f"cannot read {name}: {err}") from err
-        if not isinstance(features, dict):
-            raise SettingsError(f"cannot read {name}: [features] is not a table")
-        on = {feature for feature, value in features.items() if value is True}
+    features = _read_config(root, "features")
+    if features is not None:
+        for feature, value in features.items():
+            # Reading it as off could take the release App's exemption away.
+            if not isinstance(value, bool):
+                raise SettingsError(f".template.toml: the feature {feature} must be true or false")
+        on = {feature for feature, value in features.items() if value}
         if "mkdocs" not in on:
             on.discard("github_pages")
         return frozenset(on)
@@ -1578,13 +1606,19 @@ def share_library(gh: Gh, repo: Repo, *, visit_page: Callable[[str, str], None] 
     client_id = _variable(gh, repo, LIBRARY_CLIENT_ID_VAR)
     slug = _variable(gh, repo, LIBRARY_SLUG_VAR)
     if client_id and slug:
-        success(f"  The App '{slug}' reads this library.")
+        success(f"  This library has the App '{slug}'.")
         app = AppInfo(0, slug, client_id)
         try:
             installed = find_app(gh, repo, client_id, LIBRARY_APP_ID_VAR) is not None
         except GhError:
             # The list needs token scopes that gh's login may lack.
             installed = True
+        if not installed:
+            warn(
+                f"the App is not installed on {repo.full_name}. If it was deleted, its install "
+                f"page does not work: press Ctrl+C, delete the {LIBRARY_CLIENT_ID_VAR} variable "
+                "from the repo, and run this again to register a new App"
+            )
     else:
         step(
             f"Register a GitHub App that can only read {repo.full_name}? It needs two pages in "
@@ -1697,6 +1731,8 @@ def _ensure_pat(
     if value:
         _store(gh, args, f"the secret {name}", value, hint=f"To try again: {command}")
         applied(f"stored the PAT as the Dependabot secret {name}")
+        print("  To replace the PAT when it expires, run this and paste the new one:")
+        print(f"  {command}")
         return
     warn(
         "no PAT stored. Dependabot cannot update the project's Python dependencies until there "
@@ -1727,6 +1763,9 @@ def _print_steps(library: Library) -> None:
         f"LIBRARY: {library.address}",
     ):
         print(f"      {line}")
+    print()
+    print("  Spell LIBRARY as the dependency's address in pyproject.toml, capitals included.")
+    print("  git treats two spellings as two addresses, and then does not use the token.")
     print()
     print("  In .github/dependabot.yml, one registry for each account that owns a library:")
     print()
@@ -2253,7 +2292,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         library = parse_library(args.library) if args.command == "add-library" else None
         section("GitHub settings setup")
         root = checkout_root(Path.cwd())
-        host, name = resolve_repo(root)
+        try:
+            host, name = resolve_repo(root)
+        except OtherHost:
+            values = _read_config(root, "values") or {}
+            if args.command or values.get("github_host") != "none":
+                raise
+            info("Skipped", "the project has no GitHub repo: its github_host is none")
+            return 0
         features = read_features(root)
         gh = find_gh(host)
         repo = read_repo(gh, name)

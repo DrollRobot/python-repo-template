@@ -762,7 +762,10 @@ def test_library_steps_match_in_every_workflow(name: str) -> None:
         "TOKEN": "${{ steps.library-1.outputs.token }}",
         "LIBRARY": "github.com/library-owner/library",
     }
-    assert "GH_APP_" not in (WORKFLOWS / name).read_text("utf-8")
+    text = (WORKFLOWS / name).read_text("utf-8")
+    assert "GH_APP_" not in text
+    # git compares addresses with capitals, so LIBRARY must be spelled as the dependency is.
+    assert "capitals included" in text
 
 
 @pytest.mark.integration

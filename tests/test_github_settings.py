@@ -486,7 +486,9 @@ def test_no_project_config_is_none(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("text", ["[features\n", "features = 3\n"])
+@pytest.mark.parametrize(
+    "text", ["[features\n", "features = 3\n", '[features]\nsecurity_automerge = "true"\n']
+)
 def test_a_broken_project_config_is_an_error(tmp_path: Path, text: str) -> None:
     (tmp_path / ".template.toml").write_text(text)
     with pytest.raises(gs.SettingsError, match=r"\.template\.toml"):
@@ -603,6 +605,32 @@ def test_main_skips_a_repo_with_no_origin(
     monkeypatch.setattr(gs, "find_gh", lambda host: pytest.fail("looked for gh"))
     assert gs.main([]) == 0
     assert "Skipped" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("config", "argv", "code"),
+    [
+        # A project that says it has no GitHub repo is skipped, as one with no origin is.
+        ('[values]\ngithub_host = "none"\n', [], 0),
+        ('[values]\ngithub_host = "none"\n', ["share-library"], 1),
+        ('[values]\ngithub_host = "github.com"\n', [], 1),
+        (None, [], 1),
+    ],
+)
+def test_main_with_an_origin_on_another_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: str | None,
+    argv: list[str],
+    code: int,
+) -> None:
+    root = make_repo(tmp_path / "r", "https://gitlab.com/o/r.git")
+    if config is not None:
+        (root / ".template.toml").write_text(config)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(gs, "find_gh", lambda host: pytest.fail("looked for gh"))
+    assert gs.main(argv) == code
 
 
 @pytest.mark.unit
@@ -1886,7 +1914,7 @@ def test_share_library_with_an_app_only_makes_a_key(
 
 @pytest.mark.unit
 def test_share_library_installs_an_app_that_was_left_uninstalled(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # An earlier run stopped after it registered the App.
     terminal(monkeypatch)
@@ -1899,6 +1927,8 @@ def test_share_library_installs_an_app_that_was_left_uninstalled(
 
     gs.share_library(gh, a_repo(private=True), visit_page=visit_page)
     assert opened[0] == "https://github.com/apps/my-app/installations/new"
+    # The App may be gone. Then the install page never works, so say how to start over.
+    assert "delete the LIBRARY_APP_CLIENT_ID variable" in capsys.readouterr().err
 
 
 @pytest.mark.unit
@@ -1980,6 +2010,9 @@ def test_add_library_stores_the_key_and_ids(
     shown = capsys.readouterr()
     for secret in ("PATVALUE", KEY.splitlines()[1]):
         assert secret not in shown.out + shown.err
+    replace = "gh secret set DEPENDABOT_PAT_OCTO --app dependabot --repo github.com/o/r"
+    after_storing = shown.out.split("stored the PAT", 1)[1]
+    assert replace in after_storing
 
 
 @pytest.mark.unit
@@ -2094,6 +2127,20 @@ def test_add_library_again_replaces_what_is_stored(
 
 
 @pytest.mark.unit
+def test_add_library_with_a_bad_key_file_stores_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    terminal(monkeypatch)
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(pem(b"x", "PUBLIC KEY"))
+    gh = FakeGh()
+    library = gs.parse_library("octo/lib")
+    with pytest.raises(gs.SettingsError, match=r"key\.pem"):
+        gs.add_library(gh, a_repo(), library, "Iv9", key_file, DEPS_ON)
+    assert gh.events == []
+
+
+@pytest.mark.unit
 def test_add_library_needs_the_feature(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     gh = FakeGh()
     with pytest.raises(gs.SettingsError, match="private_repo_deps"):
@@ -2135,6 +2182,7 @@ def test_add_library_prints_what_to_fill_in(
     gh = FakeGh()
     _add(monkeypatch, tmp_path, gh, library=f"{GHE}/team/my-lib")
     lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+    assert any("capitals" in line for line in lines)
     for line in (
         "github-api-url: https://api.octo.ghe.com",
         "client-id: ${{ vars.LIB_OCTO_TEAM_MY_LIB_CLIENT_ID }}",
