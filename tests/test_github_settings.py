@@ -167,6 +167,11 @@ def by_name(rulesets: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {ruleset["name"]: ruleset for ruleset in rulesets}
 
 
+def all_rulesets(app_id: int | None = 7) -> list[dict[str, Any]]:
+    """Every ruleset the script owns, with a release App by default."""
+    return [*gs.shared_rulesets(), gs.tag_create_ruleset(app_id)]
+
+
 def required_contexts(ruleset: dict[str, Any]) -> list[str]:
     """The status check names a ruleset requires."""
     for rule in ruleset["rules"]:
@@ -507,20 +512,23 @@ def test_ensure_merge_methods_changes_nothing_when_allowed() -> None:
 
 
 @pytest.mark.unit
-def test_desired_rulesets_without_app_skips_tag_creation() -> None:
-    names = [r["name"] for r in gs.desired_rulesets(None)]
-    assert names == [
-        "security-automerge: main",
-        "security-automerge: develop",
-        "security-automerge: tag protect",
+def test_shared_rulesets_are_the_ones_that_need_no_app() -> None:
+    names = [r["name"] for r in gs.shared_rulesets()]
+    assert names == ["template: main", "template: develop", "template: tag protect"]
+
+
+@pytest.mark.unit
+def test_tag_create_without_an_app_exempts_only_admins() -> None:
+    assert gs.tag_create_ruleset(None)["bypass_actors"] == [
+        {"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}
     ]
 
 
 @pytest.mark.unit
 def test_desired_rulesets_branch_rules() -> None:
-    rulesets = by_name(gs.desired_rulesets(7))
+    rulesets = by_name(all_rulesets())
     for branch in ("main", "develop"):
-        ruleset = rulesets[f"security-automerge: {branch}"]
+        ruleset = rulesets[f"template: {branch}"]
         assert ruleset["target"] == "branch"
         assert ruleset["enforcement"] == "active"
         assert ruleset["conditions"]["ref_name"]["include"] == [f"refs/heads/{branch}"]
@@ -543,8 +551,8 @@ def test_desired_rulesets_branch_rules() -> None:
 
 @pytest.mark.unit
 def test_desired_rulesets_tags() -> None:
-    rulesets = by_name(gs.desired_rulesets(7))
-    create = rulesets["security-automerge: tag create"]
+    rulesets = by_name(all_rulesets())
+    create = rulesets["template: tag create"]
     assert create["target"] == "tag"
     assert create["conditions"]["ref_name"]["include"] == ["refs/tags/v*"]
     assert {(a["actor_type"], a["actor_id"]) for a in create["bypass_actors"]} == {
@@ -552,7 +560,7 @@ def test_desired_rulesets_tags() -> None:
         ("Integration", 7),
     }
     assert {r["type"] for r in create["rules"]} == {"creation"}
-    protect = rulesets["security-automerge: tag protect"]
+    protect = rulesets["template: tag protect"]
     assert protect["conditions"]["ref_name"]["include"] == ["refs/tags/v*"]
     assert {r["type"] for r in protect["rules"]} == {"update", "deletion"}
     assert protect["bypass_actors"] == []
@@ -575,17 +583,13 @@ def serve_rulesets(
 
 @pytest.mark.unit
 def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
-    main = by_name(gs.desired_rulesets(7))["security-automerge: main"]
+    main = by_name(all_rulesets())["template: main"]
     other = {"name": "someone else's", "bypass_actors": []}
     existing, details = serve_rulesets([main, other])
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    lines = gs.ensure_rulesets(gh, a_repo(), 7)
+    lines = gs.ensure_rulesets(gh, a_repo(), "Rulesets", all_rulesets())
     posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
-    assert posted == [
-        "security-automerge: develop",
-        "security-automerge: tag create",
-        "security-automerge: tag protect",
-    ]
+    assert posted == ["template: develop", "template: tag protect", "template: tag create"]
     assert len(lines) == 3
     assert not [call for call in gh.calls if call[0] in ("PUT", "DELETE", "PATCH")]
 
@@ -594,39 +598,95 @@ def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
 def test_ensure_rulesets_changes_nothing_when_all_exist() -> None:
     # GitHub fills in fields and defaults of its own; those are no reason to update.
     existing, details = serve_rulesets(
-        gs.desired_rulesets(7), source="o/r", current_user_can_bypass="always"
+        all_rulesets(), source="o/r", current_user_can_bypass="always"
     )
     pull = details[("GET", "/repos/o/r/rulesets/1")]["rules"][0]["parameters"]
     pull["allowed_merge_methods"] = ["merge", "squash", "rebase"]
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    assert gs.ensure_rulesets(gh, a_repo(), 7) == []
+    assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", all_rulesets()) == []
     assert not [call for call in gh.calls if call[0] != "GET"]
 
 
 @pytest.mark.unit
 def test_ensure_rulesets_updates_an_owned_ruleset_that_differs() -> None:
-    wanted = gs.desired_rulesets(7)
+    wanted = all_rulesets()
     old = [json.loads(json.dumps(ruleset)) for ruleset in wanted]
     # An older App in the tag create bypass list, and main from before it was strict.
-    old[2]["bypass_actors"][1]["actor_id"] = 3
+    old[3]["bypass_actors"][1]["actor_id"] = 3
     old[0]["rules"][1]["parameters"]["strict_required_status_checks_policy"] = False
     existing, details = serve_rulesets(old)
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    lines = gs.ensure_rulesets(gh, a_repo(), 7)
+    lines = gs.ensure_rulesets(gh, a_repo(), "Rulesets", wanted)
     puts = [(path, body) for method, path, body in gh.calls if method == "PUT"]
-    assert puts == [("/repos/o/r/rulesets/1", wanted[0]), ("/repos/o/r/rulesets/3", wanted[2])]
+    assert puts == [("/repos/o/r/rulesets/1", wanted[0]), ("/repos/o/r/rulesets/4", wanted[3])]
     assert lines == [
-        "updated ruleset 'security-automerge: main'",
-        "updated ruleset 'security-automerge: tag create'",
+        "updated ruleset 'template: main'",
+        "updated ruleset 'template: tag create'",
     ]
     assert not [call for call in gh.calls if call[0] == "POST"]
 
 
 @pytest.mark.unit
-def test_ensure_rulesets_never_reads_or_changes_other_rulesets() -> None:
-    existing, details = serve_rulesets([*gs.desired_rulesets(7), {"name": "someone else's"}])
+def test_an_old_ruleset_is_renamed_in_place() -> None:
+    main = gs.shared_rulesets()[0]
+    existing, details = serve_rulesets([{**main, "name": "security-automerge: main"}])
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    assert gs.ensure_rulesets(gh, a_repo(), 7) == []
+    lines = gs.ensure_rulesets(gh, a_repo(), "Rulesets", [main])
+    assert gh.body_of("PUT", "/repos/o/r/rulesets/1") == main
+    assert gh.count("POST", "/repos/o/r/rulesets") == 0
+    assert lines == ["renamed ruleset 'security-automerge: main' to 'template: main'"]
+
+
+@pytest.mark.unit
+def test_both_ruleset_names_updates_the_new_one_and_warns(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    main = gs.shared_rulesets()[0]
+    existing, details = serve_rulesets([{**main, "name": "security-automerge: main"}, main])
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
+    assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", [main]) == []
+    assert "'security-automerge: main'" in capsys.readouterr().err
+    assert [method for method, _, _ in gh.calls if method != "GET"] == []
+
+
+VARIABLES = "/repos/o/r/actions/variables/"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("features", "stored", "app_id", "manage", "warns"),
+    [
+        # The feature is off: only admins are exempt, even if an App is left over.
+        (frozenset(), {"RELEASE_APP_ID": "7"}, None, True, False),
+        (frozenset({"security_automerge"}), {"RELEASE_APP_ID": "7"}, 7, True, False),
+        (frozenset({"security_automerge"}), {}, None, False, True),
+        # No project config in this checkout: never take an App's exemption away.
+        (None, {"RELEASE_APP_ID": "7"}, None, False, False),
+        (None, {"RELEASE_APP_CLIENT_ID": "Iv1"}, None, False, False),
+        (None, {}, None, True, False),
+    ],
+)
+def test_tag_create_plan(
+    features: frozenset[str] | None,
+    stored: dict[str, str],
+    app_id: int | None,
+    manage: bool,
+    warns: bool,
+) -> None:
+    names = ("RELEASE_APP_ID", "RELEASE_APP_CLIENT_ID")
+    gh = FakeGh(
+        {("GET", VARIABLES + name): {"value": value} for name, value in stored.items()},
+        {("GET", VARIABLES + name): 404 for name in names if name not in stored},
+    )
+    plan = gs.tag_create_plan(gh, a_repo(), features)
+    assert (plan.app_id, plan.manage, plan.warning is not None) == (app_id, manage, warns)
+
+
+@pytest.mark.unit
+def test_ensure_rulesets_never_reads_or_changes_other_rulesets() -> None:
+    existing, details = serve_rulesets([*all_rulesets(), {"name": "someone else's"}])
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
+    assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", all_rulesets()) == []
     assert gh.count("GET", f"/repos/o/r/rulesets/{len(existing)}") == 0
 
 
@@ -636,7 +696,7 @@ def test_ensure_rulesets_skips_without_rulesets_and_says_so(
 ) -> None:
     gh = FakeGh()
     repo = a_repo(private=True, plan_has_rulesets=False, plan="free")
-    assert gs.ensure_rulesets(gh, repo, None) == []
+    assert gs.ensure_rulesets(gh, repo, "Rulesets", gs.shared_rulesets()) == []
     assert "private repos on GitHub Free have no rulesets" in capsys.readouterr().out
     assert gh.calls == []
 
@@ -678,7 +738,7 @@ def test_main_says_when_nothing_changed(
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
-    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: [])
+    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, title, wanted: [])
     assert gs.main([]) == 0
     assert "GitHub settings already match" in capsys.readouterr().out
 
@@ -718,7 +778,7 @@ def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free(
     gh = FakeGh({("GET", "/repos/o/r"): body}, {("GET", "/users/o"): 404})
     repo = gs.read_repo(gh, "o/r")
     assert repo.plan_has_rulesets is False
-    assert gs.ensure_rulesets(FakeGh(), repo, None) == []
+    assert gs.ensure_rulesets(FakeGh(), repo, "Rulesets", gs.shared_rulesets()) == []
     out = capsys.readouterr().out
     assert "plan not confirmed" in out
     assert "Free" not in out
@@ -726,22 +786,22 @@ def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free(
 
 @pytest.mark.unit
 def test_ensure_rulesets_reads_every_page_of_existing_rulesets() -> None:
-    wanted = by_name(gs.desired_rulesets(None))
+    wanted = by_name(gs.shared_rulesets())
     first = [{"id": 1000 + i, "name": f"other {i}"} for i in range(99)]
-    first.append({"id": 1, "name": "security-automerge: main"})
+    first.append({"id": 1, "name": "template: main"})
     gh = FakeGh(
         {
             ("GET", RULESETS_URL): first,
             ("GET", "/repos/o/r/rulesets?per_page=100&page=2"): [
-                {"id": 2, "name": "security-automerge: develop"}
+                {"id": 2, "name": "template: develop"}
             ],
-            ("GET", "/repos/o/r/rulesets/1"): wanted["security-automerge: main"],
-            ("GET", "/repos/o/r/rulesets/2"): wanted["security-automerge: develop"],
+            ("GET", "/repos/o/r/rulesets/1"): wanted["template: main"],
+            ("GET", "/repos/o/r/rulesets/2"): wanted["template: develop"],
         }
     )
-    gs.ensure_rulesets(gh, a_repo(), None)
+    gs.ensure_rulesets(gh, a_repo(), "Rulesets", gs.shared_rulesets())
     posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
-    assert posted == ["security-automerge: tag protect"]
+    assert posted == ["template: tag protect"]
 
 
 @pytest.mark.unit
@@ -1124,11 +1184,9 @@ def test_create_app_uses_the_repos_host(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.unit
 def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
     # The Actions app has another id on each host. Only its checks may count.
-    listed = {("GET", RULESETS_URL): [], ("GET", "/apps/github-actions"): {"id": 42}}
-    gh = FakeGh(listed, host=GHE)
-    gs.ensure_rulesets(gh, a_repo(host=GHE), None)
-    body = next(body for method, _, body in gh.calls if method == "POST")
-    checks = next(r for r in body["rules"] if r["type"] == "required_status_checks")
+    gh = FakeGh({("GET", "/apps/github-actions"): {"id": 42}}, host=GHE)
+    main = gs.shared_rulesets(gs.actions_app_id(gh))[0]
+    checks = next(r for r in main["rules"] if r["type"] == "required_status_checks")
     assert checks["parameters"]["required_status_checks"] == [
         {"context": "CI summary", "integration_id": 42}
     ]
@@ -1137,10 +1195,9 @@ def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("reply", [None, {}, {"id": None}, {"id": "x"}, []])
 def test_an_actions_app_reply_without_an_id_is_a_settings_error(reply: object) -> None:
-    gh = FakeGh({("GET", RULESETS_URL): [], ("GET", "/apps/github-actions"): reply}, host=GHE)
+    gh = FakeGh({("GET", "/apps/github-actions"): reply}, host=GHE)
     with pytest.raises(gs.SettingsError, match=r"octo\.ghe\.com.*GitHub Actions app"):
-        gs.ensure_rulesets(gh, a_repo(host=GHE), None)
-    assert [method for method, _, _ in gh.calls if method != "GET"] == []
+        gs.actions_app_id(gh)
 
 
 @pytest.mark.unit
@@ -1244,7 +1301,9 @@ def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) 
     monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: missing)
     monkeypatch.setattr(
-        gs, "ensure_rulesets", lambda gh, repo, app_id: [gs.applied("created ruleset x")]
+        gs,
+        "ensure_rulesets",
+        lambda gh, repo, title, wanted: [gs.applied("created ruleset x")],
     )
     monkeypatch.setattr(gs, "create_app", lambda gh, repo: created.append(repo))
     monkeypatch.setattr(gs.sys, "stdin", type("Stdin", (), {"isatty": lambda self: tty})())
@@ -1285,8 +1344,8 @@ def test_main_no_at_the_app_stops_and_lists_what_was_done(
     assert created == []
     assert "Aborted by user." in shown.err
     assert "NOT undone:\n  - turned on alerts\n" in shown.out
-    # Nothing after the stop runs.
-    assert "created ruleset x" not in shown.out
+    # Nothing after the stop runs: only the first group of rulesets was made.
+    assert shown.out.count("  - created ruleset x") == 1
 
 
 @pytest.mark.unit
@@ -1342,13 +1401,14 @@ def test_main_gives_the_rulesets_the_app_id_from_the_variable(
     _main_setup(monkeypatch, False, [])
     monkeypatch.setattr(gs, "find_gh", lambda host: gh)
 
-    def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
-        seen.append(app_id)
+    def fake_rulesets(g: Any, repo: Any, title: str, wanted: Any) -> list[str]:
+        seen.append((title, wanted))
         return []
 
     monkeypatch.setattr(gs, "ensure_rulesets", fake_rulesets)
     assert gs.main([]) == 0
-    assert seen == [7]
+    assert [title for title, _ in seen] == ["Rulesets", "Release tags"]
+    assert seen[1][1] == [gs.tag_create_ruleset(7)]
     assert not [call for call in gh.calls if "installations" in call[1]]
 
 
@@ -1367,16 +1427,17 @@ def test_main_warns_and_exits_0_when_the_installations_list_is_refused(
     _main_setup(monkeypatch, False, [])
     monkeypatch.setattr(gs, "find_gh", lambda host: gh)
 
-    def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
-        seen.append(app_id)
+    def fake_rulesets(g: Any, repo: Any, title: str, wanted: Any) -> list[str]:
+        seen.append((title, wanted))
         return []
 
     monkeypatch.setattr(gs, "ensure_rulesets", fake_rulesets)
     assert gs.main([]) == 0
     shown = capsys.readouterr()
-    assert seen == [None]
+    # Without the App's id the tag create ruleset is left alone.
+    assert [title for title, _ in seen] == ["Rulesets"]
     assert "turned on alerts" in shown.out
-    assert "App id unknown, 'tag create' ruleset skipped" in shown.err
+    assert "App id unknown, 'tag create' ruleset left alone" in shown.err
 
 
 CLIENT_ID = ("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID")

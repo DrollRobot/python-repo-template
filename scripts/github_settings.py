@@ -63,7 +63,9 @@ GITHUB_COM = "github.com"
 ACTIONS_APP_ID = 15368
 # GitHub's built-in "Admin" repository role. The id is community-documented, not official.
 ADMIN_ROLE_ID = 5
-RULESET_PREFIX = "security-automerge"
+RULESET_PREFIX = "template"
+# The prefix before every project got the script. A ruleset that still has it is renamed.
+OLD_RULESET_PREFIX = "security-automerge"
 PAGE_SIZE = 100
 
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
@@ -1144,32 +1146,39 @@ def _tag_ruleset(name: str, rules: list[str], bypass: list[dict[str, Any]]) -> d
     }
 
 
-def desired_rulesets(
-    app_id: int | None, actions_app_id: int = ACTIONS_APP_ID
-) -> list[dict[str, Any]]:
-    """The rulesets this script owns.
+def shared_rulesets(actions_app_id: int = ACTIONS_APP_ID) -> list[dict[str, Any]]:
+    """The rulesets every project gets that do not depend on the release App.
 
     A pull request to ``main`` must be up to date with it, as releases land there. Tag
-    creation is limited to admins and the App, so it is left out until the App exists. Tag
-    update and delete are a separate ruleset with no bypass, because an account exempt from a
-    ruleset is exempt from every rule in it.
+    update and delete have no bypass. They are apart from tag creation, because an account
+    exempt from a ruleset is exempt from every rule in it.
 
     Args:
-        app_id: The release App's id, or None when there is no App yet.
         actions_app_id: The id of the GitHub Actions app on the repo's host.
 
     Returns:
         The ruleset bodies, in creation order.
     """
-    rulesets = [
+    return [
         _branch_ruleset("main", actions_app_id, up_to_date=True),
         _branch_ruleset("develop", actions_app_id, up_to_date=False),
+        _tag_ruleset("tag protect", ["update", "deletion"], []),
     ]
+
+
+def tag_create_ruleset(app_id: int | None) -> dict[str, Any]:
+    """The ruleset that limits who creates release tags.
+
+    Args:
+        app_id: The release App's id, or None to exempt only admins.
+
+    Returns:
+        The ruleset body.
+    """
+    bypass = [_admin_bypass()]
     if app_id is not None:
-        app = {"actor_type": "Integration", "actor_id": app_id, "bypass_mode": "always"}
-        rulesets.append(_tag_ruleset("tag create", ["creation"], [_admin_bypass(), app]))
-    rulesets.append(_tag_ruleset("tag protect", ["update", "deletion"], []))
-    return rulesets
+        bypass.append({"actor_type": "Integration", "actor_id": app_id, "bypass_mode": "always"})
+    return _tag_ruleset("tag create", ["creation"], bypass)
 
 
 def _holds(actual: Any, wanted: Any) -> bool:
@@ -1199,7 +1208,7 @@ def _holds(actual: Any, wanted: Any) -> bool:
     return bool(actual == wanted)
 
 
-def _actions_app_id(gh: Gh) -> int:
+def actions_app_id(gh: Gh) -> int:
     """The id of the GitHub Actions app, which differs from host to host.
 
     Args:
@@ -1221,22 +1230,23 @@ def _actions_app_id(gh: Gh) -> int:
         ) from None
 
 
-def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
-    """Create the rulesets that are missing and update the ones that differ.
+def ensure_rulesets(gh: Gh, repo: Repo, title: str, wanted: Sequence[dict[str, Any]]) -> list[str]:
+    """Create the wanted rulesets that are missing and update the ones that differ.
 
-    Only the rulesets this script owns, found by name, are read or changed. An owned ruleset
-    is updated when it lacks a setting this script makes, such as a new App in its bypass
-    list. Every other ruleset is left alone.
+    Only the wanted rulesets, found by name, are read or changed. One that still has the old
+    name prefix is renamed in place, so the repo never holds both. Every other ruleset is left
+    alone.
 
     Args:
         gh: The GitHub client.
         repo: The repo.
-        app_id: The release App's id, or None when there is no App yet.
+        title: The section's title.
+        wanted: The ruleset bodies.
 
     Returns:
         One line for each change made.
     """
-    section("Rulesets")
+    section(title)
     if not repo.plan_has_rulesets:
         if repo.plan == "free":
             info("Skipped", "private repos on GitHub Free have no rulesets")
@@ -1247,20 +1257,30 @@ def ensure_rulesets(gh: Gh, repo: Repo, app_id: int | None) -> list[str]:
     # The list holds no rules or bypass list; the details of each owned ruleset do.
     existing = {item["name"]: item["id"] for item in _pages(gh, path)}
     lines = []
-    for ruleset in desired_rulesets(app_id, _actions_app_id(gh)):
+    for ruleset in wanted:
         name = ruleset["name"]
-        if name not in existing:
+        old_name = OLD_RULESET_PREFIX + name.removeprefix(RULESET_PREFIX)
+        if name in existing and old_name in existing:
+            warn(
+                f"ruleset '{old_name}' is left over from an older version of this script. "
+                f"'{name}' replaces it: delete the old one in the repo's settings"
+            )
+        if name in existing:
+            url = f"{path}/{existing[name]}"
+            if _holds(gh.api("GET", url), ruleset):
+                success(f"  Ruleset '{name}' already matches.")
+                continue
+            step(f"Update ruleset '{name}' to the settings this script sets?")
+            gh.api("PUT", url, ruleset)
+            lines.append(applied(f"updated ruleset '{name}'"))
+        elif old_name in existing:
+            step(f"Rename ruleset '{old_name}' to '{name}' and update it?")
+            gh.api("PUT", f"{path}/{existing[old_name]}", ruleset)
+            lines.append(applied(f"renamed ruleset '{old_name}' to '{name}'"))
+        else:
             step(f"Create ruleset '{name}'?")
             gh.api("POST", path, ruleset)
             lines.append(applied(f"created ruleset '{name}'"))
-            continue
-        url = f"{path}/{existing[name]}"
-        if _holds(gh.api("GET", url), ruleset):
-            success(f"  Ruleset '{name}' already matches.")
-            continue
-        step(f"Update ruleset '{name}' to the settings this script sets?")
-        gh.api("PUT", url, ruleset)
-        lines.append(applied(f"updated ruleset '{name}'"))
     return lines
 
 
@@ -1292,7 +1312,48 @@ def _release_app_id(gh: Gh, repo: Repo) -> tuple[int | None, str | None]:
         if app is not None:
             return app.id, None
         reason = "the App is not installed on this repo"
-    return None, f"App id unknown, 'tag create' ruleset skipped: {reason}"
+    return None, f"App id unknown, 'tag create' ruleset left alone: {reason}"
+
+
+@dataclass(frozen=True)
+class TagCreate:
+    """What to do with the ruleset that limits who creates release tags.
+
+    Attributes:
+        app_id: The release App to exempt, or None to exempt only admins.
+        manage: Whether to create or update the ruleset. False leaves it as it is.
+        warning: Why it is left alone, when the maintainer should know.
+    """
+
+    app_id: int | None
+    manage: bool
+    warning: str | None = None
+
+
+def tag_create_plan(gh: Gh, repo: Repo, features: frozenset[str] | None) -> TagCreate:
+    """Decide who the ``tag create`` ruleset exempts, or leave the ruleset alone.
+
+    A wrong answer takes the App's exemption away and stops automatic releases. So the
+    ruleset is left alone when it is not known whether the App needs one.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+        features: The features that are on, or None when this checkout has no project config.
+
+    Returns:
+        What to do.
+    """
+    if features is None:
+        stored = any(_variable(gh, repo, name) for name in (APP_ID_VAR, CLIENT_ID_VAR))
+        return TagCreate(None, manage=not stored)
+    if "security_automerge" not in features:
+        return TagCreate(None, manage=True)
+    app_id, warning = _release_app_id(gh, repo)
+    if app_id is None:
+        reason = "no release App is registered, so the 'tag create' ruleset was left alone"
+        return TagCreate(None, manage=False, warning=warning or reason)
+    return TagCreate(app_id, manage=True)
 
 
 def app_not_installed(gh: Gh, repo: Repo) -> str | None:
@@ -1399,13 +1460,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         info("Plan", repo.plan or "not shown")
         info("Rulesets", "available" if repo.plan_has_rulesets else "not available")
         ensure_security_updates(gh, repo)
+        # Without rulesets the id is not needed, and asking for it could fail.
+        actions = actions_app_id(gh) if repo.plan_has_rulesets else ACTIONS_APP_ID
+        ensure_rulesets(gh, repo, "Rulesets", shared_rulesets(actions))
         ensure_merge_methods(gh, repo)
         ensure_issues(gh, repo)
         missing, problem = ensure_app(gh, repo)
-        app_id, warning = _release_app_id(gh, repo)
+        tags = tag_create_plan(gh, repo, frozenset({"security_automerge"}))
+        warning = tags.warning if problem is None else None
         if warning is None and not missing:
             warning = app_not_installed(gh, repo)
-        ensure_rulesets(gh, repo, app_id)
+        if tags.manage and repo.plan_has_rulesets:
+            ensure_rulesets(gh, repo, "Release tags", [tag_create_ruleset(tags.app_id)])
     except Aborted:
         print()
         warn("Aborted by user.")
