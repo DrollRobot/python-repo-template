@@ -22,11 +22,6 @@ changes (see the [README](README.md)).
 
 ### Changed
 
-- `new` without a remote URL leaves out the GitHub links. It no longer asks for
-  `repo` and `repo_owner`.
-- `new --set repo=` or `--set repo_owner=` also needs `--remote-url` or
-  `--set github_host=`.
-- `scripts/github_settings.py` works when `origin` uses an SSH host alias.
 - Every project gets Dependabot security pull requests, against `main`. If the
   project has private dependencies, uncomment `registries` in the new `uv` entry
   of `dependabot.yml`.
@@ -37,6 +32,11 @@ changes (see the [README](README.md)).
   template's side and fills in the new steps.
 - The `Dockerfile` takes the build secret `gitconfig`, a git config file, in
   place of `gh_token`. Change your own `docker build --secret` commands.
+- `new` without a remote URL leaves out the GitHub links. It no longer asks for
+  `repo` and `repo_owner`.
+- `new --set repo=` or `--set repo_owner=` also needs `--remote-url` or
+  `--set github_host=`.
+- `scripts/github_settings.py` works when `origin` uses an SSH host alias.
 
 ## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
 
