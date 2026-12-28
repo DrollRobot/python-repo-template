@@ -5,6 +5,8 @@ github.com or on <org>.ghe.com: the ``origin`` remote tells which.
 
     uv run scripts/github_settings.py
     uv run scripts/github_settings.py -y
+    uv run scripts/github_settings.py share-library
+    uv run scripts/github_settings.py add-library OWNER/LIBRARY --client-id ID --key-file PATH
 
 It reads the project's features from ``.template.toml``. It works through the settings one step
 at a time. Before each change it shows what is about to happen and asks for confirmation (y/n).
@@ -34,11 +36,19 @@ key goes straight into a repo secret and never touches the disk.
 The script changes only the rulesets it owns, found by name. Other rulesets are left alone. When
 this checkout has no ``.template.toml``, the script applies only the settings every project gets.
 
-It exits 0 when done, and when the repo has no ``origin`` remote. It exits 1 with an ERROR line
-on stderr when it cannot finish: ``gh`` missing or logged out, the repo not on GitHub yet, a login
-without admin rights, a prompt answered 'n', or the GitHub App missing with no terminal to
-register it in. It warns, and still exits 0, when the App is registered but no longer installed
-on the repo.
+Two commands give a project's CI and Dependabot access to a private library, a private repo that
+the project depends on through git:
+    - ``share-library``, run in the library's repo, registers a GitHub App that can only read that
+      repo. Then it helps you make a key for one project, and prints the next command.
+    - ``add-library``, run in the project's repo, stores the key, asks for the personal access
+      token (PAT) that Dependabot needs, and prints what to fill in in the workflows. The PAT is
+      not shown, and goes straight into a repo secret.
+
+It exits 0 when done. The settings run also exits 0 when the repo has no ``origin`` remote. It
+exits 1 with an ERROR line on stderr when it cannot finish: ``gh`` missing or logged out, the repo
+not on GitHub yet, a login without admin rights, a prompt answered 'n', or the GitHub App missing
+with no terminal to register it in. It warns, and still exits 0, when the App is registered but no
+longer installed on the repo.
 
 Standard library only.
 """
@@ -46,6 +56,9 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
+import getpass
+import hashlib
 import hmac
 import html
 import http.server
@@ -68,6 +81,10 @@ from typing import Any
 CLIENT_ID_VAR = "RELEASE_APP_CLIENT_ID"
 APP_ID_VAR = "RELEASE_APP_ID"
 KEY_SECRET = "RELEASE_APP_PRIVATE_KEY"  # noqa: S105  (the name of a secret, not a secret)
+# Where a library's repo keeps the App that reads it.
+LIBRARY_CLIENT_ID_VAR = "LIBRARY_APP_CLIENT_ID"
+LIBRARY_APP_ID_VAR = "LIBRARY_APP_ID"
+LIBRARY_SLUG_VAR = "LIBRARY_APP_SLUG"
 CHECK_NAME = "CI summary"
 GITHUB_COM = "github.com"
 # The GitHub Actions app on github.com: only a check it reports counts.
@@ -78,6 +95,8 @@ RULESET_PREFIX = "template"
 # The prefix before every project got the script. A ruleset that still has it is renamed.
 OLD_RULESET_PREFIX = "security-automerge"
 PAGE_SIZE = 100
+# GitHub returns at most 30 Actions variables per page, whatever the request asks for.
+VARIABLES_PAGE_SIZE = 30
 # Where a project keeps its config, in the order the template's sync looks.
 PROJECT_CONFIG_PATHS = (".template.toml", ".local/.template.toml")
 
@@ -92,6 +111,15 @@ _REMOTE = re.compile(
     r"(?::\d+)?/|(?:[^@/:\s]+@)?(?P<scp_host>[A-Za-z0-9][A-Za-z0-9._-]*):)"
     r"(?P<owner>[^/\s]+)/(?P<name>[^/\s]+?)(?:\.git)?/?"
 )
+_LIBRARY = re.compile(
+    r"(?:(?P<host>[^/\s]+)/)?(?P<owner>[A-Za-z0-9][A-Za-z0-9_-]*)/(?P<name>[A-Za-z0-9._-]+)"
+)
+# The kind of key file GitHub gives out for an App.
+_KEY_FILE = re.compile(
+    r"\s*-----BEGIN RSA PRIVATE KEY-----(?P<body>[A-Za-z0-9+/=\s]+)-----END RSA PRIVATE KEY-----\s*"
+)
+# The DER bytes that say "this is an RSA public key".
+_RSA_ALGORITHM = bytes.fromhex("300d06092a864886f70d0101010500")
 
 
 # Terminal helpers. Each script carries its own copy, so it runs on its own and no other
@@ -839,7 +867,7 @@ def ensure_private_reporting(gh: Gh, repo: Repo) -> list[str]:
     return [applied(f"turned on {what}")]
 
 
-def _pages(gh: Gh, path: str, key: str | None = None) -> list[Any]:
+def _pages(gh: Gh, path: str, key: str | None = None, size: int = PAGE_SIZE) -> list[Any]:
     """Read every page of a list endpoint.
 
     Args:
@@ -847,6 +875,8 @@ def _pages(gh: Gh, path: str, key: str | None = None) -> list[Any]:
         path: The API path, without a query.
         key: The field holding the list when the reply is an object; None when the reply is
             the list itself.
+        size: Items per page. It must not be more than the endpoint allows: a page with fewer
+            items counts as the last one.
 
     Returns:
         The items of all pages, in order.
@@ -854,17 +884,17 @@ def _pages(gh: Gh, path: str, key: str | None = None) -> list[Any]:
     items: list[Any] = []
     page = 1
     while True:
-        data = gh.api("GET", f"{path}?per_page={PAGE_SIZE}&page={page}")
+        data = gh.api("GET", f"{path}?per_page={size}&page={page}")
         batch = ((data or {}).get(key) or []) if key else (data or [])
         items += batch
-        if len(batch) < PAGE_SIZE:
+        if len(batch) < size:
             return items
         page += 1
 
 
 @dataclass(frozen=True)
 class AppInfo:
-    """The release GitHub App as installed on a repo.
+    """A GitHub App.
 
     Attributes:
         id: The App's numeric id.
@@ -875,6 +905,33 @@ class AppInfo:
     id: int
     slug: str
     client_id: str
+
+
+@dataclass(frozen=True)
+class AppKind:
+    """What an App this script registers is for.
+
+    Attributes:
+        purpose: One word that goes into the App's name.
+        permissions: The repository permissions the App asks for.
+    """
+
+    purpose: str
+    permissions: Mapping[str, str]
+
+
+# There is no ``workflows`` permission: the release App cannot change workflow files.
+RELEASE_APP = AppKind(
+    "release",
+    {
+        "contents": "write",
+        "pull_requests": "write",
+        "issues": "write",
+        "checks": "read",
+        "statuses": "read",
+    },
+)
+LIBRARY_APP = AppKind("read", {"contents": "read"})
 
 
 def _variable(gh: Gh, repo: Repo, name: str) -> str | None:
@@ -920,16 +977,17 @@ def app_missing(gh: Gh, repo: Repo) -> list[str]:
     return missing
 
 
-def find_app(gh: Gh, repo: Repo, client_id: str) -> AppInfo | None:
+def find_app(gh: Gh, repo: Repo, client_id: str, id_var: str = APP_ID_VAR) -> AppInfo | None:
     """Find the App with this client id among the installations that can see the repo owner.
 
     GitHub may leave ``client_id`` out of an installation. For those, the App's id is compared
-    with the repo's ``RELEASE_APP_ID`` variable, which ``create_app`` stores.
+    with the one stored in the repo's ``id_var`` variable.
 
     Args:
         gh: The GitHub client.
         repo: The repo.
         client_id: The App's client id.
+        id_var: The repo variable that holds the App's id.
 
     Returns:
         The App, or None when it is not installed.
@@ -941,7 +999,7 @@ def find_app(gh: Gh, repo: Repo, client_id: str) -> AppInfo | None:
     installs = _pages(gh, path, "installations")
     stored_id = None
     if any(not item.get("client_id") for item in installs):
-        stored_id = _variable(gh, repo, APP_ID_VAR)
+        stored_id = _variable(gh, repo, id_var)
     for item in installs:
         item_client = item.get("client_id")
         if item_client == client_id or (
@@ -951,24 +1009,26 @@ def find_app(gh: Gh, repo: Repo, client_id: str) -> AppInfo | None:
     return None
 
 
-def app_name(repo_name: str, suffix: str) -> str:
+def app_name(repo_name: str, purpose: str, suffix: str) -> str:
     """A name for the new App: at most 34 characters, letters, digits and hyphens.
 
     Args:
         repo_name: The repo's name.
+        purpose: One word that says what the App is for.
         suffix: Six hex digits, so the name is unique.
 
     Returns:
         The App name.
     """
-    clean = re.sub(r"[^A-Za-z0-9]+", "-", repo_name)[:19].strip("-")
-    return f"{clean}-release-{suffix}"
+    tail = f"-{purpose}-{suffix}"
+    clean = re.sub(r"[^A-Za-z0-9]+", "-", repo_name)[: 34 - len(tail)].strip("-")
+    return clean + tail
 
 
-def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
+def app_manifest(
+    repo: Repo, redirect_url: str, name: str, permissions: Mapping[str, str]
+) -> dict[str, Any]:
     """The settings GitHub fills in when the maintainer creates the App.
-
-    There is no ``workflows`` permission: the App cannot change workflow files.
 
     The webhook is off. GitHub still refuses a manifest whose ``hook_attributes`` has no
     ``url``, so it gets the repo's address. GitHub sends nothing there while the hook is off.
@@ -977,6 +1037,7 @@ def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
         repo: The repo the App is for.
         redirect_url: Where GitHub sends the browser after "Create".
         name: The App's name.
+        permissions: The repository permissions the App asks for.
 
     Returns:
         The manifest.
@@ -988,13 +1049,7 @@ def app_manifest(repo: Repo, redirect_url: str, name: str) -> dict[str, Any]:
         "hook_attributes": {"url": home, "active": False},
         "redirect_url": redirect_url,
         "public": False,
-        "default_permissions": {
-            "contents": "write",
-            "pull_requests": "write",
-            "issues": "write",
-            "checks": "read",
-            "statuses": "read",
-        },
+        "default_permissions": dict(permissions),
     }
 
 
@@ -1114,7 +1169,7 @@ def receive_code(
         thread.join()
 
 
-def _store(gh: Gh, args: Sequence[str], what: str, stdin: str | None = None) -> None:
+def _store(gh: Gh, args: Sequence[str], what: str, stdin: str | None = None, *, hint: str) -> None:
     """Run a ``gh`` command that stores something, without echoing what it was given.
 
     Args:
@@ -1122,6 +1177,7 @@ def _store(gh: Gh, args: Sequence[str], what: str, stdin: str | None = None) -> 
         args: Arguments after ``gh``.
         what: Words for the error message, such as ``the secret X``.
         stdin: Text to send on standard input.
+        hint: What to do after a failure, for the error message.
 
     Raises:
         SettingsError: When ``gh`` fails. The message never holds ``gh``'s text or the input.
@@ -1132,10 +1188,118 @@ def _store(gh: Gh, args: Sequence[str], what: str, stdin: str | None = None) -> 
         gh.run(*args, stdin=stdin)
     except GhError as err:
         status = f" (HTTP {err.status})" if err.status else ""
-        raise SettingsError(
-            f"could not store {what}{status}. The App was created; delete it under your "
-            "GitHub developer settings, then run this again"
-        ) from None
+        raise SettingsError(f"could not store {what}{status}. {hint}") from None
+
+
+APP_LEFT_OVER = (
+    "The App was created; delete it under your GitHub developer settings, then run this again"
+)
+
+
+def _account_settings(repo: Repo) -> str:
+    """The address of the settings pages of the account that owns the repo.
+
+    Args:
+        repo: The repo.
+
+    Returns:
+        The address, without a slash at the end.
+    """
+    if repo.owner_type == "Organization":
+        return f"https://{repo.host}/organizations/{repo.owner}/settings"
+    return f"https://{repo.host}/settings"
+
+
+def register_app(
+    gh: Gh,
+    repo: Repo,
+    kind: AppKind,
+    *,
+    visit_page: Callable[[str, str], None] = visit,
+    wait: float = 5.0,
+) -> tuple[AppInfo, str]:
+    """Register a private App on the account that owns the repo.
+
+    Nothing is kept from GitHub's reply except the App's id, slug, client id and key.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo the App is for.
+        kind: What the App is for.
+        visit_page: Shows a page's address and returns when the maintainer is done there.
+        wait: Seconds to wait for GitHub's code after the maintainer answers done.
+
+    Returns:
+        The new App and its private key.
+
+    Raises:
+        SettingsError: When GitHub's reply is not understood.
+    """
+    name = app_name(repo.full_name.split("/")[-1], kind.purpose, secrets.token_hex(3))
+    post_url = f"{_account_settings(repo)}/apps/new"
+    manifest = app_manifest(repo, "http://127.0.0.1/done", name, kind.permissions)
+    code = receive_code(visit_page, post_url, manifest, wait)
+    # The code goes into an API path that gh calls with the maintainer's admin login.
+    if _MANIFEST_CODE.fullmatch(code) is None:
+        raise SettingsError("GitHub sent back a code that is not understood; run this again")
+    # The code fetches the App's key, so the command is shown without it.
+    echo(f"gh api --hostname {gh.host} -X POST /app-manifests/<code>/conversions")
+    reply = gh.api("POST", f"/app-manifests/{code}/conversions", quiet=True)
+    try:
+        app = AppInfo(int(reply["id"]), str(reply["slug"]), str(reply["client_id"]))
+        return app, str(reply["pem"])
+    except (KeyError, TypeError, ValueError):  # fmt: skip
+        raise SettingsError("GitHub's reply to the App request was not understood") from None
+
+
+def install_app(
+    gh: Gh,
+    repo: Repo,
+    app: AppInfo,
+    *,
+    id_var: str = APP_ID_VAR,
+    visit_page: Callable[[str, str], None] = visit,
+) -> None:
+    """Send the maintainer to the App's install page until the App is on the repo.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+        app: The App.
+        id_var: The repo variable that holds the App's id.
+        visit_page: Shows a page's address and returns when the maintainer is done there.
+    """
+    install_url = f"https://{repo.host}/apps/{app.slug}/installations/new"
+    task = f'Open this page, choose {repo.full_name}, and click "Install". Then answer d.'
+    while True:
+        visit_page(install_url, task)
+        try:
+            installed = find_app(gh, repo, app.client_id, id_var) is not None
+        except GhError as err:
+            # The list needs token scopes that gh's login may lack, so this is no stop.
+            warn(
+                f"could not confirm the App install: {err}. If the App is not installed, "
+                f"install it at {install_url}"
+            )
+            return
+        if installed:
+            success(f"  The App is installed on {repo.full_name}.")
+            return
+        warn(f"the App is not installed on {repo.full_name} yet. Install it, then answer d.")
+
+
+def _store_variables(gh: Gh, repo: Repo, values: Mapping[str, str], hint: str) -> None:
+    """Store repo Actions variables.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+        values: Each variable's name and value.
+        hint: What to do after a failure, for the error message.
+    """
+    for name, value in values.items():
+        args = ("variable", "set", name, "--repo", repo.gh_name, "--body", value)
+        _store(gh, args, f"the variable {name}", hint=hint)
 
 
 def create_app(
@@ -1148,9 +1312,8 @@ def create_app(
     """Register the release App, store its key and ids, and check it is installed.
 
     The private key goes to ``gh secret set`` on standard input. It is never written to a
-    file or printed. Nothing is kept from GitHub's reply except the App's id, slug, client id
-    and key. Storing the key and ids asks nothing: GitHub hands the key over once, so a stop
-    there would leave an App whose key is lost.
+    file or printed. Storing the key and ids asks nothing: GitHub hands the key over once, so
+    a stop there would leave an App whose key is lost.
 
     Args:
         gh: The GitHub client.
@@ -1164,52 +1327,489 @@ def create_app(
     Raises:
         SettingsError: When GitHub's reply is not understood or the key cannot be stored.
     """
-    name = app_name(repo.full_name.split("/")[-1], secrets.token_hex(3))
-    if repo.owner_type == "Organization":
-        post_url = f"https://{repo.host}/organizations/{repo.owner}/settings/apps/new"
-    else:
-        post_url = f"https://{repo.host}/settings/apps/new"
-    manifest = app_manifest(repo, "http://127.0.0.1/done", name)
-    code = receive_code(visit_page, post_url, manifest, wait)
-    # The code goes into an API path that gh calls with the maintainer's admin login.
-    if _MANIFEST_CODE.fullmatch(code) is None:
-        raise SettingsError("GitHub sent back a code that is not understood; run this again")
-    # The code fetches the App's key, so the command is shown without it.
-    echo(f"gh api --hostname {gh.host} -X POST /app-manifests/<code>/conversions")
-    reply = gh.api("POST", f"/app-manifests/{code}/conversions", quiet=True)
-    try:
-        app = AppInfo(int(reply["id"]), str(reply["slug"]), str(reply["client_id"]))
-        pem = str(reply["pem"])
-    except (KeyError, TypeError, ValueError):  # fmt: skip
-        raise SettingsError("GitHub's reply to the App request was not understood") from None
-    del reply
+    app, pem = register_app(gh, repo, RELEASE_APP, visit_page=visit_page, wait=wait)
     key_args = ("secret", "set", KEY_SECRET, "--repo", repo.gh_name)
-    _store(gh, key_args, f"the secret {KEY_SECRET}", pem)
+    _store(gh, key_args, f"the secret {KEY_SECRET}", pem, hint=APP_LEFT_OVER)
     del pem
-    for var, value in ((CLIENT_ID_VAR, app.client_id), (APP_ID_VAR, str(app.id))):
-        _store(
-            gh,
-            ("variable", "set", var, "--repo", repo.gh_name, "--body", value),
-            f"the variable {var}",
-        )
+    ids = {CLIENT_ID_VAR: app.client_id, APP_ID_VAR: str(app.id)}
+    _store_variables(gh, repo, ids, APP_LEFT_OVER)
     applied(f"registered the GitHub App '{app.slug}'")
-    install_url = f"https://{repo.host}/apps/{app.slug}/installations/new"
-    task = f'Open this page, choose {repo.full_name}, and click "Install". Then answer d.'
-    while True:
-        visit_page(install_url, task)
+    install_app(gh, repo, app, visit_page=visit_page)
+    return app
+
+
+@dataclass(frozen=True)
+class Library:
+    """A private repo that other projects depend on through git.
+
+    Attributes:
+        host: ``github.com`` or ``<org>.ghe.com``.
+        owner: The account that owns it.
+        name: The repo's name.
+    """
+
+    host: str
+    owner: str
+    name: str
+
+    @property
+    def address(self) -> str:
+        """The library as ``host/owner/name``."""
+        return f"{self.host}/{self.owner}/{self.name}"
+
+    @property
+    def short(self) -> str:
+        """The library as a person writes it: ``owner/name`` when it is on github.com."""
+        return self.address.removeprefix(f"{GITHUB_COM}/")
+
+
+def parse_library(text: str) -> Library:
+    """Read a library given as ``[HOST/]OWNER/LIBRARY``.
+
+    Args:
+        text: The library. With no host it is on github.com.
+
+    Returns:
+        The library.
+
+    Raises:
+        SettingsError: When it is written any other way, or the host is not a GitHub host.
+    """
+    found = _LIBRARY.fullmatch(text)
+    host = github_host(found["host"] or GITHUB_COM) if found else None
+    if found is None or host is None or found["name"] in (".", ".."):
+        raise SettingsError(
+            f"'{text}' is not a library. Write it as [HOST/]OWNER/LIBRARY, where HOST is "
+            "github.com or <org>.ghe.com"
+        )
+    return Library(host, found["owner"], found["name"])
+
+
+@dataclass(frozen=True)
+class LibraryNames:
+    """The names under which a project's repo stores what it needs to read a library.
+
+    Attributes:
+        client_id: The variable with the App's client id.
+        key: The secret with the App's key.
+        fingerprint: The variable with the library's address and the key's fingerprint.
+        pat: The Dependabot secret with the PAT for the account that owns the library.
+    """
+
+    client_id: str
+    key: str
+    fingerprint: str
+    pat: str
+
+
+def library_names(library: Library) -> LibraryNames:
+    """The secret and variable names for a library.
+
+    Args:
+        library: The library.
+
+    Returns:
+        The names. All but the PAT's are for this library; the PAT's is for its account.
+    """
+    account = library.owner
+    if library.host != GITHUB_COM:
+        account = f"{library.host.split('.')[0]}_{account}"
+    account = re.sub(r"[^A-Z0-9]", "_", account.upper())
+    base = f"LIB_{account}_{re.sub(r'[^A-Z0-9]', '_', library.name.upper())}"
+    return LibraryNames(
+        client_id=f"{base}_CLIENT_ID",
+        key=f"{base}_APP_KEY",
+        fingerprint=f"{base}_KEY_FINGERPRINT",
+        pat=f"DEPENDABOT_PAT_{account}",
+    )
+
+
+def _der(tag: int, body: bytes) -> bytes:
+    """Encode one DER item.
+
+    Args:
+        tag: The item's type.
+        body: The item's content.
+
+    Returns:
+        The encoded item.
+    """
+    size = len(body)
+    if size < 0x80:
+        return bytes([tag, size]) + body
+    length = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(length)]) + length + body
+
+
+def _der_item(data: bytes, start: int, tag: int) -> tuple[int, int]:
+    """Find one DER item.
+
+    Args:
+        data: The DER bytes.
+        start: Where the item starts.
+        tag: The type the item must have.
+
+    Returns:
+        Where its content starts and ends.
+
+    Raises:
+        ValueError: When there is no such item there, or it is cut short.
+    """
+    if len(data) < start + 2 or data[start] != tag:
+        raise ValueError("not the expected DER item")
+    size, body = data[start + 1], start + 2
+    if size & 0x80:
+        count = size & 0x7F
+        size, body = int.from_bytes(data[body : body + count], "big"), body + count
+    if body + size > len(data):
+        raise ValueError("the DER item is cut short")
+    return body, body + size
+
+
+def key_fingerprint(pem: str) -> str:
+    """The fingerprint GitHub shows for an App's key.
+
+    It is the SHA-256 of the public key. The key file starts with the two numbers a public key
+    is made of, so no RSA arithmetic is needed.
+
+    Args:
+        pem: The key file's text.
+
+    Returns:
+        The fingerprint, such as ``SHA256:...``.
+
+    Raises:
+        ValueError: When the text is not such a key.
+    """
+    found = _KEY_FILE.fullmatch(pem)
+    if found is None:
+        raise ValueError("not an RSA private key file")
+    data = base64.b64decode("".join(found["body"].split()), validate=True)
+    start, _ = _der_item(data, 0, 0x30)
+    _, modulus = _der_item(data, start, 0x02)  # the version comes first
+    _, exponent = _der_item(data, modulus, 0x02)
+    _, end = _der_item(data, exponent, 0x02)
+    public = _der(0x30, data[modulus:end])
+    # The bit string's first byte says that no bits are unused.
+    whole = _der(0x30, _RSA_ALGORITHM + _der(0x03, b"\x00" + public))
+    return "SHA256:" + base64.b64encode(hashlib.sha256(whole).digest()).decode()
+
+
+def read_key(path: Path) -> str:
+    """Read an App's key file, and check that it holds one.
+
+    Args:
+        path: The ``.pem`` file GitHub gave out.
+
+    Returns:
+        The file's text.
+
+    Raises:
+        SettingsError: When the file cannot be read or holds something else. The message never
+            holds the content.
+    """
+    try:
+        pem = path.read_text("utf-8")
+        key_fingerprint(pem)
+    except OSError as err:
+        raise SettingsError(f"cannot read the key file {path}: {err.strerror}") from None
+    except ValueError:
+        raise SettingsError(
+            f"{path} is not a GitHub App's private key. Give the .pem file that GitHub "
+            "downloads when you generate a key"
+        ) from None
+    return pem
+
+
+def pat_form_url(host: str, owner: str) -> str:
+    """GitHub's form for a new fine-grained PAT, with the fields filled in.
+
+    The form cannot take the list of repos, so the user picks those.
+
+    Args:
+        host: ``github.com`` or ``<org>.ghe.com``.
+        owner: The account whose repos the PAT reads.
+
+    Returns:
+        The address.
+    """
+    fields = {
+        "name": f"Dependabot: {owner}"[:40],
+        "description": f"Lets Dependabot read private libraries of {owner}",
+        "target_name": owner,
+        # The longest time the address can set.
+        "expires_in": "366",
+        "contents": "read",
+    }
+    return f"https://{host}/settings/personal-access-tokens/new?{urllib.parse.urlencode(fields)}"
+
+
+def api_url(host: str) -> str:
+    """The address of a host's API.
+
+    Args:
+        host: ``github.com`` or ``<org>.ghe.com``.
+
+    Returns:
+        The address.
+    """
+    return f"https://api.{host}"
+
+
+def share_library(gh: Gh, repo: Repo, *, visit_page: Callable[[str, str], None] = visit) -> None:
+    """Make a key that lets one project read this repo.
+
+    Registers the App that reads the repo when there is none yet. The key GitHub returns with a
+    new App is thrown away: each project gets a key of its own, so one can be cut off alone.
+
+    Args:
+        gh: The GitHub client.
+        repo: The library's repo.
+        visit_page: Shows a page's address and returns when the maintainer is done there.
+
+    Raises:
+        SettingsError: When the repo is public, or there is no terminal.
+    """
+    section("Share this library")
+    if not repo.private:
+        raise SettingsError(f"{repo.full_name} is public, so every project can read it already")
+    if not sys.stdin.isatty():
+        raise SettingsError("share-library needs a terminal: GitHub makes keys only on its website")
+    client_id = _variable(gh, repo, LIBRARY_CLIENT_ID_VAR)
+    slug = _variable(gh, repo, LIBRARY_SLUG_VAR)
+    if client_id and slug:
+        success(f"  The App '{slug}' reads this library.")
+        app = AppInfo(0, slug, client_id)
         try:
-            installed = find_app(gh, repo, app.client_id) is not None
-        except GhError as err:
-            # The list needs token scopes that gh's login may lack, so this is no stop.
-            warn(
-                f"could not confirm the App install: {err}. If the App is not installed, "
-                f"install it at {install_url}"
+            installed = find_app(gh, repo, client_id, LIBRARY_APP_ID_VAR) is not None
+        except GhError:
+            # The list needs token scopes that gh's login may lack.
+            installed = True
+    else:
+        step(
+            f"Register a GitHub App that can only read {repo.full_name}? It needs two pages in "
+            "a browser."
+        )
+        app, _ = register_app(gh, repo, LIBRARY_APP, visit_page=visit_page)
+        ids = {
+            LIBRARY_CLIENT_ID_VAR: app.client_id,
+            LIBRARY_APP_ID_VAR: str(app.id),
+            LIBRARY_SLUG_VAR: app.slug,
+        }
+        _store_variables(gh, repo, ids, APP_LEFT_OVER)
+        applied(f"registered the GitHub App '{app.slug}'")
+        installed = False
+    if not installed:
+        install_app(gh, repo, app, id_var=LIBRARY_APP_ID_VAR, visit_page=visit_page)
+
+    section("Key for one project")
+    visit_page(
+        f"{_account_settings(repo)}/apps/{app.slug}",
+        'Open this page and click "Generate a private key". Your browser downloads a .pem file. '
+        "Then answer d.",
+    )
+    library = Library(repo.host, repo.owner, repo.full_name.split("/")[-1])
+    section("Next")
+    print("  Dependabot also needs a PAT, which add-library asks for. If the project's developer")
+    print(f"  cannot create one for {repo.owner}, create it here and send it to them:")
+    print(f"  {pat_form_url(repo.host, repo.owner)}")
+    print()
+    print("  In the project's checkout, run this with the path of the .pem file:")
+    print(
+        f"  uv run scripts/github_settings.py add-library {library.short} "
+        f"--client-id {app.client_id} --key-file <path>"
+    )
+
+
+def _check_names_are_free(gh: Gh, repo: Repo, library: Library) -> None:
+    """Refuse a library whose secret names another stored library uses.
+
+    Two names can differ only in characters that a secret's name cannot hold.
+
+    Args:
+        gh: The GitHub client.
+        repo: The project's repo.
+        library: The library to add.
+
+    Raises:
+        SettingsError: When a name is taken.
+    """
+    names = library_names(library)
+    path = f"/repos/{repo.full_name}/actions/variables"
+    for item in _pages(gh, path, "variables", VARIABLES_PAGE_SIZE):
+        if not re.fullmatch(r"LIB_\w+_KEY_FINGERPRINT", item["name"]):
+            continue
+        try:
+            other = parse_library(str(item.get("value")).partition(" ")[0])
+        except SettingsError:
+            continue
+        # GitHub ignores case in the names of accounts and repos.
+        same_library = other.address.lower() == library.address.lower()
+        same_account = (other.host, other.owner.lower()) == (library.host, library.owner.lower())
+        taken = library_names(other)
+        if (taken.key == names.key and not same_library) or (
+            taken.pat == names.pat and not same_account
+        ):
+            raise SettingsError(
+                f"{library.address} would get the same secret names as {other.address}, which "
+                f"{repo.full_name} already uses"
             )
-            return app
-        if installed:
-            success(f"  The App is installed on {repo.full_name}.")
-            return app
-        warn(f"the App is not installed on {repo.full_name} yet. Install it, then answer d.")
+
+
+def _ensure_pat(
+    gh: Gh, repo: Repo, library: Library, visit_page: Callable[[str, str], None]
+) -> None:
+    """Store the PAT Dependabot needs to read the library's account, unless there is one.
+
+    Args:
+        gh: The GitHub client.
+        repo: The project's repo.
+        library: The library.
+        visit_page: Shows a page's address and returns when the maintainer is done there.
+    """
+    section("Dependabot PAT")
+    name = library_names(library).pat
+    args = ("secret", "set", name, "--app", "dependabot", "--repo", repo.gh_name)
+    command = subprocess.list2cmdline(["gh", *args])
+    if _is_on(gh, f"/repos/{repo.full_name}/dependabot/secrets/{name}"):
+        success(f"  {name} is set.")
+        print(f"  The person who created the PAT must add {library.short} to it on GitHub.")
+        print("  Its value does not change. To replace the PAT when it expires:")
+        print(f"  {command}")
+        return
+    print(f"  Dependabot needs a PAT that can read {library.short}. It must come from")
+    print(f"  {library.owner}, or from a member of that organization who can read the library.")
+    print("  The organization may have to approve it. If you cannot create it, ask one of them to")
+    print("  create it with the form below and send it to you.")
+    value = ""
+    if sys.stdin.isatty():
+        try:
+            visit_page(
+                pat_form_url(library.host, library.owner),
+                f'Open this page, choose "Only select repositories" and {library.short}, and '
+                "create the PAT. Then answer d.",
+            )
+            value = getpass.getpass("Paste the PAT (it is not shown; empty skips this): ").strip()
+        except (EOFError, SettingsError):
+            print()
+    else:
+        info("Skipped", "asking for the PAT needs a terminal")
+    if value:
+        _store(gh, args, f"the secret {name}", value, hint=f"To try again: {command}")
+        applied(f"stored the PAT as the Dependabot secret {name}")
+        return
+    warn(
+        "no PAT stored. Dependabot cannot update the project's Python dependencies until there "
+        "is one"
+    )
+    print("  To store it later, run this and paste the PAT:")
+    print(f"  {command}")
+
+
+def _print_steps(library: Library) -> None:
+    """Print what to fill in in the workflows and in ``dependabot.yml``.
+
+    Args:
+        library: The library.
+    """
+    names = library_names(library)
+    section("Fill in the files")
+    print("  In each file in .github/workflows/ that has steps for private libraries, fill in one")
+    print("  pair of steps for this library. For a further library, copy the pair:")
+    print()
+    for line in (
+        f"if: ${{{{ vars.{names.client_id} != '' }}}}",
+        f"github-api-url: {api_url(library.host)}",
+        f"client-id: ${{{{ vars.{names.client_id} }}}}",
+        f"private-key: ${{{{ secrets.{names.key} }}}}",
+        f"owner: {library.owner}",
+        f"repositories: {library.name}",
+        f"LIBRARY: {library.address}",
+    ):
+        print(f"      {line}")
+    print()
+    print("  In .github/dependabot.yml, one registry for each account that owns a library:")
+    print()
+    for line in (
+        f"{re.sub(r'[^a-z0-9]+', '-', f'{library.host}-{library.owner}'.lower())}:",
+        "  type: git",
+        f"  url: https://{library.host}",
+        "  username: x-access-token",
+        f"  password: ${{{{ secrets.{names.pat} }}}}",
+    ):
+        print(f"      {line}")
+
+
+def add_library(
+    gh: Gh,
+    repo: Repo,
+    library: Library,
+    client_id: str,
+    key_file: Path,
+    features: frozenset[str] | None,
+    *,
+    visit_page: Callable[[str, str], None] = visit,
+) -> None:
+    """Give this project's CI and Dependabot access to a private library.
+
+    Everything is checked before anything is stored. A second run for the same library replaces
+    its key, client id and fingerprint.
+
+    Args:
+        gh: The GitHub client.
+        repo: The project's repo.
+        library: The library.
+        client_id: The client id of the App that reads the library.
+        key_file: The App's key, as GitHub downloaded it.
+        features: The features that are on, or None when this checkout has no project config.
+        visit_page: Shows a page's address and returns when the maintainer is done there.
+
+    Raises:
+        SettingsError: When the feature is off, the file is not a key, or another library uses
+            the same secret names.
+    """
+    section(f"Add the library {library.short}")
+    if features is None:
+        warn(
+            "no .template.toml here. The steps that use these secrets come with the "
+            "private_repo_deps feature"
+        )
+    elif "private_repo_deps" not in features:
+        raise SettingsError(
+            "the private_repo_deps feature is off, so the workflows have no steps that would use "
+            "the key. Turn it on in .template.toml first"
+        )
+    if (repo.host, library.host) != (GITHUB_COM, GITHUB_COM):
+        warn(
+            f"a project on {repo.host} with a library on {library.host} has not been tested. It "
+            "may not work"
+        )
+    pem = read_key(key_file)
+    fingerprint = key_fingerprint(pem)
+    _check_names_are_free(gh, repo, library)
+
+    names = library_names(library)
+    info("Key", fingerprint)
+    step(f"Store the key and client id in {repo.full_name}?")
+    key_args = ("secret", "set", names.key, "--repo", repo.gh_name)
+    # Dependabot's CI runs cannot read Actions secrets.
+    for args in (key_args, (*key_args, "--app", "dependabot")):
+        _store(gh, args, f"the secret {names.key}", pem, hint="Run this again to store it")
+    del pem
+    # GitHub lists an App's keys only by fingerprint, so this tells which key is this project's.
+    values = {names.client_id: client_id, names.fingerprint: f"{library.address} {fingerprint}"}
+    _store_variables(gh, repo, values, "Run this again to store it")
+    applied(f"stored the key and client id for {library.short}")
+
+    if confirm(f"Delete the key file {key_file}? The repo has the key now."):
+        try:
+            key_file.unlink()
+        except OSError as err:
+            warn(f"could not delete {key_file}: {err.strerror}. Delete it yourself")
+        else:
+            applied(f"deleted {key_file}")
+    _ensure_pat(gh, repo, library, visit_page)
+    _print_steps(library)
 
 
 def _admin_bypass() -> dict[str, Any]:
@@ -1623,6 +2223,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="answer 'y' to every y/n prompt; prompts for steps on a web page are still asked",
     )
+    again = argparse.ArgumentParser(add_help=False)
+    # No default here: it would undo a -y given before the command's name.
+    again.add_argument("-y", "--yes", action="store_true", default=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    commands.add_parser(
+        "share-library",
+        parents=[again],
+        help="run in a private library's repo: make a key that lets one project read it",
+    )
+    add = commands.add_parser(
+        "add-library",
+        parents=[again],
+        help="give this project's CI and Dependabot access to a private library",
+    )
+    add.add_argument("library", metavar="[HOST/]OWNER/LIBRARY")
+    add.add_argument("--client-id", required=True, help="the App's client id")
+    add.add_argument("--key-file", required=True, type=Path, help="the App's .pem key file")
     args = parser.parse_args(argv)
     set_assume_yes(args.yes)
     _applied.clear()
@@ -1631,7 +2248,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if os.environ.get("TERM_PROGRAM") == "mintty":
         warn("interactive prompts can freeze in plain Git Bash (mintty).")
         warn("Run via 'winpty python ...', or use PowerShell or VS Code's terminal.")
+    failed = f"{args.command} did not finish" if args.command else "GitHub settings not applied"
     try:
+        library = parse_library(args.library) if args.command == "add-library" else None
         section("GitHub settings setup")
         root = checkout_root(Path.cwd())
         host, name = resolve_repo(root)
@@ -1641,12 +2260,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         info("Repo", repo.full_name if host == GITHUB_COM else repo.gh_name)
         info("Owner", f"{repo.owner} ({repo.owner_type})")
         info("Visibility", "private" if repo.private else "public")
+        if args.command == "share-library":
+            share_library(gh, repo)
+            return 0
+        if library is not None:
+            add_library(gh, repo, library, args.client_id, args.key_file, features)
+            return 0
         info("Plan", repo.plan or "not shown")
         info("Rulesets", "available" if repo.plan_has_rulesets else "not available")
         if features is None:
             info("Features", "no .template.toml here, so only the settings every project gets")
         warnings, problem = apply_settings(gh, repo, features)
-    except NoOrigin:
+    except NoOrigin as err:
+        if args.command:
+            error(f"{failed}: {err}")
+            return 1
         info("Skipped", "this git repo has no 'origin' remote, so it has no GitHub repo")
         return 0
     except Aborted:
@@ -1660,7 +2288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _report_stop()
         return 130
     except SettingsError as err:
-        error(f"GitHub settings not applied: {err}")
+        error(f"{failed}: {err}")
         _report_stop()
         return 1
 
