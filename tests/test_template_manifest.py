@@ -360,6 +360,7 @@ def test_real_template_agent_docs_match_the_features(real_template: Path, choice
     assert "never in plain text on disk" in agents
     assert ("mark_remote_disposable.py" in testing) is on
     assert ("no remote check" in testing) is not on
+    assert ("pytest-timing compare" in testing) is on
 
 
 @pytest.mark.integration
