@@ -8,9 +8,8 @@
 # to main, or when run by hand. The build job can only read the repo. The
 # deploy job can only publish to Pages, and runs no code from the repo.
 #
-# Pre-requisite (one-time, in repo Settings -> Pages):
-#   Set the source to "GitHub Actions". The site is public on the internet,
-#   even if the repo is private.
+# Pre-requisite: scripts/github_settings.py sets the Pages source to "GitHub
+# Actions". The site is public on the internet, even if the repo is private.
 # =============================================================================
 # </template-only>
 

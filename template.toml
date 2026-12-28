@@ -15,7 +15,7 @@
 # whose python value is one of those listed; any [tokens] key works. `!` before a
 # value means every other value. A block with two conditions needs both.
 
-manifest_format = 8
+manifest_format = 9
 
 exclude = [
   "template.toml",
@@ -51,6 +51,7 @@ next_steps = [
   "git grep -n FIXME                               # placeholders left for you",
   "git commit",
   "git switch -c develop                           # work lands here; main takes releases",
+  "uv run scripts/github_settings.py               # once the repo is on GitHub",
 ]
 
 [tokens]
@@ -181,6 +182,8 @@ managed = [
   "scripts/new_release.py",
   "tests/test_new_release.py",
   "tests/test_new_release_integration.py",
+  "scripts/github_settings.py",
+  "tests/test_github_settings.py",
 ]
 merge = [
   "AGENTS.md",                       # Package Purpose and project rules
@@ -203,6 +206,8 @@ seed = [
   "src/python_repo_template/py.typed",
   "tests/__init__.py",
 ]
+# Standard library only: --no-project never syncs the project or rewrites uv.lock.
+after_sync = [{ run = ["uv", "run", "--no-project", "scripts/github_settings.py"] }]
 
 [features.mkdocs]
 description = "Zensical docs site, built locally (github_pages publishes it)"
@@ -321,14 +326,11 @@ merge = [
 description = "merge Dependabot security fixes on their own once CI passes"
 default = false
 managed = [
-    "scripts/github_settings.py",
     "scripts/security_release.py",
-    "tests/test_github_settings.py",
     "tests/test_security_release.py",
     "tests/test_security_release_integration.py",
 ]
 merge = [".github/workflows/security-merge.yml"]
-after_sync = [{ run = ["uv", "run", "--no-project", "scripts/github_settings.py"] }]
 
 [features.security_autorelease]
 description = "cut a patch release with each security fix that reaches users"

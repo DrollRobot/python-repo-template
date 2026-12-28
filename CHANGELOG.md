@@ -15,6 +15,8 @@ changes (see the [README](README.md)).
 - The scripts work with repos on `<org>.ghe.com`.
 - `new --remote-url` sets the project's `origin` and links. Leave it out for an
   offline project.
+- Every project gets `scripts/github_settings.py`. It applies the GitHub
+  settings of the project's features after each sync and on each release.
 
 ### Changed
 
@@ -23,6 +25,8 @@ changes (see the [README](README.md)).
 - `new --set repo=` or `--set repo_owner=` also needs `--remote-url` or
   `--set github_host=`.
 - `scripts/github_settings.py` works when `origin` uses an SSH host alias.
+- Every project gets Dependabot security pull requests, against `main`.
+- The rulesets named `security-automerge: ...` are renamed to `template: ...`.
 
 ## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
 

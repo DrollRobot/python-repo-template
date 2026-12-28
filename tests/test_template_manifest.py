@@ -717,9 +717,32 @@ def test_image_push_never_moves_a_released_version_tag(
 
 
 @pytest.mark.unit
-def test_the_settings_script_runs_after_a_sync_without_syncing_the_project() -> None:
+def test_the_settings_script_runs_after_every_sync_without_syncing_the_project() -> None:
     # It is standard library only; a sync could rewrite uv.lock in the middle of an update.
-    steps = ts.load_manifest(ROOT).features["security_automerge"].after_sync
-    assert [step.run for step in steps] == [
+    manifest = ts.load_manifest(ROOT)
+    assert [step.run for step in manifest.after_sync] == [
         ("uv", "run", "--no-project", "scripts/github_settings.py")
     ]
+    assert manifest.features["security_automerge"].after_sync == ()
+
+
+@pytest.mark.integration
+def test_real_template_ships_the_settings_script_to_every_project(real_template: Path) -> None:
+    project = real_template.parent / "settings-all-off"
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES,
+        *_features("all-off"),
+    )  # fmt: skip
+    assert code == 0, err
+    for rel in ("scripts/github_settings.py", "tests/test_github_settings.py"):
+        assert "template-only" not in (project / rel).read_text(), rel
+    vulture = tomllib.loads((project / "pyproject.toml").read_text())["tool"]["vulture"]
+    assert "do_GET" in vulture["ignore_names"]
+
+    # GitHub opens security pull requests against main, and ignores an entry with target-branch.
+    entries = (project / ".github/dependabot.yml").read_text().split("  - package-ecosystem: ")[1:]
+    uv = [entry for entry in entries if entry.startswith('"uv"')]
+    assert len(uv) == 2
+    (security,) = [entry for entry in uv if "target-branch:" not in entry]
+    assert "open-pull-requests-limit: 0" in security
+    assert 'assignees: ["octo-dev"]' in security

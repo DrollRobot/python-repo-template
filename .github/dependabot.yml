@@ -83,18 +83,14 @@ updates:
         update-types: ["version-update:semver-minor"]
       # </template-only>
 
-  # <template-only feature="security_automerge">
-  # This entry exists only so that security pull requests for main take its
-  # settings (assignee, private registry). GitHub sends them to the default
-  # branch and skips entries that set target-branch. It opens no version
-  # updates.
+  # This entry sets the assignee and the private registry of security pull
+  # requests. GitHub opens those against main, and ignores entries that set
+  # target-branch. The entry opens no version updates.
   - package-ecosystem: "uv"
     directory: "/"
-    # </template-only>
-    # <template-only feature="security_automerge" github_host="!none">
+    # <template-only github_host="!none">
     assignees: ["DrollRobot"]
     # </template-only>
-    # <template-only feature="security_automerge">
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 0
@@ -103,7 +99,6 @@ updates:
     # block, and uncomment:
     # registries: [github-private]
 
-  # </template-only>
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "develop"

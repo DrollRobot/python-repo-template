@@ -34,7 +34,8 @@ add them:
 
 1. Add the remote: `git remote add origin <url>`.
 2. In `[values]`, set `github_host`, `github_user`, `repo_owner` and `repo`.
-3. Run `update`.
+3. Run `update`. If the repo is on GitHub, it also applies the
+   [GitHub settings](github-settings.md).
 4. Copy the links you want into the merge files and seed files by hand, from a project made
    with a remote URL. They are in `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
    `mkdocs.yml`, `docs/` and `.github/dependabot.yml`. With `security_autorelease` on,
@@ -48,7 +49,7 @@ add them:
 | Feature | What it adds | Default |
 | --- | --- | --- |
 | `mkdocs` | A Zensical docs site, built locally. | on |
-| `github_pages` | Publishes the docs site to GitHub Pages. The site is public, even for a private repo. Requires `mkdocs`. | off |
+| `github_pages` | Publishes the docs site to GitHub Pages. The site is public, even for a private repo. Requires `mkdocs`. See [GitHub settings](github-settings.md#github-pages). | off |
 | `config_system` | A per-user `config.toml` for the package's own settings, with a config command. See [Config system](config-system.md). | on |
 | `secret_storage` | Secret backends for the config system. Requires `config_system`. | on |
 | `logging` | Logging setup with terminal, file, memory and end-of-run outputs. See [Logging](logging.md). | on |
@@ -58,7 +59,7 @@ add them:
 | `remote_disposable_scripts` | A pair of scripts that mark a remote target as disposable and check the mark before destructive remote tests run. | on |
 | `ascii_only` | A test that fails on non-ASCII characters in the repo's files. | on |
 | `pytest_timing` | Saves each test's time, CPU and memory on every test run, and prints a chart of the run. Uses pytest-timing, which is alpha software. | off |
-| `security_policy` | `SECURITY.md`. | on |
+| `security_policy` | `SECURITY.md`, and [private vulnerability reporting](github-settings.md#private-vulnerability-reporting) in a public repo. | on |
 | `container_job` | Runs the package as one or more scheduled Azure Container Apps jobs. See [Container job](container-job.md). | off |
 | `security_automerge` | Merges Dependabot security fixes once CI passes. See [Security auto-merge](security-automerge.md). | off |
 | `security_autorelease` | Releases a patch version with each security fix that reaches the package's users. Requires `security_automerge`. | off |
