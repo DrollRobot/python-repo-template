@@ -570,7 +570,7 @@ def run_release_script(root: Path, script: Path, version: str, where_left: str) 
         die(f"{script.as_posix()} exited with code {result.returncode}. {where_left}")
 
 
-# The GitHub settings script, relative to the repo root. Only some projects have it.
+# The GitHub settings script, relative to the repo root. A project may have deleted it.
 SETTINGS_SCRIPT = Path("scripts") / "github_settings.py"
 
 

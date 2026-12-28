@@ -15,9 +15,23 @@ changes (see the [README](README.md)).
 - The scripts work with repos on `<org>.ghe.com`.
 - `new --remote-url` sets the project's `origin` and links. Leave it out for an
   offline project.
+- Every project gets `scripts/github_settings.py`. It applies the GitHub
+  settings of the project's features after each sync and on each release.
+- `github_settings.py share-library` and `add-library` set up CI and Dependabot
+  access to private libraries.
 
 ### Changed
 
+- Every project gets Dependabot security pull requests, against `main`. If the
+  project has private dependencies, uncomment `registries` in the new `uv` entry
+  of `dependabot.yml`.
+- The rulesets named `security-automerge: ...` are renamed to `template: ...`.
+- Private dependencies can be in several accounts: each library has its own App,
+  key and workflow steps. On a sync conflict, a project whose libraries are all in
+  one account can keep its own steps, except in `image.yml`, where it takes the
+  template's side and fills in the new steps.
+- The `Dockerfile` takes the build secret `gitconfig`, a git config file, in
+  place of `gh_token`. Change your own `docker build --secret` commands.
 - `new` without a remote URL leaves out the GitHub links. It no longer asks for
   `repo` and `repo_owner`.
 - `new --set repo=` or `--set repo_owner=` also needs `--remote-url` or

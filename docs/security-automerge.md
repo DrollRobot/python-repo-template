@@ -126,16 +126,8 @@ The workflow and both scripts are written to work with a repo on
    uv run scripts/github_settings.py
    ```
 
-   It turns on Dependabot alerts and security updates, allows squash merges and
-   merge commits, and turns on Issues, where failure notices go. On public repos
-   it creates the rulesets it owns, or updates them when they differ from what
-   it sets. Private repos on GitHub Free have no rulesets, so it skips them and
-   says so.
-
-   It asks `y/n` before each change and shows the `gh` command it runs.
-   Settings that already match are not asked about. Answering `n` stops the
-   script, and it lists the changes it already made. `-y` answers every `y/n`
-   prompt.
+   [GitHub settings](github-settings.md) lists every setting it applies, and
+   says when it runs on its own.
 
 3. Reply `y` when it asks to register a GitHub App. It needs two pages in a
    browser on this computer. For each, the script prints the page's address
@@ -151,11 +143,6 @@ The workflow and both scripts are written to work with a repo on
    as the repo secret `RELEASE_APP_PRIVATE_KEY`. The key never touches your
    disk. The App has no
    permission to change workflow files.
-
-`new_release.py` runs the settings script on each release, and passes on its
-`-y`. `template_sync.py` runs it after `new` and `update`. If it fails or is
-stopped there, it prints the error and carries on. Right after `new` the GitHub repo usually does
-not exist yet, so that error is expected.
 
 Nothing runs until two things are true: the workflow file is on `main`, and the
 `RELEASE_APP_CLIENT_ID` variable exists. GitHub runs this kind of workflow from

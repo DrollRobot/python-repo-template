@@ -46,27 +46,32 @@ jobs:
           enable-cache: true
 
       # <template-only feature="private_repo_deps">
-      - name: Mint a token for private git deps
-        id: app-token
-        if: ${{ vars.GH_APP_CLIENT_ID != '' }}
+      # One pair of steps for each private library. `add-library` in
+      # scripts/github_settings.py prints the values. For each further library,
+      # copy both steps and give the copy its own id. Spell LIBRARY as the
+      # dependency's address in pyproject.toml, capitals included.
+      - name: Get a token for private library 1
+        id: library-1
+        if: ${{ vars.LIB_OWNER_LIBRARY_CLIENT_ID != '' }} #FIXME private library
         # pin the app token action to a specific commit. list version commits:
         # git ls-remote --tags https://github.com/actions/create-github-app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          client-id: ${{ vars.GH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: "" #FIXME github owner of private dependencies
-          repositories: private-repo-1, private-repo-2 #FIXME list private dependencies
+          github-api-url: https://api.github.com #FIXME private library
+          client-id: ${{ vars.LIB_OWNER_LIBRARY_CLIENT_ID }} #FIXME private library
+          private-key: ${{ secrets.LIB_OWNER_LIBRARY_APP_KEY }} #FIXME private library
+          owner: library-owner #FIXME private library
+          repositories: library #FIXME private library
 
-      - name: Authenticate git to private deps
-        if: ${{ steps.app-token.outputs.token != '' }}
+      - name: Let git read private library 1
+        if: ${{ steps.library-1.outputs.token != '' }}
         shell: bash
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TOKEN: ${{ steps.library-1.outputs.token }}
+          LIBRARY: github.com/library-owner/library #FIXME private library
         run: |
           git config --global \
-            url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf \
-            "https://github.com/"
+            "url.https://x-access-token:${TOKEN}@${LIBRARY}.insteadOf" "https://${LIBRARY}"
       # </template-only>
 
       - name: Sync dependencies

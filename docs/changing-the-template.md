@@ -49,8 +49,12 @@ can also list commands that run after every `new` and `update` while it is on
 after_sync = [{ run = ["uv", "run", "scripts/example.py"] }]
 ```
 
-They run in manifest order, after the bootstrap. A command that fails is
-reported and the rest still run; the exit code does not change. With
+`[base]` can list `after_sync` commands too (needs `manifest_format = 9`). They run in
+every project, before the features' commands.
+
+The commands run in manifest order, after the bootstrap. A command that fails is
+reported and the rest still run; the exit code does not change. A command whose
+Python script the project does not have is skipped. With
 `--no-bootstrap`, or when `update` leaves conflicts, they are printed to run by
 hand instead.
 

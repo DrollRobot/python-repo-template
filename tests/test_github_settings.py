@@ -8,6 +8,7 @@ run its server on 127.0.0.1 and play the browser's and GitHub's part over real H
 from __future__ import annotations
 
 import ast
+import base64
 import html
 import importlib.util
 import json
@@ -50,6 +51,7 @@ gs = _load_script()
 
 Key = tuple[str, str]
 RULESETS_URL = "/repos/o/r/rulesets?per_page=100&page=1"
+VARIABLES = "/repos/o/r/actions/variables/"
 GITHUB = "github.com"
 GHE = "octo.ghe.com"
 
@@ -165,6 +167,11 @@ def a_repo(**overrides: Any) -> Any:
 def by_name(rulesets: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Index rulesets by name."""
     return {ruleset["name"]: ruleset for ruleset in rulesets}
+
+
+def all_rulesets(app_id: int | None = 7) -> list[dict[str, Any]]:
+    """Every ruleset the script owns, with a release App by default."""
+    return [*gs.shared_rulesets(), gs.tag_create_ruleset(app_id)]
 
 
 def required_contexts(ruleset: dict[str, Any]) -> list[str]:
@@ -437,6 +444,211 @@ def test_read_repo_public_has_rulesets_without_plan_lookup() -> None:
 
 
 @pytest.mark.unit
+def test_a_missing_origin_is_its_own_error(tmp_path: Path) -> None:
+    # Only the plain run may skip on it, so it must be told apart from other errors.
+    with pytest.raises(gs.NoOrigin):
+        gs.resolve_repo(make_repo(tmp_path / "r", None))
+
+
+@pytest.mark.unit
+def test_checkout_root_from_a_subfolder(tmp_path: Path) -> None:
+    root = make_repo(tmp_path / "r", None)
+    (root / "sub").mkdir()
+    assert gs.checkout_root(root / "sub").samefile(root)
+
+
+@pytest.mark.unit
+def test_checkout_root_outside_a_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    with pytest.raises(gs.SettingsError, match="not in a git checkout"):
+        gs.checkout_root(tmp_path)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("where", [".template.toml", ".local/.template.toml"])
+def test_read_features_lists_the_ones_that_are_on(tmp_path: Path, where: str) -> None:
+    (tmp_path / where).parent.mkdir(exist_ok=True)
+    (tmp_path / where).write_text("[features]\nsecurity_policy = true\nlogging = false\n")
+    assert gs.read_features(tmp_path) == frozenset({"security_policy"})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("mkdocs", "on"), [("true", {"github_pages", "mkdocs"}), ("false", set())])
+def test_github_pages_needs_mkdocs(tmp_path: Path, mkdocs: str, on: set[str]) -> None:
+    text = f"[features]\ngithub_pages = true\nmkdocs = {mkdocs}\n"
+    (tmp_path / ".template.toml").write_text(text)
+    assert gs.read_features(tmp_path) == on
+
+
+@pytest.mark.unit
+def test_no_project_config_is_none(tmp_path: Path) -> None:
+    assert gs.read_features(tmp_path) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text", ["[features\n", "features = 3\n", '[features]\nsecurity_automerge = "true"\n']
+)
+def test_a_broken_project_config_is_an_error(tmp_path: Path, text: str) -> None:
+    (tmp_path / ".template.toml").write_text(text)
+    with pytest.raises(gs.SettingsError, match=r"\.template\.toml"):
+        gs.read_features(tmp_path)
+
+
+# <template-only>
+@pytest.mark.unit
+def test_the_template_repo_uses_every_features_settings(tmp_path: Path) -> None:
+    (tmp_path / "template.toml").write_text("")
+    assert gs.read_features(tmp_path) == {"security_automerge", "github_pages", "security_policy"}
+
+
+# </template-only>
+BASE_SETTINGS = ["security_updates", "Rulesets"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("features", "expected"),
+    [
+        (None, [*BASE_SETTINGS, "Release tags"]),
+        (frozenset(), [*BASE_SETTINGS, "Release tags"]),
+        (
+            frozenset({"security_automerge"}),
+            [*BASE_SETTINGS, "merge_methods", "issues", "app", "Release tags"],
+        ),
+        (frozenset({"github_pages"}), [*BASE_SETTINGS, "pages", "Release tags"]),
+        (frozenset({"security_policy"}), [*BASE_SETTINGS, "private_reporting", "Release tags"]),
+    ],
+)
+def test_apply_settings_by_feature(
+    monkeypatch: pytest.MonkeyPatch, features: frozenset[str] | None, expected: list[str]
+) -> None:
+    ran: list[str] = []
+    for name in ("security_updates", "merge_methods", "issues", "pages", "private_reporting"):
+        monkeypatch.setattr(gs, f"ensure_{name}", lambda gh, repo, name=name: ran.append(name))
+    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, title, wanted: ran.append(title))
+
+    def ensure_app(gh: Any, repo: Any) -> tuple[list[str], str | None]:
+        ran.append("app")
+        return [], None
+
+    monkeypatch.setattr(gs, "ensure_app", ensure_app)
+    on = features is not None and "security_automerge" in features
+    gh = FakeGh({("GET", VARIABLES + "RELEASE_APP_ID"): {"value": "7"}} if on else {})
+    assert gs.apply_settings(gh, a_repo(), features) == ([], None)
+    assert ran == expected
+
+
+PAGES = "/repos/o/r/pages"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("current", "method"), [(None, "POST"), ("legacy", "PUT"), ("workflow", None)]
+)
+def test_pages_are_built_by_github_actions(current: str | None, method: str | None) -> None:
+    if current is None:
+        gh = FakeGh(errors={("GET", PAGES): 404})
+    else:
+        gh = FakeGh({("GET", PAGES): {"build_type": current}})
+    lines = gs.ensure_pages(gh, a_repo())
+    changes = [(verb, path, body) for verb, path, body in gh.calls if verb != "GET"]
+    if method is None:
+        assert (lines, changes) == ([], [])
+    else:
+        assert changes == [(method, PAGES, {"build_type": "workflow"})]
+        assert len(lines) == 1
+
+
+@pytest.mark.unit
+def test_the_pages_prompt_says_the_site_is_public(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts = answers(monkeypatch, "y")
+    gs.ensure_pages(FakeGh(errors={("GET", PAGES): 404}), a_repo(private=True))
+    assert "public on the internet, even if the repo is private" in prompts[0]
+
+
+@pytest.mark.unit
+def test_pages_are_skipped_on_a_plan_without_them(capsys: pytest.CaptureFixture[str]) -> None:
+    gh = FakeGh()
+    assert gs.ensure_pages(gh, a_repo(private=True, plan_has_rulesets=False)) == []
+    assert gh.calls == []
+    assert "Skipped" in capsys.readouterr().out
+
+
+REPORTING = "/repos/o/r/private-vulnerability-reporting"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("enabled", [True, False])
+def test_private_reporting_is_turned_on(enabled: bool) -> None:
+    gh = FakeGh({("GET", REPORTING): {"enabled": enabled}})
+    lines = gs.ensure_private_reporting(gh, a_repo())
+    assert gh.count("PUT", REPORTING) == (0 if enabled else 1)
+    assert len(lines) == (0 if enabled else 1)
+
+
+@pytest.mark.unit
+def test_private_reporting_is_skipped_on_a_private_repo(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh = FakeGh()
+    assert gs.ensure_private_reporting(gh, a_repo(private=True)) == []
+    assert gh.calls == []
+    assert "Skipped" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_main_skips_a_repo_with_no_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(make_repo(tmp_path / "r", None))
+    monkeypatch.setattr(gs, "find_gh", lambda host: pytest.fail("looked for gh"))
+    assert gs.main([]) == 0
+    assert "Skipped" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("config", "argv", "code"),
+    [
+        # A project that says it has no GitHub repo is skipped, as one with no origin is.
+        ('[values]\ngithub_host = "none"\n', [], 0),
+        ('[values]\ngithub_host = "none"\n', ["share-library"], 1),
+        ('[values]\ngithub_host = "github.com"\n', [], 1),
+        (None, [], 1),
+    ],
+)
+def test_main_with_an_origin_on_another_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: str | None,
+    argv: list[str],
+    code: int,
+) -> None:
+    root = make_repo(tmp_path / "r", "https://gitlab.com/o/r.git")
+    if config is not None:
+        (root / ".template.toml").write_text(config)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(gs, "find_gh", lambda host: pytest.fail("looked for gh"))
+    assert gs.main(argv) == code
+
+
+@pytest.mark.unit
+def test_main_reads_the_config_before_any_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(tmp_path / "r", "https://github.com/o/r.git")
+    (root / ".template.toml").write_text("[features\n")
+    monkeypatch.chdir(root)
+    gh = FakeGh()
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
+    monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
+    assert gs.main([]) == 1
+    assert [verb for verb, _, _ in gh.calls if verb != "GET"] == []
+    assert ".template.toml" in capsys.readouterr().err
+
+
+@pytest.mark.unit
 def test_ensure_security_updates_turns_both_on() -> None:
     gh = FakeGh(
         errors={
@@ -507,20 +719,23 @@ def test_ensure_merge_methods_changes_nothing_when_allowed() -> None:
 
 
 @pytest.mark.unit
-def test_desired_rulesets_without_app_skips_tag_creation() -> None:
-    names = [r["name"] for r in gs.desired_rulesets(None)]
-    assert names == [
-        "security-automerge: main",
-        "security-automerge: develop",
-        "security-automerge: tag protect",
+def test_shared_rulesets_are_the_ones_that_need_no_app() -> None:
+    names = [r["name"] for r in gs.shared_rulesets()]
+    assert names == ["template: main", "template: develop", "template: tag protect"]
+
+
+@pytest.mark.unit
+def test_tag_create_without_an_app_exempts_only_admins() -> None:
+    assert gs.tag_create_ruleset(None)["bypass_actors"] == [
+        {"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}
     ]
 
 
 @pytest.mark.unit
 def test_desired_rulesets_branch_rules() -> None:
-    rulesets = by_name(gs.desired_rulesets(7))
+    rulesets = by_name(all_rulesets())
     for branch in ("main", "develop"):
-        ruleset = rulesets[f"security-automerge: {branch}"]
+        ruleset = rulesets[f"template: {branch}"]
         assert ruleset["target"] == "branch"
         assert ruleset["enforcement"] == "active"
         assert ruleset["conditions"]["ref_name"]["include"] == [f"refs/heads/{branch}"]
@@ -543,8 +758,8 @@ def test_desired_rulesets_branch_rules() -> None:
 
 @pytest.mark.unit
 def test_desired_rulesets_tags() -> None:
-    rulesets = by_name(gs.desired_rulesets(7))
-    create = rulesets["security-automerge: tag create"]
+    rulesets = by_name(all_rulesets())
+    create = rulesets["template: tag create"]
     assert create["target"] == "tag"
     assert create["conditions"]["ref_name"]["include"] == ["refs/tags/v*"]
     assert {(a["actor_type"], a["actor_id"]) for a in create["bypass_actors"]} == {
@@ -552,7 +767,7 @@ def test_desired_rulesets_tags() -> None:
         ("Integration", 7),
     }
     assert {r["type"] for r in create["rules"]} == {"creation"}
-    protect = rulesets["security-automerge: tag protect"]
+    protect = rulesets["template: tag protect"]
     assert protect["conditions"]["ref_name"]["include"] == ["refs/tags/v*"]
     assert {r["type"] for r in protect["rules"]} == {"update", "deletion"}
     assert protect["bypass_actors"] == []
@@ -575,17 +790,13 @@ def serve_rulesets(
 
 @pytest.mark.unit
 def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
-    main = by_name(gs.desired_rulesets(7))["security-automerge: main"]
+    main = by_name(all_rulesets())["template: main"]
     other = {"name": "someone else's", "bypass_actors": []}
     existing, details = serve_rulesets([main, other])
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    lines = gs.ensure_rulesets(gh, a_repo(), 7)
+    lines = gs.ensure_rulesets(gh, a_repo(), "Rulesets", all_rulesets())
     posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
-    assert posted == [
-        "security-automerge: develop",
-        "security-automerge: tag create",
-        "security-automerge: tag protect",
-    ]
+    assert posted == ["template: develop", "template: tag protect", "template: tag create"]
     assert len(lines) == 3
     assert not [call for call in gh.calls if call[0] in ("PUT", "DELETE", "PATCH")]
 
@@ -594,39 +805,92 @@ def test_ensure_rulesets_creates_only_missing_and_leaves_others() -> None:
 def test_ensure_rulesets_changes_nothing_when_all_exist() -> None:
     # GitHub fills in fields and defaults of its own; those are no reason to update.
     existing, details = serve_rulesets(
-        gs.desired_rulesets(7), source="o/r", current_user_can_bypass="always"
+        all_rulesets(), source="o/r", current_user_can_bypass="always"
     )
     pull = details[("GET", "/repos/o/r/rulesets/1")]["rules"][0]["parameters"]
     pull["allowed_merge_methods"] = ["merge", "squash", "rebase"]
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    assert gs.ensure_rulesets(gh, a_repo(), 7) == []
+    assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", all_rulesets()) == []
     assert not [call for call in gh.calls if call[0] != "GET"]
 
 
 @pytest.mark.unit
 def test_ensure_rulesets_updates_an_owned_ruleset_that_differs() -> None:
-    wanted = gs.desired_rulesets(7)
+    wanted = all_rulesets()
     old = [json.loads(json.dumps(ruleset)) for ruleset in wanted]
     # An older App in the tag create bypass list, and main from before it was strict.
-    old[2]["bypass_actors"][1]["actor_id"] = 3
+    old[3]["bypass_actors"][1]["actor_id"] = 3
     old[0]["rules"][1]["parameters"]["strict_required_status_checks_policy"] = False
     existing, details = serve_rulesets(old)
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    lines = gs.ensure_rulesets(gh, a_repo(), 7)
+    lines = gs.ensure_rulesets(gh, a_repo(), "Rulesets", wanted)
     puts = [(path, body) for method, path, body in gh.calls if method == "PUT"]
-    assert puts == [("/repos/o/r/rulesets/1", wanted[0]), ("/repos/o/r/rulesets/3", wanted[2])]
+    assert puts == [("/repos/o/r/rulesets/1", wanted[0]), ("/repos/o/r/rulesets/4", wanted[3])]
     assert lines == [
-        "updated ruleset 'security-automerge: main'",
-        "updated ruleset 'security-automerge: tag create'",
+        "updated ruleset 'template: main'",
+        "updated ruleset 'template: tag create'",
     ]
     assert not [call for call in gh.calls if call[0] == "POST"]
 
 
 @pytest.mark.unit
-def test_ensure_rulesets_never_reads_or_changes_other_rulesets() -> None:
-    existing, details = serve_rulesets([*gs.desired_rulesets(7), {"name": "someone else's"}])
+def test_an_old_ruleset_is_renamed_in_place() -> None:
+    main = gs.shared_rulesets()[0]
+    existing, details = serve_rulesets([{**main, "name": "security-automerge: main"}])
     gh = FakeGh({("GET", RULESETS_URL): existing, **details})
-    assert gs.ensure_rulesets(gh, a_repo(), 7) == []
+    lines = gs.ensure_rulesets(gh, a_repo(), "Rulesets", [main])
+    assert gh.body_of("PUT", "/repos/o/r/rulesets/1") == main
+    assert gh.count("POST", "/repos/o/r/rulesets") == 0
+    assert lines == ["renamed ruleset 'security-automerge: main' to 'template: main'"]
+
+
+@pytest.mark.unit
+def test_both_ruleset_names_updates_the_new_one_and_warns(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    main = gs.shared_rulesets()[0]
+    existing, details = serve_rulesets([{**main, "name": "security-automerge: main"}, main])
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
+    assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", [main]) == []
+    assert "'security-automerge: main'" in capsys.readouterr().err
+    assert [method for method, _, _ in gh.calls if method != "GET"] == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("features", "stored", "app_id", "manage", "warns"),
+    [
+        # The feature is off: only admins are exempt, even if an App is left over.
+        (frozenset(), {"RELEASE_APP_ID": "7"}, None, True, False),
+        (frozenset({"security_automerge"}), {"RELEASE_APP_ID": "7"}, 7, True, False),
+        (frozenset({"security_automerge"}), {}, None, False, True),
+        # No project config in this checkout: never take an App's exemption away.
+        (None, {"RELEASE_APP_ID": "7"}, None, False, False),
+        (None, {"RELEASE_APP_CLIENT_ID": "Iv1"}, None, False, False),
+        (None, {}, None, True, False),
+    ],
+)
+def test_tag_create_plan(
+    features: frozenset[str] | None,
+    stored: dict[str, str],
+    app_id: int | None,
+    manage: bool,
+    warns: bool,
+) -> None:
+    names = ("RELEASE_APP_ID", "RELEASE_APP_CLIENT_ID")
+    gh = FakeGh(
+        {("GET", VARIABLES + name): {"value": value} for name, value in stored.items()},
+        {("GET", VARIABLES + name): 404 for name in names if name not in stored},
+    )
+    plan = gs.tag_create_plan(gh, a_repo(), features)
+    assert (plan.app_id, plan.manage, plan.warning is not None) == (app_id, manage, warns)
+
+
+@pytest.mark.unit
+def test_ensure_rulesets_never_reads_or_changes_other_rulesets() -> None:
+    existing, details = serve_rulesets([*all_rulesets(), {"name": "someone else's"}])
+    gh = FakeGh({("GET", RULESETS_URL): existing, **details})
+    assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", all_rulesets()) == []
     assert gh.count("GET", f"/repos/o/r/rulesets/{len(existing)}") == 0
 
 
@@ -636,7 +900,7 @@ def test_ensure_rulesets_skips_without_rulesets_and_says_so(
 ) -> None:
     gh = FakeGh()
     repo = a_repo(private=True, plan_has_rulesets=False, plan="free")
-    assert gs.ensure_rulesets(gh, repo, None) == []
+    assert gs.ensure_rulesets(gh, repo, "Rulesets", gs.shared_rulesets()) == []
     assert "private repos on GitHub Free have no rulesets" in capsys.readouterr().out
     assert gh.calls == []
 
@@ -648,6 +912,9 @@ def test_main_prints_a_loud_error_and_exits_1(
     def refuse(host: str) -> Any:
         raise gs.SettingsError("gh is not installed")
 
+    # A new project has no origin remote yet, and its tests must pass there too.
+    monkeypatch.setattr(gs, "checkout_root", lambda cwd: cwd)
+    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "find_gh", refuse)
     assert gs.main([]) == 1
     assert capsys.readouterr().err.startswith("ERROR: GitHub settings not applied:")
@@ -671,14 +938,17 @@ def test_main_prints_each_change_and_counts_them(
 def test_main_says_when_nothing_changed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr(gs, "read_features", lambda root: frozenset())
     monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
+    # The tests must pass from a copy of the files that is not a git checkout too.
+    monkeypatch.setattr(gs, "checkout_root", lambda cwd: cwd)
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_merge_methods", lambda gh, repo: [])
     monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: [])
-    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, app_id: [])
+    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, title, wanted: [])
     assert gs.main([]) == 0
     assert "GitHub settings already match" in capsys.readouterr().out
 
@@ -718,7 +988,7 @@ def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free(
     gh = FakeGh({("GET", "/repos/o/r"): body}, {("GET", "/users/o"): 404})
     repo = gs.read_repo(gh, "o/r")
     assert repo.plan_has_rulesets is False
-    assert gs.ensure_rulesets(FakeGh(), repo, None) == []
+    assert gs.ensure_rulesets(FakeGh(), repo, "Rulesets", gs.shared_rulesets()) == []
     out = capsys.readouterr().out
     assert "plan not confirmed" in out
     assert "Free" not in out
@@ -726,27 +996,27 @@ def test_read_repo_unknown_plan_skips_rulesets_but_is_not_called_free(
 
 @pytest.mark.unit
 def test_ensure_rulesets_reads_every_page_of_existing_rulesets() -> None:
-    wanted = by_name(gs.desired_rulesets(None))
+    wanted = by_name(gs.shared_rulesets())
     first = [{"id": 1000 + i, "name": f"other {i}"} for i in range(99)]
-    first.append({"id": 1, "name": "security-automerge: main"})
+    first.append({"id": 1, "name": "template: main"})
     gh = FakeGh(
         {
             ("GET", RULESETS_URL): first,
             ("GET", "/repos/o/r/rulesets?per_page=100&page=2"): [
-                {"id": 2, "name": "security-automerge: develop"}
+                {"id": 2, "name": "template: develop"}
             ],
-            ("GET", "/repos/o/r/rulesets/1"): wanted["security-automerge: main"],
-            ("GET", "/repos/o/r/rulesets/2"): wanted["security-automerge: develop"],
+            ("GET", "/repos/o/r/rulesets/1"): wanted["template: main"],
+            ("GET", "/repos/o/r/rulesets/2"): wanted["template: develop"],
         }
     )
-    gs.ensure_rulesets(gh, a_repo(), None)
+    gs.ensure_rulesets(gh, a_repo(), "Rulesets", gs.shared_rulesets())
     posted = [body["name"] for method, _, body in gh.calls if method == "POST"]
-    assert posted == ["security-automerge: tag protect"]
+    assert posted == ["template: tag protect"]
 
 
 @pytest.mark.unit
 def test_app_name_is_short_and_clean() -> None:
-    name = gs.app_name("my_very_long_repository_name_x", "a1b2c3")
+    name = gs.app_name("my_very_long_repository_name_x", "release", "a1b2c3")
     assert name == "my-very-long-reposi-release-a1b2c3"
     assert len(name) <= 34
     assert re.fullmatch(r"[A-Za-z0-9-]+", name)
@@ -754,7 +1024,7 @@ def test_app_name_is_short_and_clean() -> None:
 
 @pytest.mark.unit
 def test_app_manifest_permissions() -> None:
-    manifest = gs.app_manifest(a_repo(), "http://127.0.0.1:5/done", "n")
+    manifest = gs.app_manifest(a_repo(), "http://127.0.0.1:5/done", "n", gs.RELEASE_APP.permissions)
     assert manifest["default_permissions"] == {
         "contents": "write",
         "pull_requests": "write",
@@ -1124,11 +1394,9 @@ def test_create_app_uses_the_repos_host(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.unit
 def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
     # The Actions app has another id on each host. Only its checks may count.
-    listed = {("GET", RULESETS_URL): [], ("GET", "/apps/github-actions"): {"id": 42}}
-    gh = FakeGh(listed, host=GHE)
-    gs.ensure_rulesets(gh, a_repo(host=GHE), None)
-    body = next(body for method, _, body in gh.calls if method == "POST")
-    checks = next(r for r in body["rules"] if r["type"] == "required_status_checks")
+    gh = FakeGh({("GET", "/apps/github-actions"): {"id": 42}}, host=GHE)
+    main = gs.shared_rulesets(gs.actions_app_id(gh))[0]
+    checks = next(r for r in main["rules"] if r["type"] == "required_status_checks")
     assert checks["parameters"]["required_status_checks"] == [
         {"context": "CI summary", "integration_id": 42}
     ]
@@ -1137,10 +1405,9 @@ def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("reply", [None, {}, {"id": None}, {"id": "x"}, []])
 def test_an_actions_app_reply_without_an_id_is_a_settings_error(reply: object) -> None:
-    gh = FakeGh({("GET", RULESETS_URL): [], ("GET", "/apps/github-actions"): reply}, host=GHE)
+    gh = FakeGh({("GET", "/apps/github-actions"): reply}, host=GHE)
     with pytest.raises(gs.SettingsError, match=r"octo\.ghe\.com.*GitHub Actions app"):
-        gs.ensure_rulesets(gh, a_repo(host=GHE), None)
-    assert [method for method, _, _ in gh.calls if method != "GET"] == []
+        gs.actions_app_id(gh)
 
 
 @pytest.mark.unit
@@ -1234,7 +1501,10 @@ def test_create_app_shows_each_command_without_the_key_or_code(
 def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) -> list[Any]:
     """Fake everything ``main`` touches; return the list that records ``create_app`` calls."""
     created: list[Any] = []
+    monkeypatch.setattr(gs, "read_features", lambda root: frozenset({"security_automerge"}))
     monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
+    # The tests must pass from a copy of the files that is not a git checkout too.
+    monkeypatch.setattr(gs, "checkout_root", lambda cwd: cwd)
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(
@@ -1244,7 +1514,9 @@ def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) 
     monkeypatch.setattr(gs, "ensure_issues", lambda gh, repo: [])
     monkeypatch.setattr(gs, "app_missing", lambda gh, repo: missing)
     monkeypatch.setattr(
-        gs, "ensure_rulesets", lambda gh, repo, app_id: [gs.applied("created ruleset x")]
+        gs,
+        "ensure_rulesets",
+        lambda gh, repo, title, wanted: [gs.applied("created ruleset x")],
     )
     monkeypatch.setattr(gs, "create_app", lambda gh, repo: created.append(repo))
     monkeypatch.setattr(gs.sys, "stdin", type("Stdin", (), {"isatty": lambda self: tty})())
@@ -1285,8 +1557,8 @@ def test_main_no_at_the_app_stops_and_lists_what_was_done(
     assert created == []
     assert "Aborted by user." in shown.err
     assert "NOT undone:\n  - turned on alerts\n" in shown.out
-    # Nothing after the stop runs.
-    assert "created ruleset x" not in shown.out
+    # Nothing after the stop runs: only the first group of rulesets was made.
+    assert shown.out.count("  - created ruleset x") == 1
 
 
 @pytest.mark.unit
@@ -1342,13 +1614,14 @@ def test_main_gives_the_rulesets_the_app_id_from_the_variable(
     _main_setup(monkeypatch, False, [])
     monkeypatch.setattr(gs, "find_gh", lambda host: gh)
 
-    def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
-        seen.append(app_id)
+    def fake_rulesets(g: Any, repo: Any, title: str, wanted: Any) -> list[str]:
+        seen.append((title, wanted))
         return []
 
     monkeypatch.setattr(gs, "ensure_rulesets", fake_rulesets)
     assert gs.main([]) == 0
-    assert seen == [7]
+    assert [title for title, _ in seen] == ["Rulesets", "Release tags"]
+    assert seen[1][1] == [gs.tag_create_ruleset(7)]
     assert not [call for call in gh.calls if "installations" in call[1]]
 
 
@@ -1367,16 +1640,17 @@ def test_main_warns_and_exits_0_when_the_installations_list_is_refused(
     _main_setup(monkeypatch, False, [])
     monkeypatch.setattr(gs, "find_gh", lambda host: gh)
 
-    def fake_rulesets(g: Any, repo: Any, app_id: Any) -> list[str]:
-        seen.append(app_id)
+    def fake_rulesets(g: Any, repo: Any, title: str, wanted: Any) -> list[str]:
+        seen.append((title, wanted))
         return []
 
     monkeypatch.setattr(gs, "ensure_rulesets", fake_rulesets)
     assert gs.main([]) == 0
     shown = capsys.readouterr()
-    assert seen == [None]
+    # Without the App's id the tag create ruleset is left alone.
+    assert [title for title, _ in seen] == ["Rulesets"]
     assert "turned on alerts" in shown.out
-    assert "App id unknown, 'tag create' ruleset skipped" in shown.err
+    assert "App id unknown, 'tag create' ruleset left alone" in shown.err
 
 
 CLIENT_ID = ("GET", "/repos/o/r/actions/variables/RELEASE_APP_CLIENT_ID")
@@ -1430,6 +1704,656 @@ def test_create_app_warns_when_the_install_check_is_refused(
     err = capsys.readouterr().err
     assert "could not confirm the App install" in err
     assert "https://github.com/apps/my-app/installations/new" in err
+
+
+# --- libraries -----------------------------------------------------------------------
+
+OPENSSL = shutil.which("openssl")
+VARIABLES_PAGE = "/repos/o/r/actions/variables?per_page=30&page={}"
+PAT_SECRET = ("GET", "/repos/o/r/dependabot/secrets/DEPENDABOT_PAT_OCTO")
+DEPS_ON = frozenset({"private_repo_deps"})
+
+
+def terminal(monkeypatch: pytest.MonkeyPatch, tty: bool = True) -> None:
+    """Make standard input a terminal, or not."""
+    monkeypatch.setattr(gs.sys, "stdin", type("Stdin", (), {"isatty": lambda self: tty})())
+
+
+def pem(body: bytes, label: str = "RSA PRIVATE KEY") -> str:
+    """A PEM file with this content and label."""
+    return f"-----BEGIN {label}-----\n{base64.b64encode(body).decode()}\n-----END {label}-----\n"
+
+
+# SEQUENCE { version 0, modulus 0x00c1, exponent 65537 }: the start of a real key's content.
+KEY = pem(bytes.fromhex("300c 020100 020200c1 0203010001"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("text", "names"),
+    [
+        (
+            "octo-org/my-lib",
+            (
+                "LIB_OCTO_ORG_MY_LIB_CLIENT_ID",
+                "LIB_OCTO_ORG_MY_LIB_APP_KEY",
+                "LIB_OCTO_ORG_MY_LIB_KEY_FINGERPRINT",
+                "DEPENDABOT_PAT_OCTO_ORG",
+            ),
+        ),
+        (
+            "acme.ghe.com/team/lib.x",
+            (
+                "LIB_ACME_TEAM_LIB_X_CLIENT_ID",
+                "LIB_ACME_TEAM_LIB_X_APP_KEY",
+                "LIB_ACME_TEAM_LIB_X_KEY_FINGERPRINT",
+                "DEPENDABOT_PAT_ACME_TEAM",
+            ),
+        ),
+    ],
+)
+def test_library_names(text: str, names: tuple[str, ...]) -> None:
+    got = gs.library_names(gs.parse_library(text))
+    assert (got.client_id, got.key, got.fingerprint, got.pat) == names
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "text",
+    [
+        "lib",
+        "o/.git",
+        "gitlab.com/o/r",
+        "a/b/c/d",
+        "o/",
+        "o/r x",
+        "https://github.com/o/r",
+        "-x/r",
+        "o/..",
+    ],
+)
+def test_parse_library_refuses(text: str) -> None:
+    with pytest.raises(gs.SettingsError, match=r"\[HOST/\]OWNER/LIBRARY"):
+        gs.parse_library(text)
+
+
+@pytest.mark.unit
+def test_library_address_always_names_the_host() -> None:
+    assert gs.parse_library("o/r").address == "github.com/o/r"
+    assert gs.parse_library("Acme.ghe.com/o/r").address == "acme.ghe.com/o/r"
+    # As in a clone address. GitHub allows no repo name that ends in .git.
+    assert gs.parse_library("o/r.git").address == "github.com/o/r"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("owner", ["octo-org", "a" * 39])
+def test_pat_form_url_fills_in_the_form(owner: str) -> None:
+    url = urllib.parse.urlsplit(gs.pat_form_url("github.com", owner))
+    query = dict(urllib.parse.parse_qsl(url.query))
+    assert (url.netloc, url.path) == ("github.com", "/settings/personal-access-tokens/new")
+    assert (query["target_name"], query["expires_in"], query["contents"]) == (owner, "366", "read")
+    assert len(query["name"]) <= 40
+
+
+@pytest.mark.unit
+def test_api_url() -> None:
+    assert gs.api_url("github.com") == "https://api.github.com"
+    assert gs.api_url("acme.ghe.com") == "https://api.acme.ghe.com"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(OPENSSL is None, reason="needs openssl")
+def test_key_fingerprint_matches_openssl(tmp_path: Path) -> None:
+    assert OPENSSL is not None
+    path = tmp_path / "key.pem"
+
+    def openssl(*args: str, stdin: bytes | None = None) -> bytes:
+        done = subprocess.run(  # noqa: S603
+            [str(OPENSSL), *args], input=stdin, capture_output=True, check=True
+        )
+        return done.stdout
+
+    try:
+        openssl("genrsa", "-traditional", "-out", str(path), "2048")
+    except subprocess.CalledProcessError:
+        pytest.skip("this openssl has no genrsa -traditional")
+    der = openssl("rsa", "-in", str(path), "-pubout", "-outform", "DER")
+    digest = openssl("sha256", "-binary", stdin=der)
+    assert gs.key_fingerprint(gs.read_key(path)) == f"SHA256:{base64.b64encode(digest).decode()}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "",
+        pem(b"HIDDEN", "PUBLIC KEY"),
+        pem(b"HIDDEN", "PRIVATE KEY"),
+        pem(b"HIDDEN"),
+        KEY.replace("MAwC", "HIDDEN!"),
+        # Cut short, as by a download that stopped.
+        pem(bytes.fromhex("300c 020100 020200c1 0203")),
+    ],
+    ids=["missing", "empty", "public", "pkcs8", "not-der", "not-base64", "cut-short"],
+)
+def test_read_key_refuses_other_files(tmp_path: Path, content: str | None) -> None:
+    path = tmp_path / "key.pem"
+    if content is not None:
+        path.write_text(content)
+    with pytest.raises(gs.SettingsError, match=r"key\.pem") as caught:
+        gs.read_key(path)
+    for part in ("HIDDEN", base64.b64encode(b"HIDDEN").decode()):
+        assert part not in str(caught.value)
+
+
+def _share(
+    monkeypatch: pytest.MonkeyPatch, gh: FakeGh, repo: Any = None, key: str = "PEMSECRET"
+) -> tuple[list[str], dict[str, Any]]:
+    """Run ``share_library`` with GitHub's part faked; return the pages shown and the manifest.
+
+    The task shown with the last page is added to the manifest's dict as ``task``.
+    """
+    got: dict[str, Any] = {}
+
+    def fake_receive(visit_page: Any, post_url: str, manifest: Any, wait: float) -> str:
+        got.update(post_url=post_url, manifest=manifest)
+        return "CODE"
+
+    monkeypatch.setattr(gs, "receive_code", fake_receive)
+    gh.responses[("POST", "/app-manifests/CODE/conversions")] = {**CONVERSION, "pem": key}
+    gh.responses.setdefault(INSTALLATIONS, INSTALLED)
+    opened: list[str] = []
+    tasks: list[str] = []
+
+    def visit_page(url: str, task: str) -> None:
+        opened.append(url)
+        tasks.append(task)
+
+    gs.share_library(gh, repo or a_repo(private=True), visit_page=visit_page)
+    got["task"] = tasks[-1]
+    return opened, got
+
+
+@pytest.mark.unit
+def test_share_library_asks_to_delete_the_key_nobody_has(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # GitHub makes a key with each new App. It refuses to delete an App's only key, so the
+    # project's key has to come first.
+    terminal(monkeypatch)
+    _, got = _share(monkeypatch, FakeGh(), key=KEY)
+    task = got["task"]
+    assert gs.key_fingerprint(KEY) in task
+    assert task.index("Generate a private key") < task.index("delete the key")
+    shown = capsys.readouterr()
+    assert KEY.splitlines()[1] not in shown.out + shown.err + task
+
+
+@pytest.mark.unit
+def test_share_library_later_runs_ask_to_delete_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch)
+    _, got = _share(monkeypatch, FakeGh(dict(REGISTERED)))
+    assert "delete" not in got["task"]
+
+
+REGISTERED = {
+    ("GET", VARIABLES + "LIBRARY_APP_CLIENT_ID"): {"value": "Iv1"},
+    ("GET", VARIABLES + "LIBRARY_APP_ID"): {"value": "7"},
+    ("GET", VARIABLES + "LIBRARY_APP_SLUG"): {"value": "my-app"},
+}
+
+
+@pytest.mark.unit
+def test_share_library_registers_a_read_only_app(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    terminal(monkeypatch)
+    gh = FakeGh()
+    opened, got = _share(monkeypatch, gh)
+    assert got["manifest"]["default_permissions"] == {"contents": "read"}
+    assert got["manifest"]["public"] is False
+    assert got["manifest"]["name"].startswith("r-read-")
+    assert opened == [
+        "https://github.com/apps/my-app/installations/new",
+        "https://github.com/settings/apps/my-app",
+    ]
+    stored = {args[2]: args[-1] for args, _ in gh.runs}
+    assert stored == {
+        "LIBRARY_APP_CLIENT_ID": "Iv1",
+        "LIBRARY_APP_ID": "7",
+        "LIBRARY_APP_SLUG": "my-app",
+    }
+    assert {args[0] for args, _ in gh.runs} == {"variable"}
+    shown = capsys.readouterr()
+    assert "PEMSECRET" not in shown.out + shown.err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "page", "address"),
+    [
+        ({}, "https://github.com/settings/apps/my-app", "o/r"),
+        (
+            {"owner_type": "Organization", "host": GHE},
+            "https://octo.ghe.com/organizations/o/settings/apps/my-app",
+            "octo.ghe.com/o/r",
+        ),
+    ],
+)
+def test_share_library_with_an_app_only_makes_a_key(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    overrides: dict[str, Any],
+    page: str,
+    address: str,
+) -> None:
+    terminal(monkeypatch)
+    org_list = ("GET", "/orgs/o/installations?per_page=100&page=1")
+    gh = FakeGh({**REGISTERED, org_list: INSTALLED})
+    opened, got = _share(monkeypatch, gh, a_repo(private=True, **overrides))
+    assert opened == [page]
+    assert "manifest" not in got
+    assert gh.runs == []
+    out = capsys.readouterr().out
+    assert gs.pat_form_url(overrides.get("host", GITHUB), "o") in out
+    assert out.rstrip().endswith(
+        f"uv run scripts/github_settings.py add-library {address} --client-id Iv1 --key-file <path>"
+    )
+
+
+@pytest.mark.unit
+def test_share_library_installs_an_app_that_was_left_uninstalled(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An earlier run stopped after it registered the App.
+    terminal(monkeypatch)
+    gh = FakeGh({**REGISTERED, INSTALLATIONS: {}})
+    opened: list[str] = []
+
+    def visit_page(url: str, task: str) -> None:
+        opened.append(url)
+        gh.responses[INSTALLATIONS] = INSTALLED
+
+    gs.share_library(gh, a_repo(private=True), visit_page=visit_page)
+    assert opened[0] == "https://github.com/apps/my-app/installations/new"
+    # The App may be gone. Then the install page never works, so say how to start over.
+    assert "delete the LIBRARY_APP_CLIENT_ID variable" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+def test_share_library_refuses_a_public_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch)
+    gh = FakeGh()
+    with pytest.raises(gs.SettingsError, match="public"):
+        gs.share_library(gh, a_repo())
+    assert gh.events == []
+
+
+@pytest.mark.unit
+def test_share_library_needs_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch, tty=False)
+    gh = FakeGh()
+    with pytest.raises(gs.SettingsError, match="terminal"):
+        gs.share_library(gh, a_repo(private=True))
+    assert gh.runs == []
+
+
+def _add(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    gh: FakeGh,
+    pat: str | None = "",
+    library: str = "octo/lib",
+    features: frozenset[str] | None = DEPS_ON,
+    repo: Any = None,
+    tty: bool = True,
+) -> tuple[Path, list[str]]:
+    """Run ``add_library``, with ``pat`` pasted, or a closed input when None.
+
+    Returns:
+        The key file's path and the pages shown.
+    """
+    terminal(monkeypatch, tty)
+
+    def fake_getpass(prompt: str) -> str:
+        if pat is None:
+            raise EOFError
+        return pat
+
+    monkeypatch.setattr("getpass.getpass", fake_getpass)
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(KEY)
+    opened: list[str] = []
+    gs.add_library(
+        gh,
+        repo or a_repo(),
+        gs.parse_library(library),
+        "Iv9",
+        key_file,
+        features,
+        visit_page=lambda url, task: opened.append(url),
+    )
+    return key_file, opened
+
+
+@pytest.mark.unit
+def test_add_library_stores_the_key_and_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    key_file, opened = _add(monkeypatch, tmp_path, gh, pat=" PATVALUE\n")
+    to_repo = ("--repo", "github.com/o/r")
+    fingerprint = f"github.com/octo/lib {gs.key_fingerprint(KEY)}"
+    assert gh.runs == [
+        (("secret", "set", "LIB_OCTO_LIB_APP_KEY", *to_repo), KEY),
+        (("secret", "set", "LIB_OCTO_LIB_APP_KEY", *to_repo, "--app", "dependabot"), KEY),
+        (("variable", "set", "LIB_OCTO_LIB_CLIENT_ID", *to_repo, "--body", "Iv9"), None),
+        (
+            ("variable", "set", "LIB_OCTO_LIB_KEY_FINGERPRINT", *to_repo, "--body", fingerprint),
+            None,
+        ),
+        (("secret", "set", "DEPENDABOT_PAT_OCTO", "--app", "dependabot", *to_repo), "PATVALUE"),
+    ]
+    assert opened == [gs.pat_form_url(GITHUB, "octo")]
+    assert not key_file.exists()
+    shown = capsys.readouterr()
+    for secret in ("PATVALUE", KEY.splitlines()[1]):
+        assert secret not in shown.out + shown.err
+    replace = "gh secret set DEPENDABOT_PAT_OCTO --app dependabot --repo github.com/o/r"
+    after_storing = shown.out.split("stored the PAT", 1)[1]
+    assert replace in after_storing
+
+
+@pytest.mark.unit
+def test_add_library_can_keep_the_key_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    prompts = answers(monkeypatch, "y", "n")
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    key_file, _ = _add(monkeypatch, tmp_path, gh, pat="PATVALUE")
+    assert key_file.read_text() == KEY
+    assert "key.pem" in prompts[1]
+    assert gh.runs[-1][1] == "PATVALUE"
+
+
+@pytest.mark.unit
+def test_add_library_goes_on_when_the_input_closes_at_the_key_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answers(monkeypatch, "y")  # then the input is closed
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    key_file, _ = _add(monkeypatch, tmp_path, gh, pat=None)
+    assert key_file.exists()
+    assert "client-id: ${{ vars.LIB_OCTO_LIB_CLIENT_ID }}" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_add_library_goes_on_when_the_input_closes_at_the_pat_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    terminal(monkeypatch)
+    answers(monkeypatch, "y", "n")  # then the real page prompt finds the input closed
+    monkeypatch.setattr("getpass.getpass", lambda prompt: pytest.fail("asked for the PAT"))
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(KEY)
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    gs.add_library(gh, a_repo(), gs.parse_library("octo/lib"), "Iv9", key_file, DEPS_ON)
+    assert len(gh.runs) == 4
+    assert "no PAT stored" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("client_id", ["", "<id>", "Iv1 x", "-x", "SHA256:abc="])
+def test_add_library_refuses_text_that_is_no_client_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, client_id: str
+) -> None:
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(KEY)
+    gh = FakeGh()
+    with pytest.raises(gs.SettingsError, match="client id"):
+        gs.add_library(gh, a_repo(), gs.parse_library("o/lib"), client_id, key_file, DEPS_ON)
+    assert gh.events == []
+
+
+@pytest.mark.unit
+def test_add_library_no_stops_before_anything_is_stored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answers(monkeypatch, "n")
+    gh = FakeGh()
+    with pytest.raises(gs.Aborted):
+        _add(monkeypatch, tmp_path, gh)
+    assert gh.runs == []
+    assert (tmp_path / "key.pem").exists()
+
+
+@pytest.mark.unit
+def test_add_library_with_a_stored_pat_asks_for_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh({PAT_SECRET: {"name": "DEPENDABOT_PAT_OCTO"}})
+    _, opened = _add(monkeypatch, tmp_path, gh, pat="UNUSED")
+    assert opened == []
+    assert len(gh.runs) == 4
+    out = capsys.readouterr().out
+    assert "The person who created the PAT must add octo/lib to it" in out
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pat", ["", "  ", None])
+def test_add_library_goes_on_without_a_pat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pat: str | None,
+) -> None:
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    _add(monkeypatch, tmp_path, gh, pat=pat)
+    assert len(gh.runs) == 4
+    shown = capsys.readouterr()
+    assert "Dependabot cannot update the project's Python dependencies" in shown.err
+    later = "gh secret set DEPENDABOT_PAT_OCTO --app dependabot --repo github.com/o/r"
+    assert later in shown.out
+
+
+@pytest.mark.unit
+def test_add_library_without_a_terminal_skips_the_pat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    _, opened = _add(monkeypatch, tmp_path, gh, pat="UNUSED", tty=False)
+    assert opened == []
+    assert len(gh.runs) == 4
+    assert "Dependabot cannot update" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("library", "stored"),
+    [
+        # Two names that differ only in characters a secret's name cannot hold.
+        ("octo/lib.x", "github.com/octo/lib-x"),
+        # Two accounts whose PATs would get one name.
+        ("acme.ghe.com/team/a", "github.com/acme-team/b"),
+    ],
+)
+def test_add_library_refuses_names_another_library_uses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, library: str, stored: str
+) -> None:
+    names = gs.library_names(gs.parse_library(stored))
+    first = [{"name": f"V{i}", "value": "x"} for i in range(30)]
+    second = [{"name": names.fingerprint, "value": f"{stored} SHA256:x"}]
+    gh = FakeGh(
+        {
+            ("GET", VARIABLES_PAGE.format(1)): {"variables": first},
+            ("GET", VARIABLES_PAGE.format(2)): {"variables": second},
+        }
+    )
+    with pytest.raises(gs.SettingsError) as caught:
+        _add(monkeypatch, tmp_path, gh, library=library)
+    assert gs.parse_library(library).address in str(caught.value)
+    assert stored in str(caught.value)
+    assert gh.runs == []
+
+
+@pytest.mark.unit
+def test_add_library_again_replaces_what_is_stored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # GitHub ignores case in owner and repo names, so this is the same library.
+    stored = [
+        {"name": "LIB_OCTO_LIB_KEY_FINGERPRINT", "value": "github.com/Octo/Lib SHA256:old"},
+        {"name": "LIB_OCTO_OTHER_KEY_FINGERPRINT", "value": "github.com/octo/other SHA256:x"},
+        {"name": "LIB_BROKEN_KEY_FINGERPRINT", "value": "nonsense"},
+    ]
+    gh = FakeGh(
+        {
+            ("GET", VARIABLES_PAGE.format(1)): {"variables": stored},
+            PAT_SECRET: {"name": "DEPENDABOT_PAT_OCTO"},
+        }
+    )
+    _add(monkeypatch, tmp_path, gh)
+    assert len(gh.runs) == 4
+
+
+@pytest.mark.unit
+def test_add_library_with_a_bad_key_file_stores_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    terminal(monkeypatch)
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(pem(b"x", "PUBLIC KEY"))
+    gh = FakeGh()
+    library = gs.parse_library("octo/lib")
+    with pytest.raises(gs.SettingsError, match=r"key\.pem"):
+        gs.add_library(gh, a_repo(), library, "Iv9", key_file, DEPS_ON)
+    assert gh.events == []
+
+
+@pytest.mark.unit
+def test_add_library_needs_the_feature(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    gh = FakeGh()
+    with pytest.raises(gs.SettingsError, match="private_repo_deps"):
+        _add(monkeypatch, tmp_path, gh, features=frozenset())
+    assert gh.events == []
+
+
+@pytest.mark.unit
+def test_add_library_without_a_project_config_warns_and_goes_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    _add(monkeypatch, tmp_path, gh, features=None)
+    assert len(gh.runs) == 4
+    assert "private_repo_deps" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("library", "host", "warns"),
+    [("octo/lib", GITHUB, False), ("octo/lib", GHE, True), (f"{GHE}/octo/lib", GITHUB, True)],
+)
+def test_add_library_warns_about_untested_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    library: str,
+    host: str,
+    warns: bool,
+) -> None:
+    _add(monkeypatch, tmp_path, FakeGh(host=host), library=library, repo=a_repo(host=host))
+    assert ("not been tested" in capsys.readouterr().err) is warns
+
+
+@pytest.mark.unit
+def test_add_library_prints_what_to_fill_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gh = FakeGh()
+    _add(monkeypatch, tmp_path, gh, library=f"{GHE}/team/my-lib")
+    lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+    assert any("capitals" in line for line in lines)
+    for line in (
+        "github-api-url: https://api.octo.ghe.com",
+        "client-id: ${{ vars.LIB_OCTO_TEAM_MY_LIB_CLIENT_ID }}",
+        "private-key: ${{ secrets.LIB_OCTO_TEAM_MY_LIB_APP_KEY }}",
+        "owner: team",
+        "repositories: my-lib",
+        "LIBRARY: octo.ghe.com/team/my-lib",
+        "url: https://octo.ghe.com",
+        "password: ${{ secrets.DEPENDABOT_PAT_OCTO_TEAM }}",
+    ):
+        assert line in lines, line
+    stored = {args[2] for args, _ in gh.runs}
+    assert {"LIB_OCTO_TEAM_MY_LIB_CLIENT_ID", "LIB_OCTO_TEAM_MY_LIB_APP_KEY"} <= stored
+
+
+@pytest.mark.unit
+def test_add_library_still_asks_for_the_pat_with_yes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gs.set_assume_yes(True)
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    _add(monkeypatch, tmp_path, gh, pat="PATVALUE")
+    assert gh.runs[-1][1] == "PATVALUE"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "argv", [["add-library", "o/lib"], ["add-library", "o/lib", "--client-id", "x"], ["nonsense"]]
+)
+def test_main_refuses_incomplete_commands(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        gs.main(argv)
+    assert caught.value.code == 2
+
+
+ADD = ["add-library", "octo/lib", "--client-id", "Iv9", "--key-file", "key.pem"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("argv", [["-y", *ADD], [*ADD, "-y"]])
+def test_main_runs_add_library(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    _main_setup(monkeypatch, True, [])
+    gs.set_assume_yes(False)
+    seen: list[Any] = []
+    monkeypatch.setattr(gs, "add_library", lambda *args: seen.append((*args[2:5], gs._assume_yes)))
+    monkeypatch.setattr(gs, "apply_settings", lambda *args: pytest.fail("ran the plain run"))
+    assert gs.main(argv) == 0
+    assert seen == [(gs.Library("github.com", "octo", "lib"), "Iv9", Path("key.pem"), True)]
+
+
+@pytest.mark.unit
+def test_main_runs_share_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    _main_setup(monkeypatch, True, [])
+    seen: list[Any] = []
+    monkeypatch.setattr(gs, "share_library", lambda gh, repo: seen.append(repo.full_name))
+    monkeypatch.setattr(gs, "apply_settings", lambda *args: pytest.fail("ran the plain run"))
+    assert gs.main(["share-library"]) == 0
+    assert seen == ["o/r"]
+
+
+@pytest.mark.unit
+def test_share_library_does_not_need_a_valid_project_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _main_setup(monkeypatch, True, [])
+
+    def broken(root: Path) -> frozenset[str]:
+        raise gs.SettingsError("cannot read .template.toml")
+
+    monkeypatch.setattr(gs, "read_features", broken)
+    monkeypatch.setattr(gs, "share_library", lambda gh, repo: None)
+    assert gs.main(["share-library"]) == 0
+    assert gs.main(ADD) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("argv", [["share-library"], ADD])
+def test_the_library_commands_need_an_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.chdir(make_repo(tmp_path / "r", None))
+    assert gs.main(argv) == 1
 
 
 @pytest.mark.unit

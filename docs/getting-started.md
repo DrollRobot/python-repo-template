@@ -67,21 +67,24 @@ uv run detect-secrets audit .secrets.baseline    # mark each finding real or fal
 git grep -n FIXME                                # placeholders left for you to fill in
 git commit
 git switch -c develop                            # work lands here; main takes releases
+uv run scripts/github_settings.py                # once the repo is on GitHub
 ```
 
 The pre-commit hooks refuse a push until every finding in the commits being pushed is audited.
 Pull requests and Dependabot target `develop`; a release merges it into `main`.
+The last command applies the repo's [GitHub settings](github-settings.md), such as
+the rules that protect `main`.
 
 Then write some code. To bring in the template's later changes, see
 [Usage](usage.md).
 
 ## If you turned on github_pages
 
-The docs site is public on the internet, even if the repo is private. In the
-GitHub repo's settings, open Pages and set the source to "GitHub Actions".
-Once `main` is on GitHub, publish the site:
+The docs site is public on the internet, even if the repo is private. Once `main`
+is on GitHub, apply the repo's settings and publish the site:
 
 ```bash
+uv run scripts/github_settings.py
 gh workflow run docs.yml --ref main
 ```
 

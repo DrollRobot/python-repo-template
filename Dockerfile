@@ -8,13 +8,13 @@
 #   PYTHON_VERSION  required; the MAJOR.MINOR in .python-version.
 #
 # Build secrets:
-#   gh_token  optional; a GitHub token that can read the private git
-#             dependencies. It is read only inside the RUN steps that fetch
-#             dependencies and is never written to a layer.
+#   gitconfig  optional; a git config file with the tokens that let git read
+#              the project's private libraries. It is read only inside the RUN
+#              steps that fetch dependencies and is never written to a layer.
 #
 # Example:
 #   docker build --build-arg PYTHON_VERSION="$(cat .python-version)" \
-#     --secret id=gh_token,env=GH_TOKEN -t python-repo-template .
+#     --secret id=gitconfig,src=path/to/gitconfig -t python-repo-template .
 
 ARG PYTHON_VERSION
 ARG DEBIAN_RELEASE=trixie
@@ -28,16 +28,13 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-# Runs a command with git signed in to GitHub from the gh_token secret, when
-# one is mounted. The token stays in this process's environment only.
-COPY --chmod=755 <<"EOF" /usr/local/bin/with-gh-token
+# Runs a command with git using the settings in the gitconfig secret, when one
+# is mounted. The secret is a file in memory, not in the image.
+COPY --chmod=755 <<"EOF" /usr/local/bin/with-git-settings
 #!/bin/sh
 set -eu
-if [ -s /run/secrets/gh_token ]; then
-    GIT_CONFIG_COUNT=1
-    GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf"
-    GIT_CONFIG_VALUE_0="https://github.com/"
-    export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+if [ -s /run/secrets/gitconfig ]; then
+    export GIT_CONFIG_GLOBAL=/run/secrets/gitconfig
 fi
 exec "$@"
 EOF
@@ -52,14 +49,14 @@ WORKDIR /src
 # Dependencies first, so a code change doesn't re-fetch them. --locked fails
 # the build if uv.lock is out of date with pyproject.toml.
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=secret,id=gh_token \
-    with-gh-token uv sync --locked --no-dev --no-install-project
+RUN --mount=type=secret,id=gitconfig \
+    with-git-settings uv sync --locked --no-dev --no-install-project
 
 # Then the project itself, installed as a wheel so the final image needs no
 # source.
 COPY . .
-RUN --mount=type=secret,id=gh_token \
-    with-gh-token uv sync --locked --no-dev --no-editable
+RUN --mount=type=secret,id=gitconfig \
+    with-git-settings uv sync --locked --no-dev --no-editable
 
 # The same Python image, so the venv's interpreter path still resolves.
 FROM python:${PYTHON_VERSION}-slim-${DEBIAN_RELEASE}

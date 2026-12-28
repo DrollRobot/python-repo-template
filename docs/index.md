@@ -67,6 +67,8 @@ tools in the Python ecosystem.
 - [Development](development.md): set up, test and contribute to the template.
 - [Config system](config-system.md): how a project's settings and secrets work.
 - [Logging](logging.md): set up a project's log outputs, formats and secret hiding.
+- [GitHub settings](github-settings.md): the settings a project's GitHub repo gets,
+  and the script that applies them.
 - [Private dependencies](private-dependencies.md): let CI and Dependabot read
   private git dependencies.
 - [Container job](container-job.md): run the package as one or more scheduled

@@ -878,7 +878,7 @@ def test_unknown_key(fx: Fixture) -> None:
 @pytest.mark.parametrize(
     ("value", "message"),
     [
-        ("9", "manifest_format = 9, but this tool reads formats up to 8"),
+        ("10", "manifest_format = 10, but this tool reads formats up to 9"),
         ("0", "positive integer"),
         ("true", "positive integer"),
         ('"2"', "positive integer"),
@@ -891,13 +891,13 @@ def test_bad_format(fx: Fixture, value: str, message: str) -> None:
 
 @pytest.mark.integration
 def test_newer_format_is_refused_before_its_keys(fx: Fixture) -> None:
-    # A format-9 manifest with a key this tool has never heard of: the number is what's reported.
+    # A format-10 manifest with a key this tool has never heard of: the number is what's reported.
     fx.set_manifest(
-        MANIFEST.replace("manifest_format = 2", "manifest_format = 9") + "\n[future]\nx = 1\n"
+        MANIFEST.replace("manifest_format = 2", "manifest_format = 10") + "\n[future]\nx = 1\n"
     )
     code, _out, err = fx.validate()
     assert code == 2, err
-    assert "reads formats up to 8" in err
+    assert "reads formats up to 9" in err
     assert "unknown key" not in err
 
 
@@ -3376,6 +3376,76 @@ def test_after_sync_rejects_stdout() -> None:
     text = FORMAT_6 + '[features.f]\nafter_sync = [{ run = ["x"], stdout = "o" }]\n'
     with pytest.raises(ts.ConfigError, match=r"unknown key\(s\) stdout"):
         ts.parse_manifest(text, Path("."), where="t")
+
+
+BASE_AFTER_SYNC = '[base]\nafter_sync = [{ run = ["uv", "run", "b.py"] }]\n'
+
+
+@pytest.mark.unit
+def test_base_after_sync_runs_before_the_features() -> None:
+    feature = '[features.f]\nafter_sync = [{ run = ["f"] }]\n'
+    m = ts.parse_manifest("manifest_format = 9\n" + BASE_AFTER_SYNC + feature, Path("."), where="t")
+    assert m.after_sync == (ts.BootstrapStep(("uv", "run", "b.py")),)
+    assert ts.after_sync_lines(Path("."), m, frozenset({"f"})) == ["uv run b.py", "f"]
+    assert ts.after_sync_lines(Path("."), m, frozenset()) == ["uv run b.py"]
+
+
+@pytest.mark.unit
+def test_base_after_sync_needs_format_9() -> None:
+    with pytest.raises(ts.ConfigError, match=r"\[base\]: after_sync needs manifest_format = 9"):
+        ts.parse_manifest("manifest_format = 8\n" + BASE_AFTER_SYNC, Path("."), where="t")
+
+
+@pytest.mark.integration
+def test_new_and_update_run_the_base_after_sync(tmp_path: Path) -> None:
+    step = py("open('ran.txt', 'a').write('x')")
+    manifest = (
+        'manifest_format = 9\nexclude = ["template.toml"]\n\n[tokens]\n'
+        '"Octocat" = { key = "github_user", required = true }\n\n'
+        f'[base]\nmerge = ["NOTES.md"]\nafter_sync = [{step}]\n'
+    )
+    fx = Fixture(tmp_path, manifest, {"NOTES.md": "one\n"})
+    code, _out, err = new3(fx)
+    assert code == 0, err
+    assert (fx.child / "ran.txt").read_text("utf-8") == "x"
+    fx.child_commit("initial")
+    code, _out, err = fx.update()
+    assert code == ts.EXIT_OK, err
+    assert (fx.child / "ran.txt").read_text("utf-8") == "xx"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("conflict", [False, True])
+def test_update_skips_an_after_sync_script_the_project_removed(
+    tmp_path: Path, conflict: bool
+) -> None:
+    # Without the override, the sync would restore the file.
+    command = json.dumps([sys.executable, "scripts/tool.py"])
+    manifest = (
+        'manifest_format = 9\nexclude = ["template.toml"]\n\n[tokens]\n'
+        '"Octocat" = { key = "github_user", required = true }\n\n'
+        '[base]\nmanaged = ["scripts/tool.py"]\nmerge = ["NOTES.md"]\n'
+        f"after_sync = [{{ run = {command} }}]\n"
+    )
+    tool = "open('ran.txt', 'a').write('x')\n"
+    fx = Fixture(tmp_path, manifest, {"scripts/tool.py": tool, "NOTES.md": "one\n"})
+    code, _out, err = new3(fx)
+    assert code == 0, err
+    assert (fx.child / "ran.txt").read_text("utf-8") == "x"
+    (fx.child / "scripts" / "tool.py").unlink()
+    config = fx.read(".template.toml")
+    if "[overrides]" not in config:
+        config += "\n[overrides]\n"
+    override = '[overrides]\n"scripts/tool.py" = "ignore"\n'
+    fx.edit_child(".template.toml", config.replace("[overrides]\n", override))
+    if conflict:
+        fx.edit_child("NOTES.md", "mine\n")
+        fx.edit_template("NOTES.md", "theirs\n")
+    code, out, err = fx.update()
+    assert code == (ts.EXIT_DRIFT if conflict else ts.EXIT_OK), err
+    assert "ERROR" not in err
+    assert "then run:" not in out
+    assert ("the project has no scripts/tool.py" in out) is not conflict
 
 
 @pytest.mark.integration
