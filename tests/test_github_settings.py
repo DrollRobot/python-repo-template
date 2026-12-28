@@ -50,6 +50,7 @@ gs = _load_script()
 
 Key = tuple[str, str]
 RULESETS_URL = "/repos/o/r/rulesets?per_page=100&page=1"
+VARIABLES = "/repos/o/r/actions/variables/"
 GITHUB = "github.com"
 GHE = "octo.ghe.com"
 
@@ -442,6 +443,183 @@ def test_read_repo_public_has_rulesets_without_plan_lookup() -> None:
 
 
 @pytest.mark.unit
+def test_a_missing_origin_is_its_own_error(tmp_path: Path) -> None:
+    # Only the plain run may skip on it, so it must be told apart from other errors.
+    with pytest.raises(gs.NoOrigin):
+        gs.resolve_repo(make_repo(tmp_path / "r", None))
+
+
+@pytest.mark.unit
+def test_checkout_root_from_a_subfolder(tmp_path: Path) -> None:
+    root = make_repo(tmp_path / "r", None)
+    (root / "sub").mkdir()
+    assert gs.checkout_root(root / "sub").samefile(root)
+
+
+@pytest.mark.unit
+def test_checkout_root_outside_a_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    with pytest.raises(gs.SettingsError, match="not in a git checkout"):
+        gs.checkout_root(tmp_path)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("where", [".template.toml", ".local/.template.toml"])
+def test_read_features_lists_the_ones_that_are_on(tmp_path: Path, where: str) -> None:
+    (tmp_path / where).parent.mkdir(exist_ok=True)
+    (tmp_path / where).write_text("[features]\nsecurity_policy = true\nlogging = false\n")
+    assert gs.read_features(tmp_path) == frozenset({"security_policy"})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("mkdocs", "on"), [("true", {"github_pages", "mkdocs"}), ("false", set())])
+def test_github_pages_needs_mkdocs(tmp_path: Path, mkdocs: str, on: set[str]) -> None:
+    text = f"[features]\ngithub_pages = true\nmkdocs = {mkdocs}\n"
+    (tmp_path / ".template.toml").write_text(text)
+    assert gs.read_features(tmp_path) == on
+
+
+@pytest.mark.unit
+def test_no_project_config_is_none(tmp_path: Path) -> None:
+    assert gs.read_features(tmp_path) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("text", ["[features\n", "features = 3\n"])
+def test_a_broken_project_config_is_an_error(tmp_path: Path, text: str) -> None:
+    (tmp_path / ".template.toml").write_text(text)
+    with pytest.raises(gs.SettingsError, match=r"\.template\.toml"):
+        gs.read_features(tmp_path)
+
+
+# <template-only>
+@pytest.mark.unit
+def test_the_template_repo_uses_every_features_settings(tmp_path: Path) -> None:
+    (tmp_path / "template.toml").write_text("")
+    assert gs.read_features(tmp_path) == {"security_automerge", "github_pages", "security_policy"}
+
+
+# </template-only>
+BASE_SETTINGS = ["security_updates", "Rulesets"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("features", "expected"),
+    [
+        (None, [*BASE_SETTINGS, "Release tags"]),
+        (frozenset(), [*BASE_SETTINGS, "Release tags"]),
+        (
+            frozenset({"security_automerge"}),
+            [*BASE_SETTINGS, "merge_methods", "issues", "app", "Release tags"],
+        ),
+        (frozenset({"github_pages"}), [*BASE_SETTINGS, "pages", "Release tags"]),
+        (frozenset({"security_policy"}), [*BASE_SETTINGS, "private_reporting", "Release tags"]),
+    ],
+)
+def test_apply_settings_by_feature(
+    monkeypatch: pytest.MonkeyPatch, features: frozenset[str] | None, expected: list[str]
+) -> None:
+    ran: list[str] = []
+    for name in ("security_updates", "merge_methods", "issues", "pages", "private_reporting"):
+        monkeypatch.setattr(gs, f"ensure_{name}", lambda gh, repo, name=name: ran.append(name))
+    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, title, wanted: ran.append(title))
+
+    def ensure_app(gh: Any, repo: Any) -> tuple[list[str], str | None]:
+        ran.append("app")
+        return [], None
+
+    monkeypatch.setattr(gs, "ensure_app", ensure_app)
+    on = features is not None and "security_automerge" in features
+    gh = FakeGh({("GET", VARIABLES + "RELEASE_APP_ID"): {"value": "7"}} if on else {})
+    assert gs.apply_settings(gh, a_repo(), features) == ([], None)
+    assert ran == expected
+
+
+PAGES = "/repos/o/r/pages"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("current", "method"), [(None, "POST"), ("legacy", "PUT"), ("workflow", None)]
+)
+def test_pages_are_built_by_github_actions(current: str | None, method: str | None) -> None:
+    if current is None:
+        gh = FakeGh(errors={("GET", PAGES): 404})
+    else:
+        gh = FakeGh({("GET", PAGES): {"build_type": current}})
+    lines = gs.ensure_pages(gh, a_repo())
+    changes = [(verb, path, body) for verb, path, body in gh.calls if verb != "GET"]
+    if method is None:
+        assert (lines, changes) == ([], [])
+    else:
+        assert changes == [(method, PAGES, {"build_type": "workflow"})]
+        assert len(lines) == 1
+
+
+@pytest.mark.unit
+def test_the_pages_prompt_says_the_site_is_public(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts = answers(monkeypatch, "y")
+    gs.ensure_pages(FakeGh(errors={("GET", PAGES): 404}), a_repo(private=True))
+    assert "public on the internet, even if the repo is private" in prompts[0]
+
+
+@pytest.mark.unit
+def test_pages_are_skipped_on_a_plan_without_them(capsys: pytest.CaptureFixture[str]) -> None:
+    gh = FakeGh()
+    assert gs.ensure_pages(gh, a_repo(private=True, plan_has_rulesets=False)) == []
+    assert gh.calls == []
+    assert "Skipped" in capsys.readouterr().out
+
+
+REPORTING = "/repos/o/r/private-vulnerability-reporting"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("enabled", [True, False])
+def test_private_reporting_is_turned_on(enabled: bool) -> None:
+    gh = FakeGh({("GET", REPORTING): {"enabled": enabled}})
+    lines = gs.ensure_private_reporting(gh, a_repo())
+    assert gh.count("PUT", REPORTING) == (0 if enabled else 1)
+    assert len(lines) == (0 if enabled else 1)
+
+
+@pytest.mark.unit
+def test_private_reporting_is_skipped_on_a_private_repo(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gh = FakeGh()
+    assert gs.ensure_private_reporting(gh, a_repo(private=True)) == []
+    assert gh.calls == []
+    assert "Skipped" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_main_skips_a_repo_with_no_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(make_repo(tmp_path / "r", None))
+    monkeypatch.setattr(gs, "find_gh", lambda host: pytest.fail("looked for gh"))
+    assert gs.main([]) == 0
+    assert "Skipped" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_main_reads_the_config_before_any_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = make_repo(tmp_path / "r", "https://github.com/o/r.git")
+    (root / ".template.toml").write_text("[features\n")
+    monkeypatch.chdir(root)
+    gh = FakeGh()
+    monkeypatch.setattr(gs, "find_gh", lambda host: gh)
+    monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
+    assert gs.main([]) == 1
+    assert [verb for verb, _, _ in gh.calls if verb != "GET"] == []
+    assert ".template.toml" in capsys.readouterr().err
+
+
+@pytest.mark.unit
 def test_ensure_security_updates_turns_both_on() -> None:
     gh = FakeGh(
         errors={
@@ -649,9 +827,6 @@ def test_both_ruleset_names_updates_the_new_one_and_warns(
     assert [method for method, _, _ in gh.calls if method != "GET"] == []
 
 
-VARIABLES = "/repos/o/r/actions/variables/"
-
-
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("features", "stored", "app_id", "manage", "warns"),
@@ -731,6 +906,7 @@ def test_main_prints_each_change_and_counts_them(
 def test_main_says_when_nothing_changed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr(gs, "read_features", lambda root: frozenset())
     monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
@@ -1291,6 +1467,7 @@ def test_create_app_shows_each_command_without_the_key_or_code(
 def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) -> list[Any]:
     """Fake everything ``main`` touches; return the list that records ``create_app`` calls."""
     created: list[Any] = []
+    monkeypatch.setattr(gs, "read_features", lambda root: frozenset({"security_automerge"}))
     monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())

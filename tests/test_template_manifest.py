@@ -202,7 +202,9 @@ def test_real_template_new_project_is_clean(real_template: Path, choice: str) ->
         if ts.is_binary(data):
             continue
         for n, line in enumerate(data.decode("utf-8").split("\n"), 1):
-            hits += [f"{rel}:{n}: {t}" for t in TEMPLATE_TRACES if t in line]
+            # A project has a config of its own, so its files may name it.
+            text = line.replace(ts.CHILD_CONFIG_NAME, "")
+            hits += [f"{rel}:{n}: {t}" for t in TEMPLATE_TRACES if t in text]
             if ts.marker_on(line):
                 hits.append(f"{rel}:{n}: leftover marker")
     assert hits == []

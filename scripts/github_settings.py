@@ -1,4 +1,4 @@
-"""Interactively make the GitHub repo match what automatic security merges need.
+"""Interactively give the project's GitHub repo the settings that its features need.
 
 Run it with your own ``gh`` login, from the project's git checkout. The repo can be on
 github.com or on <org>.ghe.com: the ``origin`` remote tells which.
@@ -6,29 +6,39 @@ github.com or on <org>.ghe.com: the ``origin`` remote tells which.
     uv run scripts/github_settings.py
     uv run scripts/github_settings.py -y
 
-It works through the settings one step at a time. Before each change it shows what is about
-to happen and asks for confirmation (y/n). Answering 'n' stops the script, and it lists the
-changes already made, which are not undone. It shows each ``gh`` command that changes the
-repo before running it. A setting that already matches is reported and not asked about.
-Pass -y/--yes to answer every y/n prompt with 'y'.
+It reads the project's features from ``.template.toml``. It works through the settings one step
+at a time. Before each change it shows what is about to happen and asks for confirmation (y/n).
+Answering 'n' stops the script, and it lists the changes already made, which are not undone. It
+shows each ``gh`` command that changes the repo before running it. A setting that already
+matches is reported and not asked about. Pass -y/--yes to answer every y/n prompt with 'y'.
 
-The steps:
-    1. Turns on Dependabot alerts and Dependabot security updates.
-    2. Allows squash merges and merge commits, and turns on Issues, where the workflow's
-       failure notices go.
-    3. Registers the GitHub App the release workflow signs in as, when the repo has none.
-       This needs a terminal. You click "Create" on one GitHub page and install the App on a
-       second one. For each page the script prints its address, and offers to open it in
-       the browser or to go on once you are done there. -y does not answer these prompts.
-       The App's private key goes straight into a repo secret and never touches the disk.
-    4. Creates the rulesets it owns, found by name, if they are missing, and updates them
-       when they differ from what it sets. Other rulesets are left alone. Private repos on
-       GitHub Free have no rulesets, so it skips them and says so.
+Every project gets these settings:
+    - Dependabot alerts and Dependabot security updates.
+    - Rulesets: ``main`` and ``develop`` take only pull requests that pass CI, only admins
+      create ``v*`` tags, and nobody moves or deletes them. Admins may skip the rules for the
+      branches. Private repos on GitHub Free have no rulesets, so the script skips them and
+      says so.
 
-It exits 0 when done. It exits 1 with an ERROR line on stderr when it cannot finish: ``gh``
-missing or logged out, the repo not on GitHub yet, a login without admin rights, a prompt
-answered 'n', or the GitHub App missing with no terminal to register it in. It warns, and
-still exits 0, when the App is registered but no longer installed on the repo.
+These come with a feature:
+    - ``security_automerge``: allows squash merges and merge commits, and turns on Issues,
+      where the workflow's failure notices go. Registers the GitHub App the release workflow
+      signs in as, when the repo has none, and lets it create ``v*`` tags.
+    - ``github_pages``: publishes the docs site from GitHub Actions.
+    - ``security_policy``: turns on private vulnerability reporting in a public repo.
+
+Registering the App needs a terminal. You click "Create" on one GitHub page and install the App
+on a second one. For each page the script prints its address, and offers to open it in the
+browser or to go on once you are done there. -y does not answer these prompts. The App's private
+key goes straight into a repo secret and never touches the disk.
+
+The script changes only the rulesets it owns, found by name. Other rulesets are left alone. When
+this checkout has no ``.template.toml``, the script applies only the settings every project gets.
+
+It exits 0 when done, and when the repo has no ``origin`` remote. It exits 1 with an ERROR line
+on stderr when it cannot finish: ``gh`` missing or logged out, the repo not on GitHub yet, a login
+without admin rights, a prompt answered 'n', or the GitHub App missing with no terminal to
+register it in. It warns, and still exits 0, when the App is registered but no longer installed
+on the repo.
 
 Standard library only.
 """
@@ -47,6 +57,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 import urllib.parse
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
@@ -67,6 +78,8 @@ RULESET_PREFIX = "template"
 # The prefix before every project got the script. A ruleset that still has it is renamed.
 OLD_RULESET_PREFIX = "security-automerge"
 PAGE_SIZE = 100
+# Where a project keeps its config, in the order the template's sync looks.
+PROJECT_CONFIG_PATHS = (".template.toml", ".local/.template.toml")
 
 _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 _MANIFEST_CODE = re.compile(r"[A-Za-z0-9]+")
@@ -237,6 +250,10 @@ def applied(change: str) -> str:
 
 class SettingsError(Exception):
     """The settings could not be applied; the message says why."""
+
+
+class NoOrigin(SettingsError):
+    """The git repo has no ``origin`` remote, so there is no GitHub repo to set up."""
 
 
 class Aborted(Exception):
@@ -496,8 +513,9 @@ def resolve_repo(cwd: Path) -> tuple[str, str]:
         The host, ``github.com`` or ``<org>.ghe.com``, and the repo as ``owner/name``.
 
     Raises:
-        SettingsError: When there is no origin, or it is on another host. The URL is never
-            printed, as it may name private hosts or people.
+        NoOrigin: When there is no origin.
+        SettingsError: When the origin is on another host. The URL is never printed, as it may
+            name private hosts or people.
     """
     git = shutil.which("git") or "git"
     proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
@@ -507,7 +525,7 @@ def resolve_repo(cwd: Path) -> tuple[str, str]:
         check=False,
     )
     if proc.returncode != 0:
-        raise SettingsError("this git repo has no 'origin' remote")
+        raise NoOrigin("this git repo has no 'origin' remote")
     found = _REMOTE.fullmatch(proc.stdout.strip())
     if found is not None:
         written = found.group("url_host") or found.group("scp_host")
@@ -517,6 +535,68 @@ def resolve_repo(cwd: Path) -> tuple[str, str]:
         if host is not None:
             return host, f"{found.group('owner')}/{found.group('name')}"
     raise SettingsError("the 'origin' remote is not a github.com or ghe.com repo")
+
+
+def checkout_root(cwd: Path) -> Path:
+    """Return the top folder of the git checkout that holds ``cwd``.
+
+    Args:
+        cwd: A directory inside the git checkout.
+
+    Returns:
+        The checkout's top folder.
+
+    Raises:
+        SettingsError: When ``cwd`` is not in a git checkout.
+    """
+    git = shutil.which("git") or "git"
+    proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [git, "-C", str(cwd), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SettingsError("not in a git checkout: run this from the project's folder")
+    return Path(proc.stdout.strip())
+
+
+def read_features(root: Path) -> frozenset[str] | None:
+    """Read which template features the project has on.
+
+    ``github_pages`` counts only when ``mkdocs`` is on too: without it the project has no docs
+    workflow. A feature the config does not list counts as off.
+
+    Args:
+        root: The checkout's top folder.
+
+    Returns:
+        The features that are on, or None when this checkout has no project config. It can be
+        missing from a clone, because a project may keep it out of git.
+
+    Raises:
+        SettingsError: When the config cannot be read or is not valid.
+    """
+    for name in PROJECT_CONFIG_PATHS:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            features = tomllib.loads(path.read_text("utf-8")).get("features", {})
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as err:
+            raise SettingsError(f"cannot read {name}: {err}") from err
+        if not isinstance(features, dict):
+            raise SettingsError(f"cannot read {name}: [features] is not a table")
+        on = {feature for feature, value in features.items() if value is True}
+        if "mkdocs" not in on:
+            on.discard("github_pages")
+        return frozenset(on)
+    # <template-only>
+    # The template's own repo has every feature, and no project config.
+    if (root / "template.toml").is_file():
+        return frozenset({"security_automerge", "github_pages", "security_policy"})
+    # </template-only>
+    return None
 
 
 @dataclass(frozen=True)
@@ -697,6 +777,66 @@ def ensure_issues(gh: Gh, repo: Repo) -> list[str]:
     step("Turn on Issues, where the workflow's failure notices go?")
     gh.api("PATCH", f"/repos/{repo.full_name}", {"has_issues": True})
     return [applied("turned on Issues, where failure notices go")]
+
+
+def ensure_pages(gh: Gh, repo: Repo) -> list[str]:
+    """Publish the docs site from GitHub Actions, where the docs workflow builds it.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        One line for each change made.
+    """
+    section("GitHub Pages")
+    # Pages and rulesets need the same plan: any for a public repo, a paid one for a private repo.
+    if not repo.plan_has_rulesets:
+        plan = repo.plan or "not shown"
+        info("Skipped", f"Pages for a private repo needs a paid plan, and this plan is {plan}")
+        return []
+    url = f"/repos/{repo.full_name}/pages"
+    try:
+        current = gh.api("GET", url) or {}
+        method = "PUT"
+    except GhError as err:
+        if err.status != 404:
+            raise
+        current = {}
+        method = "POST"
+    if current.get("build_type") == "workflow":
+        success("  GitHub Actions already publishes the docs site.")
+        return []
+    step(
+        "Publish the docs site from GitHub Actions? The site is public on the internet, even if "
+        "the repo is private."
+    )
+    gh.api(method, url, {"build_type": "workflow"})
+    return [applied("set GitHub Actions to publish the docs site")]
+
+
+def ensure_private_reporting(gh: Gh, repo: Repo) -> list[str]:
+    """Turn on private vulnerability reporting, which ``SECURITY.md`` tells people to use.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        One line for each change made.
+    """
+    what = "private vulnerability reporting"
+    section("Private vulnerability reporting")
+    if repo.private:
+        info("Skipped", "GitHub offers it only for public repos")
+        return []
+    url = f"/repos/{repo.full_name}/private-vulnerability-reporting"
+    if _is_on(gh, url):
+        success("  It is already on.")
+        return []
+    step(f"Turn on {what}?")
+    gh.api("PUT", url)
+    return [applied(f"turned on {what}")]
 
 
 def _pages(gh: Gh, path: str, key: str | None = None) -> list[Any]:
@@ -1414,6 +1554,48 @@ def ensure_app(gh: Gh, repo: Repo) -> tuple[list[str], str | None]:
     return missing, None
 
 
+def apply_settings(
+    gh: Gh, repo: Repo, features: frozenset[str] | None
+) -> tuple[list[str], str | None]:
+    """Apply the settings every project gets, then those of the features that are on.
+
+    The ``tag create`` ruleset comes last, because it names the release App.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+        features: The features that are on, or None when this checkout has no project config.
+
+    Returns:
+        Warnings to print at the end, and an error to report when the release App is missing
+        and there is no terminal to register it in.
+    """
+    on = features or frozenset()
+    warnings: list[str] = []
+    problem = None
+    ensure_security_updates(gh, repo)
+    # Without rulesets the id is not needed, and asking for it could fail.
+    actions = actions_app_id(gh) if repo.plan_has_rulesets else ACTIONS_APP_ID
+    ensure_rulesets(gh, repo, "Rulesets", shared_rulesets(actions))
+    if "security_automerge" in on:
+        ensure_merge_methods(gh, repo)
+        ensure_issues(gh, repo)
+        missing, problem = ensure_app(gh, repo)
+        if not missing and (warning := app_not_installed(gh, repo)):
+            warnings.append(warning)
+    if "github_pages" in on:
+        ensure_pages(gh, repo)
+    if "security_policy" in on:
+        ensure_private_reporting(gh, repo)
+    tags = tag_create_plan(gh, repo, features)
+    # A missing App is already an error, or the reason it could not be found is a warning.
+    if tags.warning and not problem and not warnings:
+        warnings.append(tags.warning)
+    if tags.manage and repo.plan_has_rulesets:
+        ensure_rulesets(gh, repo, "Release tags", [tag_create_ruleset(tags.app_id)])
+    return warnings, problem
+
+
 def _report_stop() -> None:
     """Say what this run changed before it stopped. Nothing is undone."""
     if not _applied:
@@ -1451,7 +1633,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         warn("Run via 'winpty python ...', or use PowerShell or VS Code's terminal.")
     try:
         section("GitHub settings setup")
-        host, name = resolve_repo(Path.cwd())
+        root = checkout_root(Path.cwd())
+        host, name = resolve_repo(root)
+        features = read_features(root)
         gh = find_gh(host)
         repo = read_repo(gh, name)
         info("Repo", repo.full_name if host == GITHUB_COM else repo.gh_name)
@@ -1459,19 +1643,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         info("Visibility", "private" if repo.private else "public")
         info("Plan", repo.plan or "not shown")
         info("Rulesets", "available" if repo.plan_has_rulesets else "not available")
-        ensure_security_updates(gh, repo)
-        # Without rulesets the id is not needed, and asking for it could fail.
-        actions = actions_app_id(gh) if repo.plan_has_rulesets else ACTIONS_APP_ID
-        ensure_rulesets(gh, repo, "Rulesets", shared_rulesets(actions))
-        ensure_merge_methods(gh, repo)
-        ensure_issues(gh, repo)
-        missing, problem = ensure_app(gh, repo)
-        tags = tag_create_plan(gh, repo, frozenset({"security_automerge"}))
-        warning = tags.warning if problem is None else None
-        if warning is None and not missing:
-            warning = app_not_installed(gh, repo)
-        if tags.manage and repo.plan_has_rulesets:
-            ensure_rulesets(gh, repo, "Release tags", [tag_create_ruleset(tags.app_id)])
+        if features is None:
+            info("Features", "no .template.toml here, so only the settings every project gets")
+        warnings, problem = apply_settings(gh, repo, features)
+    except NoOrigin:
+        info("Skipped", "this git repo has no 'origin' remote, so it has no GitHub repo")
+        return 0
     except Aborted:
         print()
         warn("Aborted by user.")
@@ -1492,7 +1669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         success(f"  Made {len(_applied)} change(s).")
     else:
         success("  GitHub settings already match.")
-    if warning:
+    for warning in warnings:
         warn(warning)
     if problem:
         error(problem)
