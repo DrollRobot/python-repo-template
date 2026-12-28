@@ -1164,7 +1164,7 @@ def receive_code(
                 return
             self._send(404, "<p>Not found.</p>")
 
-        def log_message(self, format: str, *args: Any) -> None:
+        def log_message(self, *_args: Any, **_kwargs: Any) -> None:
             """Say nothing: the request line holds the code."""
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1737,7 +1737,7 @@ def _ensure_pat(
                 "create the PAT. Then answer d.",
             )
             value = getpass.getpass("Paste the PAT (it is not shown; empty skips this): ").strip()
-        except (EOFError, SettingsError):
+        except (EOFError, SettingsError):  # fmt: skip
             print()
     else:
         info("Skipped", "asking for the PAT needs a terminal")

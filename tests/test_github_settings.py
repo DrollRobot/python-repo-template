@@ -912,6 +912,9 @@ def test_main_prints_a_loud_error_and_exits_1(
     def refuse(host: str) -> Any:
         raise gs.SettingsError("gh is not installed")
 
+    # A new project has no origin remote yet, and its tests must pass there too.
+    monkeypatch.setattr(gs, "checkout_root", lambda cwd: cwd)
+    monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "find_gh", refuse)
     assert gs.main([]) == 1
     assert capsys.readouterr().err.startswith("ERROR: GitHub settings not applied:")
