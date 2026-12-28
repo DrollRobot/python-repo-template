@@ -17,6 +17,8 @@ changes (see the [README](README.md)).
   offline project.
 - Every project gets `scripts/github_settings.py`. It applies the GitHub
   settings of the project's features after each sync and on each release.
+- `github_settings.py share-library` and `add-library` set up CI and Dependabot
+  access to private libraries.
 
 ### Changed
 
@@ -27,6 +29,10 @@ changes (see the [README](README.md)).
 - `scripts/github_settings.py` works when `origin` uses an SSH host alias.
 - Every project gets Dependabot security pull requests, against `main`.
 - The rulesets named `security-automerge: ...` are renamed to `template: ...`.
+- Private dependencies can be in several accounts: each library has its own App,
+  key and workflow steps. On a sync conflict, a project whose libraries are all in
+  one account can keep its own steps, except in `image.yml`, where it takes the
+  template's side and fills in the new steps.
 
 ## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
 

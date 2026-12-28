@@ -33,14 +33,15 @@
 version: 2
 
 # <template-only feature="private_repo_deps">
-# FIXME uncomment if the project has private git dependencies
-# (setup steps: docs/private-dependencies.md in the template)
+# FIXME private library: uncomment if the project has private libraries. Add one
+# registry for each account that owns one. `add-library` in
+# scripts/github_settings.py prints the values.
 # registries:
-#   github-private:
+#   library-owner:
 #     type: git
 #     url: https://github.com
 #     username: x-access-token
-#     password: ${{ secrets.DEPENDABOT_GIT_TOKEN }}
+#     password: ${{ secrets.DEPENDABOT_PAT_LIBRARY_OWNER }}
 # </template-only>
 
 updates:
@@ -58,8 +59,8 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
     # <template-only feature="private_repo_deps">
-    # FIXME uncomment along with the registries block above
-    # registries: [github-private]
+    # FIXME private library: uncomment along with the registries block above
+    # registries: "*"
     # </template-only>
     ignore:
       - dependency-name: "*"
@@ -94,10 +95,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 0
-    # If the project uses private git dependencies, add the github-private
-    # registry (type git, url https://github.com) to a top-level registries
-    # block, and uncomment:
-    # registries: [github-private]
+    # <template-only feature="private_repo_deps">
+    # FIXME private library: uncomment along with the registries block above
+    # registries: "*"
+    # </template-only>
 
   - package-ecosystem: "github-actions"
     directory: "/"

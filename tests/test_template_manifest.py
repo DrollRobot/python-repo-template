@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -714,6 +715,160 @@ def test_image_push_never_moves_a_released_version_tag(
     assert pushed_tags(log) == tags
     assert ("image=" in output) is points_jobs
     assert ("show-metadata" in log) is ("security_automerge" in features)
+
+
+# --- steps that let CI and Dependabot read private libraries ---
+
+WORKFLOWS = ROOT / ".github" / "workflows"
+GIT = shutil.which("git") or "git"
+LIBRARY_WORKFLOWS = ("ci.yml", "audit.yml", "docs.yml", "image.yml")
+
+
+def workflow_steps(name: str) -> list[dict[str, Any]]:
+    """Every step of a workflow, in order."""
+    jobs = yaml.safe_load((WORKFLOWS / name).read_text("utf-8"))["jobs"].values()
+    return [step for job in jobs for step in job.get("steps", [])]
+
+
+def run_step(step: dict[str, Any], cwd: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    """Run a step's script the way GitHub's ``shell: bash`` does."""
+    assert BASH is not None
+    return subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=cwd,
+        env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(cwd), **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", LIBRARY_WORKFLOWS)
+def test_library_steps_match_in_every_workflow(name: str) -> None:
+    steps = workflow_steps(name)
+    at = next(i for i, step in enumerate(steps) if step.get("id") == "library-1")
+    token, git = steps[at], steps[at + 1]
+    assert token["if"] == "${{ vars.LIB_OWNER_LIBRARY_CLIENT_ID != '' }}"
+    assert token["with"] == {
+        "github-api-url": "https://api.github.com",
+        "client-id": "${{ vars.LIB_OWNER_LIBRARY_CLIENT_ID }}",
+        "private-key": "${{ secrets.LIB_OWNER_LIBRARY_APP_KEY }}",
+        "owner": "library-owner",
+        "repositories": "library",
+    }
+    assert git["if"] == "${{ steps.library-1.outputs.token != '' }}"
+    assert git["env"] == {
+        "TOKEN": "${{ steps.library-1.outputs.token }}",
+        "LIBRARY": "github.com/library-owner/library",
+    }
+    assert "GH_APP_" not in (WORKFLOWS / name).read_text("utf-8")
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize("name", ["ci.yml", "image.yml"])
+def test_git_uses_each_librarys_own_token(tmp_path: Path, name: str) -> None:
+    (step,) = [s for s in workflow_steps(name) if s.get("name") == "Let git read private library 1"]
+    config = tmp_path / "gitconfig"
+    config.touch()
+    env = {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}
+    # One name starts with the other, so git must pick the longer match.
+    for token, library in (("T1", "github.com/o/my-lib"), ("T2", "github.com/o/my-lib-extra")):
+        done = run_step(step, tmp_path, TOKEN=token, LIBRARY=library, **env)
+        assert done.returncode == 0, done.stderr
+
+    def url(address: str) -> str:
+        return subprocess.run(  # noqa: S603
+            [GIT, "ls-remote", "--get-url", address],
+            cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], **env},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    signed_in = "https://x-access-token:{}@github.com/o/{}"
+    assert url("https://github.com/o/my-lib.git") == signed_in.format("T1", "my-lib.git")
+    assert url("https://github.com/o/my-lib-extra") == signed_in.format("T2", "my-lib-extra")
+    assert url("https://github.com/other/repo") == "https://github.com/other/repo"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(BASH is None, reason="needs bash")
+@pytest.mark.parametrize(
+    ("tokens", "history", "in_files", "passes"),
+    [
+        (("T-one", "T-two"), "RUN uv sync", "", True),
+        (("T-one", "T-two"), "RUN echo T-two", "", False),
+        (("T-one", "T-two"), "RUN uv sync", "T-two", False),
+        # No library is set up, so there is no token to look for.
+        ((), "RUN uv sync", "", True),
+    ],
+)
+def test_the_image_token_check_reads_every_token(
+    tmp_path: Path, tokens: tuple[str, ...], history: str, in_files: str, passes: bool
+) -> None:
+    (step,) = [
+        s for s in workflow_steps("image.yml") if s.get("name") == "Check the image holds no token"
+    ]
+    (tmp_path / "docker").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  history*) echo "$HISTORY";;\n'
+        '  run*T="$IN_FILES"*) [ -n "$IN_FILES" ] && echo /found;;\n'
+        "  *) exit 1;;\n"
+        "esac\n",
+        newline="\n",
+    )
+    (tmp_path / "docker").chmod(0o755)
+    (tmp_path / "gitconfig").write_text(
+        "".join(
+            f'[url "https://x-access-token:{token}@github.com/o/{token}"]\n'
+            f"\tinsteadOf = https://github.com/o/{token}\n"
+            for token in tokens
+        )
+    )
+    done = run_step(
+        step,
+        tmp_path,
+        PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        IMAGE="proj:ci",
+        HISTORY=history,
+        IN_FILES=in_files,
+    )
+    assert (done.returncode == 0) is passes, done.stdout + done.stderr
+
+
+@pytest.mark.unit
+def test_the_image_build_gets_the_git_settings_file() -> None:
+    (build,) = [s for s in workflow_steps("image.yml") if s.get("name") == "Build the image"]
+    assert build["with"]["secret-files"] == "gitconfig=${{ runner.temp }}/gitconfig"
+    dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
+    assert dockerfile.count("--mount=type=secret,id=gitconfig") == 2
+    assert "gh_token" not in dockerfile
+
+
+@pytest.mark.unit
+def test_dependabot_registry_can_be_uncommented() -> None:
+    text, _ = ts.apply_markers(
+        (ROOT / ".github" / "dependabot.yml").read_text("utf-8"),
+        frozenset({"private_repo_deps"}),
+        {"github_host": "github.com"},
+        where="dependabot.yml",
+    )
+    text = re.sub(r"(?m)^( *)# (registries:| {2,}\S)", r"\1\2", text)
+    config = yaml.safe_load(text)
+    assert config["registries"] == {
+        "library-owner": {
+            "type": "git",
+            "url": "https://github.com",
+            "username": "x-access-token",
+            "password": "${{ secrets.DEPENDABOT_PAT_LIBRARY_OWNER }}",
+        }
+    }
+    uv = [entry for entry in config["updates"] if entry["package-ecosystem"] == "uv"]
+    assert [entry.get("registries") for entry in uv] == ["*", "*"]
 
 
 @pytest.mark.unit

@@ -193,9 +193,9 @@ merge = [
   ".python-version",                 # a project may pin another Python
   "tests/conftest.py",               # projects add fixtures
   "tests/test_unwanted_strings.py",  # projects add patterns
-  ".github/workflows/ci.yml",        # projects list their private git deps
-  ".github/workflows/audit.yml",     # projects list their private git deps
-  ".github/dependabot.yml",          # projects turn on the private git deps registry
+  ".github/workflows/ci.yml",        # projects list their private libraries
+  ".github/workflows/audit.yml",     # projects list their private libraries
+  ".github/dependabot.yml",          # projects turn on the private registries
 ]
 seed = [
   "child/README.md",
@@ -225,7 +225,7 @@ seed = [
 description = "publish the docs site to GitHub Pages: public, even for a private repo"
 requires = ["mkdocs"]
 default = false
-merge = [".github/workflows/docs.yml"]  # projects list their private git deps
+merge = [".github/workflows/docs.yml"]  # projects list their private libraries
 managed = ["tests/test_docs_workflow.py"]
 
 [features.config_system]
@@ -319,7 +319,7 @@ managed = [
 ]
 merge = [
   "Dockerfile",                   # projects add system packages and build args
-  ".github/workflows/image.yml",  # projects list their private git deps
+  ".github/workflows/image.yml",  # projects list their private libraries
 ]
 
 [features.security_automerge]

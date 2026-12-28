@@ -13,6 +13,12 @@ _Avoid_: parent, upstream
 A repo created from the template.
 _Avoid_: child, child project, downstream
 
+**Library**:
+A private repo that other projects depend on through git.
+
+**Consumer**:
+A project that depends on a library.
+
 **Pinned template commit**:
 The template commit that a project was last created or synced from. The project's
 `.template.toml` records it.
