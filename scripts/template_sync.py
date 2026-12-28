@@ -2894,7 +2894,7 @@ def cmd_update(args: argparse.Namespace, root: Path) -> int:
         print(
             "resolve the conflict markers, then commit:", ", ".join(r.child_path for r in conflicts)
         )
-        lines = after_sync_lines(manifest, enabled)
+        lines = after_sync_lines(child_root, manifest, enabled)
         if lines:
             print("resolve the conflict markers, commit, then run:")
             for line in lines:
@@ -3374,7 +3374,7 @@ def cmd_new(args: argparse.Namespace, root: Path) -> int:
         git(target, "add", "-A")
         if pending:
             code = EXIT_DRIFT
-    after_sync = after_sync_lines(manifest, enabled)
+    after_sync = after_sync_lines(target, manifest, enabled)
     if after_sync and (args.no_bootstrap or pending):
         pending = [*pending, *after_sync]
     elif after_sync:
@@ -3451,19 +3451,48 @@ def after_sync_steps(manifest: Manifest, enabled: frozenset[str]) -> list[Bootst
     return steps
 
 
-def after_sync_lines(manifest: Manifest, enabled: frozenset[str]) -> list[str]:
-    """The project's ``after_sync`` steps, in the order they run, as shell lines."""
-    return [str(step) for step in after_sync_steps(manifest, enabled)]
+def missing_script(target: Path, step: BootstrapStep) -> str | None:
+    """The Python script a step runs, when the project does not have it.
+
+    A project may delete a managed script it does not want, and override it as ``ignore`` so that
+    no sync restores it. The step then has nothing to run.
+
+    Args:
+        target: The project's root.
+        step: The step.
+
+    Returns:
+        The script's path in the project, or None when the step names no script or it is there.
+    """
+    for arg in step.run[1:]:
+        if re.fullmatch(r"[\w./-]+/[\w.-]+\.py", arg):
+            return None if (target / arg).is_file() else arg
+    return None
+
+
+def after_sync_lines(target: Path, manifest: Manifest, enabled: frozenset[str]) -> list[str]:
+    """The project's ``after_sync`` steps as shell lines, in the order they run.
+
+    Args:
+        target: The project's root.
+        manifest: The template's manifest.
+        enabled: The features that are on.
+
+    Returns:
+        The steps, without those whose script the project does not have.
+    """
+    steps = after_sync_steps(manifest, enabled)
+    return [str(step) for step in steps if missing_script(target, step) is None]
 
 
 def run_after_sync(target: Path, manifest: Manifest, enabled: frozenset[str]) -> list[str]:
     """Run the ``after_sync`` steps of ``[base]`` and of the enabled features in a project.
 
-    Steps run in the order of :func:`after_sync_steps`. A step that fails or is
-    not found is reported
-    on stderr and the rest still run: the project is already written, so a
-    failure here never changes the exit code. ``VIRTUAL_ENV`` is dropped from
-    the commands' environment, as in :func:`run_bootstrap`.
+    Steps run in the order of :func:`after_sync_steps`. A step whose script the
+    project removed is skipped. A step that fails or is not found is reported on
+    stderr and the rest still run: the project is already written, so a failure
+    here never changes the exit code. ``VIRTUAL_ENV`` is dropped from the
+    commands' environment, as in :func:`run_bootstrap`.
 
     Args:
         target: The project's root.
@@ -3480,6 +3509,10 @@ def run_after_sync(target: Path, manifest: Manifest, enabled: frozenset[str]) ->
     failed: list[str] = []
     print("after sync:")
     for step in steps:
+        script = missing_script(target, step)
+        if script is not None:
+            print(f"  skipped `{step}`: the project has no {script}")
+            continue
         print(f"  $ {step}", flush=True)
         exe = shutil.which(step.run[0])
         if exe is None:

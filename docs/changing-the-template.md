@@ -53,7 +53,8 @@ after_sync = [{ run = ["uv", "run", "scripts/example.py"] }]
 every project, before the features' commands.
 
 The commands run in manifest order, after the bootstrap. A command that fails is
-reported and the rest still run; the exit code does not change. With
+reported and the rest still run; the exit code does not change. A command whose
+Python script the project does not have is skipped. With
 `--no-bootstrap`, or when `update` leaves conflicts, they are printed to run by
 hand instead.
 
