@@ -107,7 +107,8 @@ CHILD_CONFIG_PATHS = (CHILD_CONFIG_NAME, f"{LOCAL_DIR}/{CHILD_CONFIG_NAME}")
 #   7  token files and exempt: a literal replaced only in listed files
 #   8  negated value markers, <template-only github_host="!none">; markers with two
 #      conditions, <template-only feature="x" github_host="github.com">
-MANIFEST_FORMAT = 8
+#   9  [base] after_sync
+MANIFEST_FORMAT = 9
 STRATEGIES = ("managed", "merge", "seed")
 RULE_KINDS = (*STRATEGIES, "exclude")
 CHILD_STRATEGIES = (*STRATEGIES, "ignore")
@@ -1033,6 +1034,8 @@ class Manifest:
         rules: Every classification rule.
         bootstrap: Commands ``new`` runs in the project it creates, in order.
         next_steps: Lines ``new`` prints when it is done.
+        after_sync: Commands run in every project after ``new`` and ``update``,
+            before those of its features.
     """
 
     root: Path
@@ -1043,6 +1046,7 @@ class Manifest:
     rules: tuple[Rule, ...]
     bootstrap: tuple[BootstrapStep, ...] = ()
     next_steps: tuple[str, ...] = ()
+    after_sync: tuple[BootstrapStep, ...] = ()
 
     @property
     def value_keys(self) -> list[str]:
@@ -1329,7 +1333,12 @@ def parse_manifest(text: str, root: Path, *, where: str) -> Manifest:
         for pat in _str_list(raw.get("exclude", []), f"{w}: exclude")
     ]
     base = _table(raw.get("base", {}), f"{w}: [base]")
-    _reject_unknown(base, STRATEGIES, f"{w}: [base]")
+    _reject_unknown(base, (*STRATEGIES, "after_sync"), f"{w}: [base]")
+    if "after_sync" in base and fmt < 9:
+        raise ConfigError(f"{w}: [base]: after_sync needs manifest_format = 9")
+    base_after_sync = _parse_steps(
+        base.get("after_sync", []), f"{w}: [base].after_sync", allow_stdout=False
+    )
     for kind in STRATEGIES:
         for pat in _str_list(base.get(kind, []), f"{w}: [base].{kind}"):
             rules.append(Rule(pat, kind, None, glob_to_regex(pat)))
@@ -1394,6 +1403,7 @@ def parse_manifest(text: str, root: Path, *, where: str) -> Manifest:
         tuple(rules),
         bootstrap,
         next_steps,
+        base_after_sync,
     )
 
 
@@ -3424,20 +3434,33 @@ def run_bootstrap(target: Path, steps: Iterable[BootstrapStep]) -> list[str]:
     return []
 
 
+def after_sync_steps(manifest: Manifest, enabled: frozenset[str]) -> list[BootstrapStep]:
+    """The ``after_sync`` steps of a project, in the order they run.
+
+    Args:
+        manifest: The template's manifest.
+        enabled: The features that are on.
+
+    Returns:
+        The steps of ``[base]``, then the enabled features' steps in manifest order.
+    """
+    steps = list(manifest.after_sync)
+    for name, f in manifest.features.items():
+        if name in enabled:
+            steps += f.after_sync
+    return steps
+
+
 def after_sync_lines(manifest: Manifest, enabled: frozenset[str]) -> list[str]:
-    """The enabled features' ``after_sync`` steps, in manifest order, as shell lines."""
-    return [
-        str(step)
-        for name, f in manifest.features.items()
-        if name in enabled
-        for step in f.after_sync
-    ]
+    """The project's ``after_sync`` steps, in the order they run, as shell lines."""
+    return [str(step) for step in after_sync_steps(manifest, enabled)]
 
 
 def run_after_sync(target: Path, manifest: Manifest, enabled: frozenset[str]) -> list[str]:
-    """Run the enabled features' ``after_sync`` steps in a project.
+    """Run the ``after_sync`` steps of ``[base]`` and of the enabled features in a project.
 
-    Steps run in manifest order. A step that fails or is not found is reported
+    Steps run in the order of :func:`after_sync_steps`. A step that fails or is
+    not found is reported
     on stderr and the rest still run: the project is already written, so a
     failure here never changes the exit code. ``VIRTUAL_ENV`` is dropped from
     the commands' environment, as in :func:`run_bootstrap`.
@@ -3450,7 +3473,7 @@ def run_after_sync(target: Path, manifest: Manifest, enabled: frozenset[str]) ->
     Returns:
         The failed steps as shell lines; empty when all ran.
     """
-    steps = [s for name, f in manifest.features.items() if name in enabled for s in f.after_sync]
+    steps = after_sync_steps(manifest, enabled)
     if not steps:
         return []
     env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
