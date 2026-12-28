@@ -26,6 +26,9 @@ It also runs on its own:
 
 If it fails or is stopped there, the sync or the release carries on.
 
+To leave the script out of a project, delete it and its test `tests/test_github_settings.py`, and
+[override](configuration.md#overrides) both as `ignore`. The sync and the release then skip it.
+
 A project with no `origin` remote is skipped. So is one whose `origin` is not on GitHub, when its
 project config has `github_host = "none"`. A clone with no project config gets only the
 settings that every project gets.
@@ -69,6 +72,9 @@ one of the four differs from what the script sets, the next run puts it back. To
 make a ruleset of your own.
 
 Private repos on GitHub Free have no rulesets. The script skips them and says so.
+
+The rulesets have not been tried on ghe.com. They name the admin role by its id on github.com,
+which may differ there.
 
 #### Ruleset: main
 

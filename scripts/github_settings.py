@@ -115,6 +115,8 @@ _REMOTE = re.compile(
 _LIBRARY = re.compile(
     r"(?:(?P<host>[^/\s]+)/)?(?P<owner>[A-Za-z0-9][A-Za-z0-9_-]*)/(?P<name>[A-Za-z0-9._-]+)"
 )
+# GitHub does not document what a client id looks like, so this only refuses what cannot be one.
+_CLIENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._]*")
 # The kind of key file GitHub gives out for an App.
 _KEY_FILE = re.compile(
     r"\s*-----BEGIN RSA PRIVATE KEY-----(?P<body>[A-Za-z0-9+/=\s]+)-----END RSA PRIVATE KEY-----\s*"
@@ -1405,12 +1407,14 @@ def parse_library(text: str) -> Library:
     """
     found = _LIBRARY.fullmatch(text)
     host = github_host(found["host"] or GITHUB_COM) if found else None
-    if found is None or host is None or found["name"] in (".", ".."):
+    # A clone address ends in .git, which is not part of the name.
+    name = found["name"].removesuffix(".git") if found else ""
+    if found is None or host is None or name in ("", ".", ".."):
         raise SettingsError(
             f"'{text}' is not a library. Write it as [HOST/]OWNER/LIBRARY, where HOST is "
             "github.com or <org>.ghe.com"
         )
-    return Library(host, found["owner"], found["name"])
+    return Library(host, found["owner"], name)
 
 
 @dataclass(frozen=True)
@@ -1588,7 +1592,9 @@ def share_library(gh: Gh, repo: Repo, *, visit_page: Callable[[str, str], None] 
     """Make a key that lets one project read this repo.
 
     Registers the App that reads the repo when there is none yet. The key GitHub returns with a
-    new App is thrown away: each project gets a key of its own, so one can be cut off alone.
+    new App is thrown away: each project gets a key of its own, so one can be cut off alone. The
+    user is asked to delete that first key on GitHub too, once there is another: GitHub does not
+    delete an App's only key.
 
     Args:
         gh: The GitHub client.
@@ -1605,6 +1611,7 @@ def share_library(gh: Gh, repo: Repo, *, visit_page: Callable[[str, str], None] 
         raise SettingsError("share-library needs a terminal: GitHub makes keys only on its website")
     client_id = _variable(gh, repo, LIBRARY_CLIENT_ID_VAR)
     slug = _variable(gh, repo, LIBRARY_SLUG_VAR)
+    unused = ""
     if client_id and slug:
         success(f"  This library has the App '{slug}'.")
         app = AppInfo(0, slug, client_id)
@@ -1624,7 +1631,13 @@ def share_library(gh: Gh, repo: Repo, *, visit_page: Callable[[str, str], None] 
             f"Register a GitHub App that can only read {repo.full_name}? It needs two pages in "
             "a browser."
         )
-        app, _ = register_app(gh, repo, LIBRARY_APP, visit_page=visit_page)
+        app, pem = register_app(gh, repo, LIBRARY_APP, visit_page=visit_page)
+        try:
+            which = f"with the fingerprint {key_fingerprint(pem)}"
+        except ValueError:
+            which = "that was there before"
+        del pem
+        unused = f" Next, delete the key {which}: GitHub made it with the App, and nobody has it."
         ids = {
             LIBRARY_CLIENT_ID_VAR: app.client_id,
             LIBRARY_APP_ID_VAR: str(app.id),
@@ -1639,8 +1652,8 @@ def share_library(gh: Gh, repo: Repo, *, visit_page: Callable[[str, str], None] 
     section("Key for one project")
     visit_page(
         f"{_account_settings(repo)}/apps/{app.slug}",
-        'Open this page and click "Generate a private key". Your browser downloads a .pem file. '
-        "Then answer d.",
+        'Open this page and click "Generate a private key". Your browser downloads a .pem file.'
+        f"{unused} Then answer d.",
     )
     library = Library(repo.host, repo.owner, repo.full_name.split("/")[-1])
     section("Next")
@@ -1804,8 +1817,8 @@ def add_library(
         visit_page: Shows a page's address and returns when the maintainer is done there.
 
     Raises:
-        SettingsError: When the feature is off, the file is not a key, or another library uses
-            the same secret names.
+        SettingsError: When the feature is off, the client id or the file cannot be right, or
+            another library uses the same secret names.
     """
     section(f"Add the library {library.short}")
     if features is None:
@@ -1817,6 +1830,11 @@ def add_library(
         raise SettingsError(
             "the private_repo_deps feature is off, so the workflows have no steps that would use "
             "the key. Turn it on in .template.toml first"
+        )
+    if _CLIENT_ID.fullmatch(client_id) is None:
+        raise SettingsError(
+            f"'{client_id}' is not a client id. Copy it from the App's page, or from the command "
+            "share-library printed"
         )
     if (repo.host, library.host) != (GITHUB_COM, GITHUB_COM):
         warn(
@@ -1840,7 +1858,12 @@ def add_library(
     _store_variables(gh, repo, values, "Run this again to store it")
     applied(f"stored the key and client id for {library.short}")
 
-    if confirm(f"Delete the key file {key_file}? The repo has the key now."):
+    try:
+        delete = confirm(f"Delete the key file {key_file}? The repo has the key now.")
+    except SettingsError:
+        # The input is closed. The key is stored, so keep the file and show the rest.
+        delete = False
+    if delete:
         try:
             key_file.unlink()
         except OSError as err:
@@ -2300,7 +2323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise
             info("Skipped", "the project has no GitHub repo: its github_host is none")
             return 0
-        features = read_features(root)
+        # share-library depends on no feature, so a broken config must not stop it.
+        features = None if args.command == "share-library" else read_features(root)
         gh = find_gh(host)
         repo = read_repo(gh, name)
         info("Repo", repo.full_name if host == GITHUB_COM else repo.gh_name)

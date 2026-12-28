@@ -898,9 +898,9 @@ def test_real_template_ships_the_settings_script_to_every_project(real_template:
     assert "do_GET" in vulture["ignore_names"]
 
     # GitHub opens security pull requests against main, and ignores an entry with target-branch.
-    entries = (project / ".github/dependabot.yml").read_text().split("  - package-ecosystem: ")[1:]
-    uv = [entry for entry in entries if entry.startswith('"uv"')]
+    config = yaml.safe_load((project / ".github/dependabot.yml").read_text())
+    uv = [entry for entry in config["updates"] if entry["package-ecosystem"] == "uv"]
     assert len(uv) == 2
-    (security,) = [entry for entry in uv if "target-branch:" not in entry]
-    assert "open-pull-requests-limit: 0" in security
-    assert 'assignees: ["octo-dev"]' in security
+    (security,) = [entry for entry in uv if "target-branch" not in entry]
+    assert security["open-pull-requests-limit"] == 0
+    assert security["assignees"] == ["octo-dev"]

@@ -26,6 +26,9 @@ uv run scripts/github_settings.py share-library
   second one.
 - Each time, it opens the App's page. Click "Generate a private key" there to download a `.pem`
   file for one consumer.
+- The first time, it also asks you to delete the key GitHub made with the App, and shows its
+  fingerprint. Nobody has that key. Generate the consumer's key first, because GitHub does not
+  delete an App's only key.
 - It ends with the command for step 2.
 
 If the library is not made from this template, copy `scripts/github_settings.py` into it for this
@@ -142,6 +145,6 @@ names.
 
 These are written to work, but have not been tried on real repos:
 
-- A project on github.com with a library on ghe.com, and the reverse. `add-library` warns about
-  each combination with ghe.com.
+- Every combination with ghe.com: the project there, the library there, or both. `add-library`
+  warns about each.
 - Dependabot with libraries in two accounts on the same host.

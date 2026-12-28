@@ -937,6 +937,8 @@ def test_main_says_when_nothing_changed(
 ) -> None:
     monkeypatch.setattr(gs, "read_features", lambda root: frozenset())
     monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
+    # The tests must pass from a copy of the files that is not a git checkout too.
+    monkeypatch.setattr(gs, "checkout_root", lambda cwd: cwd)
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
@@ -1498,6 +1500,8 @@ def _main_setup(monkeypatch: pytest.MonkeyPatch, tty: bool, missing: list[str]) 
     created: list[Any] = []
     monkeypatch.setattr(gs, "read_features", lambda root: frozenset({"security_automerge"}))
     monkeypatch.setattr(gs, "find_gh", lambda host: FakeGh())
+    # The tests must pass from a copy of the files that is not a git checkout too.
+    monkeypatch.setattr(gs, "checkout_root", lambda cwd: cwd)
     monkeypatch.setattr(gs, "resolve_repo", lambda cwd: (GITHUB, "o/r"))
     monkeypatch.setattr(gs, "read_repo", lambda gh, name: a_repo())
     monkeypatch.setattr(
@@ -1753,7 +1757,17 @@ def test_library_names(text: str, names: tuple[str, ...]) -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "text",
-    ["lib", "gitlab.com/o/r", "a/b/c/d", "o/", "o/r x", "https://github.com/o/r", "-x/r", "o/.."],
+    [
+        "lib",
+        "o/.git",
+        "gitlab.com/o/r",
+        "a/b/c/d",
+        "o/",
+        "o/r x",
+        "https://github.com/o/r",
+        "-x/r",
+        "o/..",
+    ],
 )
 def test_parse_library_refuses(text: str) -> None:
     with pytest.raises(gs.SettingsError, match=r"\[HOST/\]OWNER/LIBRARY"):
@@ -1764,6 +1778,8 @@ def test_parse_library_refuses(text: str) -> None:
 def test_library_address_always_names_the_host() -> None:
     assert gs.parse_library("o/r").address == "github.com/o/r"
     assert gs.parse_library("Acme.ghe.com/o/r").address == "acme.ghe.com/o/r"
+    # As in a clone address. GitHub allows no repo name that ends in .git.
+    assert gs.parse_library("o/r.git").address == "github.com/o/r"
 
 
 @pytest.mark.unit
@@ -1829,9 +1845,12 @@ def test_read_key_refuses_other_files(tmp_path: Path, content: str | None) -> No
 
 
 def _share(
-    monkeypatch: pytest.MonkeyPatch, gh: FakeGh, repo: Any = None
+    monkeypatch: pytest.MonkeyPatch, gh: FakeGh, repo: Any = None, key: str = "PEMSECRET"
 ) -> tuple[list[str], dict[str, Any]]:
-    """Run ``share_library`` with GitHub's part faked; return the pages shown and the manifest."""
+    """Run ``share_library`` with GitHub's part faked; return the pages shown and the manifest.
+
+    The task shown with the last page is added to the manifest's dict as ``task``.
+    """
     got: dict[str, Any] = {}
 
     def fake_receive(visit_page: Any, post_url: str, manifest: Any, wait: float) -> str:
@@ -1839,13 +1858,40 @@ def _share(
         return "CODE"
 
     monkeypatch.setattr(gs, "receive_code", fake_receive)
-    gh.responses[("POST", "/app-manifests/CODE/conversions")] = dict(CONVERSION)
+    gh.responses[("POST", "/app-manifests/CODE/conversions")] = {**CONVERSION, "pem": key}
     gh.responses.setdefault(INSTALLATIONS, INSTALLED)
     opened: list[str] = []
-    gs.share_library(
-        gh, repo or a_repo(private=True), visit_page=lambda url, task: opened.append(url)
-    )
+    tasks: list[str] = []
+
+    def visit_page(url: str, task: str) -> None:
+        opened.append(url)
+        tasks.append(task)
+
+    gs.share_library(gh, repo or a_repo(private=True), visit_page=visit_page)
+    got["task"] = tasks[-1]
     return opened, got
+
+
+@pytest.mark.unit
+def test_share_library_asks_to_delete_the_key_nobody_has(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # GitHub makes a key with each new App. It refuses to delete an App's only key, so the
+    # project's key has to come first.
+    terminal(monkeypatch)
+    _, got = _share(monkeypatch, FakeGh(), key=KEY)
+    task = got["task"]
+    assert gs.key_fingerprint(KEY) in task
+    assert task.index("Generate a private key") < task.index("delete the key")
+    shown = capsys.readouterr()
+    assert KEY.splitlines()[1] not in shown.out + shown.err + task
+
+
+@pytest.mark.unit
+def test_share_library_later_runs_ask_to_delete_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    terminal(monkeypatch)
+    _, got = _share(monkeypatch, FakeGh(dict(REGISTERED)))
+    assert "delete" not in got["task"]
 
 
 REGISTERED = {
@@ -1904,7 +1950,8 @@ def test_share_library_with_an_app_only_makes_a_key(
     gh = FakeGh({**REGISTERED, org_list: INSTALLED})
     opened, got = _share(monkeypatch, gh, a_repo(private=True, **overrides))
     assert opened == [page]
-    assert (got, gh.runs) == ({}, [])
+    assert "manifest" not in got
+    assert gh.runs == []
     out = capsys.readouterr().out
     assert gs.pat_form_url(overrides.get("host", GITHUB), "o") in out
     assert out.rstrip().endswith(
@@ -2023,6 +2070,45 @@ def test_add_library_can_keep_the_key_file(monkeypatch: pytest.MonkeyPatch, tmp_
     assert key_file.read_text() == KEY
     assert "key.pem" in prompts[1]
     assert gh.runs[-1][1] == "PATVALUE"
+
+
+@pytest.mark.unit
+def test_add_library_goes_on_when_the_input_closes_at_the_key_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answers(monkeypatch, "y")  # then the input is closed
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    key_file, _ = _add(monkeypatch, tmp_path, gh, pat=None)
+    assert key_file.exists()
+    assert "client-id: ${{ vars.LIB_OCTO_LIB_CLIENT_ID }}" in capsys.readouterr().out
+
+
+@pytest.mark.unit
+def test_add_library_goes_on_when_the_input_closes_at_the_pat_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    terminal(monkeypatch)
+    answers(monkeypatch, "y", "n")  # then the real page prompt finds the input closed
+    monkeypatch.setattr("getpass.getpass", lambda prompt: pytest.fail("asked for the PAT"))
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(KEY)
+    gh = FakeGh(errors={PAT_SECRET: 404})
+    gs.add_library(gh, a_repo(), gs.parse_library("octo/lib"), "Iv9", key_file, DEPS_ON)
+    assert len(gh.runs) == 4
+    assert "no PAT stored" in capsys.readouterr().err
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("client_id", ["", "<id>", "Iv1 x", "-x", "SHA256:abc="])
+def test_add_library_refuses_text_that_is_no_client_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, client_id: str
+) -> None:
+    key_file = tmp_path / "key.pem"
+    key_file.write_text(KEY)
+    gh = FakeGh()
+    with pytest.raises(gs.SettingsError, match="client id"):
+        gs.add_library(gh, a_repo(), gs.parse_library("o/lib"), client_id, key_file, DEPS_ON)
+    assert gh.events == []
 
 
 @pytest.mark.unit
@@ -2241,6 +2327,21 @@ def test_main_runs_share_library(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(gs, "apply_settings", lambda *args: pytest.fail("ran the plain run"))
     assert gs.main(["share-library"]) == 0
     assert seen == ["o/r"]
+
+
+@pytest.mark.unit
+def test_share_library_does_not_need_a_valid_project_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _main_setup(monkeypatch, True, [])
+
+    def broken(root: Path) -> frozenset[str]:
+        raise gs.SettingsError("cannot read .template.toml")
+
+    monkeypatch.setattr(gs, "read_features", broken)
+    monkeypatch.setattr(gs, "share_library", lambda gh, repo: None)
+    assert gs.main(["share-library"]) == 0
+    assert gs.main(ADD) == 1
 
 
 @pytest.mark.unit
