@@ -14,7 +14,8 @@ runs with the same choice:
 
     uv run pytest-timing compare <before.json> <after.json>
 
-tests/conftest.py imports the two hooks, which is what makes pytest call them.
+tests/conftest.py names this module in pytest_plugins, which is what makes pytest
+call the hooks.
 """
 
 from __future__ import annotations

@@ -360,6 +360,7 @@ def test_real_template_agent_docs_match_the_features(real_template: Path, choice
     assert "never in plain text on disk" in agents
     assert ("mark_remote_disposable.py" in testing) is on
     assert ("no remote check" in testing) is not on
+    assert ("pytest-timing compare" in testing) is on
 
 
 @pytest.mark.integration
@@ -382,6 +383,26 @@ def test_real_template_publishes_docs_only_with_github_pages(
     assert (project / "tests/test_docs_workflow.py").is_file() is on
     for rel in ("README.md", ".github/ISSUE_TEMPLATE/config.yml"):
         assert ("github.io" in (project / rel).read_text()) is on, rel
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("flag", "on"), [("true", True), ("false", False), (None, False)])
+def test_real_template_records_timings_only_with_pytest_timing(
+    real_template: Path, flag: str | None, on: bool
+) -> None:
+    # pytest-timing is alpha software, so a project gets it only by asking.
+    project = real_template.parent / f"timing-{flag or 'default'}"
+    choice = [] if flag is None else ["--feature", f"pytest_timing={flag}"]
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES, *choice
+    )
+    assert code == 0, err
+    assert (project / "tests/timing_recorder.py").is_file() is on
+    assert (project / "tests/test_timing_recorder.py").is_file() is on
+    assert ("tests.timing_recorder" in (project / "tests/conftest.py").read_text()) is on
+    groups = tomllib.loads((project / "pyproject.toml").read_text())["dependency-groups"]
+    assert ("pytest-timing==0.4.0" in groups["test"]) is on
+    assert ('"pytest-timing"' in (project / ".github/dependabot.yml").read_text()) is on
 
 
 @pytest.mark.integration

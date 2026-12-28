@@ -788,6 +788,24 @@ def test_why_not_refuses_a_major_update(main_repo: Path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("new", "reason"),
+    [("0.4.1", "a person reviews every version of: pytest-timing"), ("0.4.0", None)],
+)
+def test_why_not_waits_for_a_package_a_person_reviews(
+    main_repo: Path, new: str, reason: str | None
+) -> None:
+    def timing(version: str) -> str:
+        return f'[[package]]\nname = "pytest-timing"\nversion = "{version}"\n\n'
+
+    (main_repo / "uv.lock").write_text(a_lock("1.0.0", extra=timing("0.4.0")), encoding="utf-8")
+    sh(main_repo, "commit", "-qam", "timing")
+    gh, pr = FakeGh(), a_pr()
+    serve_pr(gh, pr, head_lock=a_lock("1.0.1", extra=timing(new)))
+    assert sr.why_not(gh, REPO, pr, main_repo, "my-proj") == reason
+
+
+@pytest.mark.unit
 def test_lock_version_sets_collects_every_entry_of_a_name() -> None:
     lock = a_lock("1.0.0", extra='[[package]]\nname = "foo"\nversion = "2.0.0"\n\n')
     assert sr.lock_version_sets(lock)["foo"] == frozenset({"1.0.0", "2.0.0"})

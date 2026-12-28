@@ -17,7 +17,13 @@ from tests import timing_recorder as recorder
 
 ROOT = Path(__file__).resolve().parent.parent
 
-SAMPLE_CONFTEST = "from tests.timing_recorder import pytest_configure, pytest_unconfigure\n"
+SAMPLE_CONFTEST = """\
+pytest_plugins = ["tests.timing_recorder"]
+
+
+def pytest_configure(config):
+    pass  # a hook of the project's own, which must not replace the recorder's
+"""
 SAMPLE_INI = "[pytest]\ntestpaths = checks\nmarkers =\n    live: needs a network\n"
 SAMPLE_TESTS = """\
 import time

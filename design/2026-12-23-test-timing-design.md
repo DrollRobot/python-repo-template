@@ -27,7 +27,8 @@ branch first, and the user then decided to keep it.
 ## Non-goals
 
 - Making any test faster.
-- Projects made from the template do not get any of this.
+- Projects made from the template do not get any of this. Changed later: see
+  `2026-12-27-pytest-timing-feature-design.md`.
 - No rules for agents on adding tests yet.
 
 ## Constraints

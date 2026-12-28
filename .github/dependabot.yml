@@ -73,7 +73,7 @@ updates:
       # </template-only>
       - dependency-name: "uv-build"
         update-types: ["version-update:semver-minor"]
-      # <template-only>
+      # <template-only feature="pytest_timing">
       # alpha, pinned exactly: a person reviews every upgrade
       - dependency-name: "pytest-timing"
         update-types: ["version-update:semver-minor", "version-update:semver-patch"]
