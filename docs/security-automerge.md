@@ -212,7 +212,7 @@ permission to that job's `permissions` block, and the step at the marker:
 
       # --- project steps: add your own here (for example a cloud sign-in) ---
       - name: Sign in to Azure
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@<commit hash>
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
