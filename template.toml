@@ -174,7 +174,6 @@ managed = [
   "tests/test_no_inline_suppressions_for_secrets.py",
   "tests/secrets_push_check.py",
   "tests/test_secrets_push_check.py",
-  "tests/test_secrets_guards_under_hook_env.py",
   "tests/test_scripts_stand_alone.py",
   "scripts/wait_for_ci.py",
   "tests/test_wait_for_ci.py",
