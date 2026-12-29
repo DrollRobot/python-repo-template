@@ -111,6 +111,7 @@ testpaths = ["tests", ".local/tests"]  # .local/tests: personal tests kept out o
 pythonpath = ["."]
 addopts = [
     "-n", "auto",  # run tests in parallel (pytest-xdist); pass -n 0 to run in series
+    "--dist", "worksteal",  # an idle process takes queued tests from a busy one
     "--strict-markers",
     "--strict-config",
 ]
