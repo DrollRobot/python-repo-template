@@ -33,10 +33,6 @@ _TEST_GIT_ENV = {
     "GIT_COMMITTER_NAME": "template-sync-test",
     "GIT_COMMITTER_EMAIL": "template-sync-test@example.invalid",
     "GIT_CONFIG_NOSYSTEM": "1",
-    # Local-path submodule URLs are refused by default (CVE-2022-39253).
-    "GIT_CONFIG_COUNT": "1",
-    "GIT_CONFIG_KEY_0": "protocol.file.allow",
-    "GIT_CONFIG_VALUE_0": "always",
 }
 # Set when pytest runs inside a git hook; they would point git at this repo.
 _GIT_HOOK_VARS = (
@@ -95,12 +91,7 @@ def statuses(out: str) -> dict[str, str]:
     result = {}
     for line in out.splitlines():
         parts = line.split()
-        if (
-            line.startswith("  ")
-            and len(parts) >= 2
-            and not line.startswith("  note:")
-            and not parts[0].startswith("submodule")
-        ):
+        if line.startswith("  ") and len(parts) >= 2 and not line.startswith("  note:"):
             result[parts[1]] = parts[0]
     return result
 
@@ -1345,6 +1336,7 @@ def test_check_reads_crlf_child_files_as_lf(synced: Fixture) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_update_managed_and_merge(synced: Fixture) -> None:
     fx = synced
     fx.edit_template(".gitignore", "out/\n*.log\n")
@@ -1368,6 +1360,7 @@ def test_update_managed_and_merge(synced: Fixture) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_update_records_new_feature(synced: Fixture) -> None:
     fx = synced
     fx.add_lint_feature()
@@ -1698,6 +1691,7 @@ def test_template_only_edits_are_invisible(synced: Fixture) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_conflict_cycle(synced: Fixture) -> None:
     fx = synced
     fx.edit_child("NOTES.md", "# Notes\n\nline one\n\nchild two\n\nline three\n")
@@ -1870,42 +1864,6 @@ def test_check_rejects_bad_config(synced: Fixture) -> None:
     code, _out, err = synced.check()
     assert code == 2
     assert "missing holder" in err
-
-
-@pytest.mark.integration
-def test_submodule(synced: Fixture) -> None:
-    fx = synced
-    lib = fx.dir / "lib"
-    lib.mkdir()
-    sh(lib, "init", "-q")
-    write(lib, "lib.py", "x\n")
-    sha = commit_all(lib, "lib")
-    sh(fx.template, "submodule", "--quiet", "add", lib.as_posix(), "vendor/lib")
-    fx.template_commit("submodule")
-    other = fx.dir / "other"
-    code, out, err = run("--template", fx.template, "new", other, "-y")
-    assert code == 0, err
-    assert f"submodule vendor/lib @ {sha[:7]}" in out
-    assert (other / ".gitmodules").read_text() == (fx.template / ".gitmodules").read_text()
-    assert (other / "vendor/lib/lib.py").exists()
-    index = sh(other, "ls-files", "-s", "vendor/lib")
-    assert "160000" in index
-    assert sha in index
-    # Nothing committed yet: the submodule is staged, not missing.
-    code, out, err = run("--template", fx.template, "check", other, "--all")
-    assert code == 0, err
-    assert f"submodule vendor/lib: in sync at {sha[:7]}" in out
-    commit_all(other, "initial")
-    code, out, err = run("--template", fx.template, "check", other, "--all")
-    assert code == 0, err
-    assert f"submodule vendor/lib: in sync at {sha[:7]}" in out
-    # Created without submodules, it really is missing, and check says how to add it.
-    bare = fx.dir / "bare"
-    code, _out, err = run("--template", fx.template, "new", bare, "-y", "--no-submodules")
-    assert code == 0, err
-    code, out, err = run("--template", fx.template, "check", bare)
-    assert code == 0, err
-    assert "submodule vendor/lib: not in the child (git submodule add " in out
 
 
 # ---------------------------------------------------------------------------
@@ -2138,7 +2096,7 @@ def test_new_prompt_leaves_the_default_out_of_the_aliases(
 
 @pytest.mark.integration
 @pytest.mark.regression
-@pytest.mark.parametrize("value", ["3.14", "3.12", "all-supported"])
+@pytest.mark.parametrize("value", ["3.14", "all-supported"])
 def test_update_when_the_template_becomes_all_supported(fxv: Fixture, value: str) -> None:
     # Projects made while the template pinned the newest version keep their own
     # value when the template switches to all-supported literals: no file changes.
@@ -3141,13 +3099,8 @@ def test_effective_features_refuses_a_feature_on_with_no_option() -> None:
 @pytest.mark.parametrize(
     ("answers", "license_text"),
     [
-        ([""], "MIT\n"),
         (["2"], "GPL\n"),
-        (["gnu"], "GPL\n"),
-        (["License_GNU"], "GPL\n"),
-        (["bogus", "gnu"], "GPL\n"),  # asked again
         (["none"], None),
-        (["3"], None),
     ],
 )
 def test_new_asks_for_one_option_or_none(

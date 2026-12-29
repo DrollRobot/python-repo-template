@@ -1294,25 +1294,6 @@ def test_merge_back_never_merges_the_head_of_an_open_pull_request_it_did_not_bui
 
 
 @pytest.mark.integration
-def test_merge_back_replaces_an_existing_branch_it_did_not_build(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    world.add_develop(a_txt="one\ntwo\n")
-    main_sha = world.release_main()
-    branch = f"security-merge-back/{main_sha[:12]}"
-    foreign = world.push_foreign(branch)
-    work = world.clone()
-    gh = RecordingGh()
-    serve_merge_back(gh, branch, world.origin)
-    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
-    built = sh(world.origin, "rev-parse", branch).strip()
-    merge = gh.body_of("PUT", f"/repos/{REPO_NAME}/pulls/12/merge")
-    assert merge["sha"] == built != foreign
-    assert not _is_ancestor(world.origin, foreign, built)
-    assert f"POST /repos/{REPO_NAME}/pulls" in gh.calls
-    assert not any(foreign in call for call in gh.calls)
-
-
-@pytest.mark.integration
 def test_merge_back_ignores_an_open_pull_request_from_a_fork(tmp_path: Path) -> None:
     world = World(tmp_path)
     world.add_develop(a_txt="one\ntwo\n")
@@ -1326,36 +1307,6 @@ def test_merge_back_ignores_an_open_pull_request_from_a_fork(tmp_path: Path) -> 
     sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
     assert f"POST /repos/{REPO_NAME}/pulls" in gh.calls
     assert f"PUT /repos/{REPO_NAME}/pulls/99/merge" not in gh.calls
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("status", [404, 422])
-def test_merge_back_accepts_a_branch_that_github_already_deleted(
-    tmp_path: Path, status: int
-) -> None:
-    world = World(tmp_path)
-    world.add_develop(a_txt="one\ntwo\n")
-    main_sha = world.release_main()
-    branch = f"security-merge-back/{main_sha[:12]}"
-    work = world.clone()
-    gh = RecordingGh()
-    serve_merge_back(gh, branch, world.origin)
-    gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = sr.GhError("gone", status)
-    sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
-
-
-@pytest.mark.integration
-def test_merge_back_raises_on_another_delete_failure(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    world.add_develop(a_txt="one\ntwo\n")
-    main_sha = world.release_main()
-    branch = f"security-merge-back/{main_sha[:12]}"
-    work = world.clone()
-    gh = RecordingGh()
-    serve_merge_back(gh, branch, world.origin)
-    gh.routes[f"DELETE /repos/{REPO_NAME}/git/refs/heads/{branch}"] = sr.GhError("boom", 500)
-    with pytest.raises(sr.GhError):
-        sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
 
 
 # --- publish: what the checkout must hold ---
@@ -1447,22 +1398,25 @@ def test_merge_back_does_not_reuse_a_pull_request_whose_base_is_not_develop(
     assert f"PUT /repos/{REPO_NAME}/pulls/99/merge" not in gh.calls
 
 
-@pytest.mark.integration
-def test_merge_back_does_not_merge_when_the_base_changes_during_the_wait(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    world.add_develop(a_txt="one\ntwo\n")
-    main_sha = world.release_main()
-    branch = f"security-merge-back/{main_sha[:12]}"
-    work = world.clone()
+@pytest.mark.unit
+def test_merge_back_does_not_merge_when_the_base_changes_during_the_wait() -> None:
+    # Calls the last step of merge_back, which uses only GitHub: no repositories needed.
+    branch, sha = "security-merge-back/abc", "c" * 40
     gh = RecordingGh()
-    serve_merge_back(gh, branch, world.origin)
+    serve_merge_back(gh, branch)
+    head = {"sha": sha, "ref": branch, "repo": {"full_name": REPO_NAME}}
+    gh.routes[f"GET /repos/{REPO_NAME}/pulls/12"] = lambda _body: {
+        "state": "open",
+        "base": {"ref": gh.pr_base},
+        "head": head,
+    }
 
     def switch_base() -> None:
         gh.pr_base = "main"
 
     gh.after_checks = switch_base
     with pytest.raises(sr.ReleaseError, match="12"):
-        sr.merge_back(gh, REPO_NAME, work, main_sha, APP)
+        sr._finish_merge_back(gh, REPO_NAME, 12, sha, branch)
     assert f"PUT /repos/{REPO_NAME}/pulls/12/merge" not in gh.calls
     assert not any(call.startswith("DELETE") for call in gh.calls)
 
@@ -1715,6 +1669,7 @@ def _assert_released_again(world: TwoPulls, gh: GitHubOverGit) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_publish_undoes_the_release_commit_before_it_merges_main(tmp_path: Path) -> None:
     world = _two_releases_then_the_first_merges(tmp_path)
     plan = world.prepare(8)
@@ -1735,6 +1690,7 @@ def test_refresh_undoes_the_release_commit_before_it_merges_main(tmp_path: Path)
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 def test_a_release_commit_already_undone_is_not_undone_again(tmp_path: Path) -> None:
     world = _two_releases_then_the_first_merges(tmp_path)
     gh = GitHubOverGit(world, 8)

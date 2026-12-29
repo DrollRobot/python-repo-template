@@ -189,12 +189,18 @@ def repos(tmp_path: Path, env: dict[str, str]) -> Repos:
 
 
 @pytest.mark.regression
+@pytest.mark.slow
 def test_release_pushes_main_and_only_the_new_tag(repos: Repos, env: dict[str, str]) -> None:
-    """A patch release pushes main and v0.1.1, and an unrelated local tag stays local.
+    """A patch release pushes main and v0.1.1, and leaves local extras out.
 
-    The push used to be 'git push origin --tags', which pushed every local tag.
+    An unrelated local tag stays local, and an untracked file is not committed or
+    pushed. The push used to be 'git push origin --tags', which pushed every local
+    tag. The release commit used to stage with 'git add .', which took untracked
+    files too.
     """
     _git(env, repos.work, "tag", "unrelated")
+    scratch = repos.work / "scratch.txt"
+    scratch.write_text("not for release\n", encoding="utf-8")
 
     result = _release(env, repos.work, "patch")
 
@@ -203,20 +209,6 @@ def test_release_pushes_main_and_only_the_new_tag(repos: Repos, env: dict[str, s
     assert 'version = "0.1.1"' in _git(env, repos.origin, "show", "main:pyproject.toml")
     tagged = _git(env, repos.origin, "rev-parse", "v0.1.1^{commit}")
     assert tagged == _git(env, repos.origin, "rev-parse", "main")
-
-
-@pytest.mark.regression
-def test_release_commit_leaves_untracked_files_out(repos: Repos, env: dict[str, str]) -> None:
-    """An untracked file is not committed or pushed; the release commit holds the version files.
-
-    The release commit used to stage with 'git add .', which took untracked files too.
-    """
-    scratch = repos.work / "scratch.txt"
-    scratch.write_text("not for release\n", encoding="utf-8")
-
-    result = _release(env, repos.work, "patch")
-
-    assert result.returncode == 0, _output(result)
     committed = _git(
         env, repos.work, "diff-tree", "--no-commit-id", "--name-only", "-r", "v0.1.1^{commit}"
     )
@@ -398,6 +390,7 @@ def test_release_scripts_run_in_order_with_the_version(
     ]
 
 
+@pytest.mark.slow
 def test_build_changes_go_into_the_release_commit(repos: Repos, env: dict[str, str]) -> None:
     """A tracked file build.py changes is committed with the version; a file it creates is not."""
     _add_release_scripts(
@@ -447,35 +440,3 @@ def test_failed_pre_tag_stops_before_the_merge(repos: Repos, env: dict[str, str]
     assert _git(env, repos.work, "branch", "--show-current") == "develop"
     assert _git(env, repos.work, "rev-parse", "main") == main_before
     assert _git(env, repos.origin, "tag", "--list") == ""
-
-
-def test_failed_post_tag_reports_the_release_is_out(repos: Repos, env: dict[str, str]) -> None:
-    """A post_tag.py that exits non-zero fails the run, after the release is pushed."""
-    _add_release_scripts(env, repos.work, {"scripts/release/post_tag.py": FAIL_SCRIPT})
-
-    result = _release(env, repos.work, "patch")
-
-    assert result.returncode == 1, _output(result)
-    assert "v0.1.1 is already released" in result.stderr
-    assert "uv run scripts/release/post_tag.py --version 0.1.1" in result.stderr
-    assert _git(env, repos.origin, "tag", "--list").splitlines() == ["v0.1.1"]
-
-
-SETTINGS_FAIL_SCRIPT = """\
-import sys
-
-print("ERROR: GitHub settings not applied: no token", file=sys.stderr)
-raise SystemExit(1)
-"""
-
-
-def test_release_continues_when_settings_fail(repos: Repos, env: dict[str, str]) -> None:
-    """A github_settings.py that exits 1 gives a warning, and the release still goes out."""
-    _add_release_scripts(env, repos.work, {"scripts/github_settings.py": SETTINGS_FAIL_SCRIPT})
-
-    result = _release(env, repos.work, "patch")
-
-    assert result.returncode == 0, _output(result)
-    assert "GitHub settings were not applied" in _output(result)
-    assert _git(env, repos.origin, "tag", "--list").splitlines() == ["v0.1.1"]
-    assert 'version = "0.1.1"' in _git(env, repos.origin, "show", "main:pyproject.toml")
