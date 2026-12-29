@@ -41,6 +41,11 @@ changes (see the [README](README.md)).
   Install the latest version of `audit-dependencies` on machines that make
   releases.
 
+### Fixed
+
+- A new project's `.template.toml` names the checkout `../python-repo-template`. In existing
+  projects, change `python_repo_template` there by hand.
+
 ## [2.4.0] - 2026-12-24 - Logging module and opt-in coverage
 
 ### Added

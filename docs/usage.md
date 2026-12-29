@@ -40,7 +40,7 @@ after it.
 `check` compares the project with the template's current commit. It writes nothing.
 
 ```bash
-git -C ../python_repo_template pull
+git -C ../python-repo-template pull
 uv run scripts/template_sync.py check ../my-widget
 ```
 
