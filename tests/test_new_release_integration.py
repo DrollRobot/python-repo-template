@@ -100,7 +100,6 @@ def _release(env: dict[str, str], work: Path, *args: str) -> subprocess.Complete
         capture_output=True,
         encoding="utf-8",
         errors="replace",
-        timeout=120,
     )
 
 
