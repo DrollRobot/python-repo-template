@@ -836,7 +836,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         The parsed arguments.
     """
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description="Wait for every GitHub Actions job on a commit to finish, and report whether "
+        "they all passed."
     )
     parser.add_argument("--sha", default="HEAD", help="commit to check (default: HEAD)")
     parser.add_argument("--repo", help="[HOST/]OWNER/NAME (default: the origin remote)")

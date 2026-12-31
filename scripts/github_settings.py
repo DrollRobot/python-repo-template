@@ -2278,7 +2278,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         0 when done, 1 after printing an error or when a prompt is answered 'n', 130 on
         Ctrl+C.
     """
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0] if __doc__ else None)
+    parser = argparse.ArgumentParser(
+        description="Interactively give the project's GitHub repo the settings that its "
+        "features need."
+    )
     parser.add_argument(
         "-y",
         "--yes",

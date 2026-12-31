@@ -3541,7 +3541,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     parser = argparse.ArgumentParser(
         prog="template_sync.py",
-        description=(__doc__ or "").split("\n\n", 1)[0],
+        description="Create projects from this template and keep them in sync with it.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Strategies: managed (template owns it), merge (3-way), seed (copied once).",
     )

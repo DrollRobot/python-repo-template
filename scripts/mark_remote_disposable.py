@@ -76,7 +76,7 @@ def _die(message: str) -> NoReturn:
 def main() -> None:
     """Confirm with the user and write the disposability marker."""
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description="Mark the remote target this project points at as safe to destroy."
     )
     parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
     args = parser.parse_args()

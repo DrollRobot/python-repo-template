@@ -3094,7 +3094,9 @@ def _parser() -> argparse.ArgumentParser:
     Returns:
         The parser, with one subcommand per step.
     """
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Release logic for merging Dependabot security fixes on their own."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     pick = commands.add_parser("select", help="pick the pull request to merge")
     pick.add_argument("--event-name", required=True)

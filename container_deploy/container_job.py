@@ -2681,7 +2681,8 @@ def main(argv: list[str] | None = None) -> None:
     """
     global _assume_yes
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description="Create or update a repo's Azure Container Apps jobs, and all they need, "
+        "from a config file."
     )
     parser.add_argument(
         "config",
