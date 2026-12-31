@@ -103,8 +103,10 @@ With the [`rich`](rich.md) feature on too, the terminal and end-of-run lines
 change on a screen:
 
 - The level word of a problem takes the color of its role in `style.py`.
-- A long message wraps under the start of the message. A traceback is not
-  wrapped.
+- A long message wraps under the start of the message. It is not wrapped when
+  the message starts past the middle of the screen, as it often does in `full`,
+  or when the message is not last in a custom format.
+- A traceback is not wrapped, except by `rich` while a progress bar is showing.
 - A line logged while a progress bar is showing appears above the bar.
 
 ```

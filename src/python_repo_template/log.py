@@ -32,7 +32,6 @@ import platformdirs
 from python_repo_template.style import Output, Role
 
 # </template-only>
-
 PACKAGE = __name__.rpartition(".")[0]
 """The package's import name. Loggers named after its modules are the project's own."""
 
@@ -542,7 +541,11 @@ class _StreamHandler(_Redacting, logging.StreamHandler):  # type: ignore[type-ar
 
 # <template-only feature="rich">
 class _LiveStreamHandler(_StreamHandler):
-    """Write to the current standard error, which rich replaces while a progress bar shows."""
+    """Write above a rich progress bar, which replaces standard error while it shows.
+
+    Any other replacement of standard error, such as ``contextlib.redirect_stderr``, is left
+    alone.
+    """
 
     def emit(self, record: logging.LogRecord) -> None:
         """Write ``record`` above the progress bar, if one is showing.
@@ -550,8 +553,13 @@ class _LiveStreamHandler(_StreamHandler):
         Args:
             record: The record.
         """
-        self.stream = sys.stderr
-        super().emit(record)
+        configured = self.stream
+        if hasattr(sys.stderr, "rich_proxied_file"):
+            self.stream = sys.stderr
+        try:
+            super().emit(record)
+        finally:
+            self.stream = configured
 
 
 # </template-only>

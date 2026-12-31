@@ -251,20 +251,20 @@ def test_real_template_new_project_is_clean(real_template: Path, choice: str) ->
         assert any(f'"{name}"' in entrypoint for name in pyproject["project"]["scripts"])
 
 
-# The sample projects CI runs the gates in have logging and rich both on or both off. log.py
-# and style.py also have to pass with only one of them.
+# log.py and style.py have to pass with either feature alone, which no CI sample project has,
+# and with both, which only the live sample test checks.
 @pytest.mark.integration
-@pytest.mark.parametrize(("on", "off"), [("logging", "rich"), ("rich", "logging")])
-def test_real_template_with_one_of_logging_and_rich_is_clean(
-    real_template: Path, on: str, off: str
+@pytest.mark.parametrize(("logs", "rich"), [("true", "false"), ("false", "true"), ("true", "true")])
+def test_real_template_with_logging_or_rich_is_clean(
+    real_template: Path, logs: str, rich: str
 ) -> None:
-    project = real_template.parent / f"my-widget-only-{on}"
+    project = real_template.parent / f"my-widget-logging-{logs}-rich-{rich}"
     code, _out, err = run(
         "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES,
-        "--feature", f"{on}=true", "--feature", f"{off}=false",
+        "--feature", f"logging={logs}", "--feature", f"rich={rich}",
     )  # fmt: skip
     assert code == 0, err
-    for gate in (["ruff", "format", "--check", "."], ["vulture"]):
+    for gate in (["ruff", "check", "."], ["ruff", "format", "--check", "."], ["vulture"]):
         proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
             [sys.executable, "-m", *gate], cwd=project, capture_output=True, text=True, check=False
         )

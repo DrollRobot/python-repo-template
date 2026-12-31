@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import io
 import json
 import logging
@@ -19,11 +20,6 @@ import platformdirs
 import pytest
 
 from python_repo_template import log
-
-# <template-only feature="rich">
-from python_repo_template.style import Output
-
-# </template-only>
 
 pytestmark = pytest.mark.unit
 
@@ -879,6 +875,16 @@ def test_end_of_run_is_not_colored_off_a_tty(capsys: pytest.CaptureFixture[str])
     assert not ANSI.search(capsys.readouterr().err)
 
 
+def test_redirect_stderr_does_not_capture_terminal_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(file=None)
+    captured = io.StringIO()
+    with contextlib.redirect_stderr(captured):
+        logging.getLogger(OWN).warning("careful")
+    assert captured.getvalue() == ""
+    assert "careful" in tty.getvalue()
+
+
 # <template-only feature="rich">
 # ---------------------------------------------------------------------------
 # rich terminal lines
@@ -929,6 +935,8 @@ def test_a_wrapped_secret_stays_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_log_line_during_a_progress_bar_gets_its_own_line(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from python_repo_template.style import Output
+
     tty = _tty(monkeypatch)
     log.configure_logging(file=None)
     with Output(sys.stderr).progress() as bar:
@@ -941,6 +949,8 @@ def test_a_log_line_during_a_progress_bar_gets_its_own_line(
 def test_redirected_log_lines_stay_on_standard_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from python_repo_template.style import Output
+
     screen = _Tty()
     monkeypatch.setattr(sys, "stdout", screen)
     log.configure_logging(file=None)
