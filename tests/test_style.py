@@ -205,6 +205,59 @@ def test_the_module_imports_only_the_standard_library_and_rich() -> None:
     assert modules <= sys.stdlib_module_names | {"rich"}
 
 
+# --- log lines ----------------------------------------------------------------------------
+
+PREFIX = "12:00:00 INFO     "  # 18 characters
+
+
+def log_text(text: str, width: int = 40, terminal: bool = True, indent: int = 0) -> str:
+    out = Output(io.StringIO(), terminal=terminal, width=width)
+    return out.log_line(text, indent=indent)
+
+
+def test_log_line_wraps_under_the_indent() -> None:
+    line = PREFIX + "word " * 8 + "end"
+
+    text = ANSI.sub("", log_text(line, indent=18))
+
+    first, *rest = text.split("\n")
+    assert first.startswith(PREFIX + "word")
+    assert rest
+    assert all(part.startswith(" " * 18 + "w") or part.strip() == "end" for part in rest)
+    assert all(len(part) <= 40 for part in text.split("\n"))
+    assert text.split() == line.split()
+
+
+def test_log_line_indents_a_messages_own_lines() -> None:
+    assert ANSI.sub("", log_text("P: first\nsecond", indent=3)) == "P: first\n   second"
+
+
+def test_log_line_does_not_wrap_when_the_indent_is_over_half_the_width() -> None:
+    line = "x" * 30 + "word " * 8
+
+    assert ANSI.sub("", log_text(line, indent=30)) == line
+
+
+@pytest.mark.usefixtures("truecolor")
+def test_log_line_colors_only_the_marked_text() -> None:
+    out = Output(io.StringIO(), Palette(attention="#010203"), terminal=True, width=80)
+
+    text = out.log_line("WARNING WARNING", mark=slice(0, 7), role=Role.ATTENTION)
+
+    assert text.count("38;2;1;2;3") == 1
+    assert ANSI.sub("", text) == "WARNING WARNING"
+
+
+def test_log_line_prints_brackets_and_emoji_codes_as_written() -> None:
+    assert ANSI.sub("", log_text("[red] :smile:")) == "[red] :smile:"
+
+
+def test_log_line_is_unchanged_in_the_plain_form() -> None:
+    line = PREFIX + "word " * 20
+
+    assert log_text(line, terminal=False, indent=18) == line
+
+
 # --- groups -------------------------------------------------------------------------------
 
 

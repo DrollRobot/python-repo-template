@@ -24,8 +24,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
+from typing import TextIO
 
 import platformdirs
+
+# <template-only feature="rich">
+from python_repo_template.style import Output, Role
+
+# </template-only>
 
 PACKAGE = __name__.rpartition(".")[0]
 """The package's import name. Loggers named after its modules are the project's own."""
@@ -211,21 +217,113 @@ def _console_supports_ansi() -> bool:
     return bool(kernel32.SetConsoleMode(handle, mode.value | enable_virtual_terminal_processing))
 
 
+def _is_screen(stream: object, spec: str) -> bool:
+    """Say whether lines written to ``stream`` in format ``spec`` are read on a screen.
+
+    Args:
+        stream: Where the lines go.
+        spec: The output's format. JSON is read by programs, so it stays as it is.
+
+    Returns:
+        True when ``stream`` is a terminal that understands ANSI codes and ``spec`` is not
+        ``json``.
+    """
+    isatty = getattr(stream, "isatty", None)
+    if spec == "json" or not (callable(isatty) and isatty()):
+        return False
+    return _console_supports_ansi()
+
+
 def _use_color(stream: object, spec: str) -> bool:
     """Say whether lines written to ``stream`` in format ``spec`` get color.
 
     Args:
         stream: Where the lines go.
-        spec: The output's format. JSON is never colored, so it stays valid JSON.
+        spec: The output's format.
 
     Returns:
-        True when ``stream`` is a terminal that shows color, ``NO_COLOR`` is unset or empty,
-        and ``spec`` is not ``json``.
+        True when the lines are read on a screen and ``NO_COLOR`` is unset or empty.
     """
-    isatty = getattr(stream, "isatty", None)
-    if spec == "json" or os.environ.get("NO_COLOR") or not (callable(isatty) and isatty()):
-        return False
-    return _console_supports_ansi()
+    return not os.environ.get("NO_COLOR") and _is_screen(stream, spec)
+
+
+# <template-only feature="rich">
+_ROLES: dict[int, Role] = {
+    logging.WARNING: Role.ATTENTION,
+    logging.ERROR: Role.BAD,
+    logging.CRITICAL: Role.BAD,
+}
+"""The palette role of the level word on the terminal, by level. DEBUG and INFO have none."""
+
+
+class _StyledFormatter(_ColorFormatter):
+    """Wrap a formatter, and color and wrap the lines it formats with ``style.py``."""
+
+    def __init__(self, inner: logging.Formatter, output: Output) -> None:
+        """Wrap ``inner``.
+
+        Args:
+            inner: The formatter that builds the line.
+            output: Styles the line for the stream it goes to.
+        """
+        super().__init__(inner)
+        self.output = output
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Format ``record``, with its level word colored and a long message wrapped.
+
+        A long message continues under the start of the message. A traceback is not wrapped.
+
+        Args:
+            record: The record.
+
+        Returns:
+            The line.
+        """
+        placeholder = "\x00" * len(record.levelname)
+        stand_in = copy.copy(record)
+        stand_in.levelname = placeholder
+        bare = copy.copy(stand_in)  # without traceback or stack
+        bare.exc_info = bare.exc_text = bare.stack_info = None
+        empty = copy.copy(bare)  # without the message, to measure what comes before it
+        empty.msg, empty.args = "", None
+        full = self.inner.format(stand_in)
+        head = self.inner.format(bare)
+        prefix = self.inner.format(empty)
+        if not full.startswith(head):
+            head = full
+        start = head.find(placeholder)
+        line = self.output.log_line(
+            head.replace(placeholder, record.levelname),
+            mark=slice(start, start + len(placeholder)) if start >= 0 else None,
+            role=_ROLES.get(record.levelno),
+            indent=len(prefix) if head.startswith(prefix) else 0,
+        )
+        return line + full[len(head) :].replace(placeholder, record.levelname)
+
+
+# </template-only>
+
+
+def _screen_formatter(formatter: logging.Formatter, stream: TextIO, spec: str) -> logging.Formatter:
+    """Return the formatter for lines written to ``stream``.
+
+    Args:
+        formatter: The formatter that builds the line.
+        stream: Where the lines go.
+        spec: The output's format.
+
+    Returns:
+        ``formatter`` itself, or one that wraps it to style the lines for a screen.
+    """
+    styled: logging.Formatter | None = None
+    # <template-only feature="rich">
+    if _is_screen(stream, spec):
+        styled = _StyledFormatter(formatter, Output(stream))
+    # </template-only>
+    if styled is None and _use_color(stream, spec):
+        styled = _ColorFormatter(formatter)
+    return styled or formatter
 
 
 @dataclass(frozen=True)
@@ -444,6 +542,23 @@ class _StreamHandler(_Redacting, logging.StreamHandler):  # type: ignore[type-ar
     """The terminal output's handler."""
 
 
+# <template-only feature="rich">
+class _LiveStreamHandler(_StreamHandler):
+    """Write to the current standard error, which rich replaces while a progress bar shows."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Write ``record`` above the progress bar, if one is showing.
+
+        Args:
+            record: The record.
+        """
+        self.stream = sys.stderr
+        super().emit(record)
+
+
+# </template-only>
+
+
 class _RecordBuffer(logging.Handler):
     """Keep copies of the records it receives, the newest ``max_records`` when one is set."""
 
@@ -646,8 +761,8 @@ def configure_logging(
             changed.
     """
     terminal_formatter = make_formatter(terminal.format) if terminal else None
-    if terminal_formatter and terminal and _use_color(sys.stderr, terminal.format):
-        terminal_formatter = _ColorFormatter(terminal_formatter)
+    if terminal_formatter and terminal:
+        terminal_formatter = _screen_formatter(terminal_formatter, sys.stderr, terminal.format)
     file_formatter = make_formatter(file.format) if file else None
     end_of_run_formatter = make_formatter(end_of_run.format) if end_of_run else None
 
@@ -679,8 +794,13 @@ def configure_logging(
             _install(handler, "file", file.level, file_formatter, file.hide_library_info)
             log_file = target
     if terminal is not None:
+        stream_handler: type[_StreamHandler] = _StreamHandler
+        # <template-only feature="rich">
+        if _is_screen(sys.stderr, terminal.format):
+            stream_handler = _LiveStreamHandler
+        # </template-only>
         _install(
-            _StreamHandler(sys.stderr),
+            stream_handler(sys.stderr),
             "terminal",
             terminal.level,
             terminal_formatter,
@@ -763,8 +883,7 @@ def print_end_of_run() -> None:
         return
     lines = [f"{len(buffer.records)} problem(s) logged during this run:"]
     formatter = buffer.formatter or logging.Formatter()
-    if _use_color(sys.stderr, buffer.format_spec):
-        formatter = _ColorFormatter(formatter)
+    formatter = _screen_formatter(formatter, sys.stderr, buffer.format_spec)
     lines += [formatter.format(record) for record in buffer.records]
     buffer.records.clear()
     sys.stderr.write("\n".join(lines) + "\n")

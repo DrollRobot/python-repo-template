@@ -10,7 +10,8 @@ changes (see the [README](README.md)).
 
 ### Added
 
-- `rich`: a style module for terminal panels, tables and progress bars. Off by default.
+- `rich`: a style module for terminal output. With `logging`, log lines wrap and take its
+  colors. Off by default.
 - `pytest_timing`: saves each test's time, CPU and memory on every test run. Off
   by default.
 - The scripts work with repos on `<org>.ghe.com`.

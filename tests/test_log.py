@@ -20,6 +20,11 @@ import pytest
 
 from python_repo_template import log
 
+# <template-only feature="rich">
+from python_repo_template.style import Output
+
+# </template-only>
+
 pytestmark = pytest.mark.unit
 
 OWN = f"{log.PACKAGE}.tests"
@@ -741,8 +746,21 @@ def _tty(monkeypatch: pytest.MonkeyPatch) -> _Tty:
     stream = _Tty()
     monkeypatch.setattr(sys, "stderr", stream)
     monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr(log, "_console_supports_ansi", lambda: True)
     return stream
+
+
+def _colored(word: str, text: str) -> bool:
+    """Say whether ``word`` is wrapped in a color."""
+    return re.search(rf"\x1b\[[0-9;]+m{word}\x1b\[0m", text) is not None
+
+
+def test_the_plain_color_formatter_uses_the_ansi_colors() -> None:
+    formatter = log._ColorFormatter(log.make_formatter("message"))
+    assert formatter.format(_record(logging.WARNING)) == (
+        "\x1b[33mWARNING\x1b[0m: Checked 42 tenants"
+    )
 
 
 def test_the_colors_are_the_spec_values() -> None:
@@ -761,15 +779,12 @@ def test_info_has_no_color(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not ANSI.search(tty.getvalue())
 
 
-@pytest.mark.parametrize(
-    ("level", "code"),
-    [(logging.WARNING, "33"), (logging.ERROR, "31"), (logging.CRITICAL, "91")],
-)
-def test_each_level_has_its_color(monkeypatch: pytest.MonkeyPatch, level: int, code: str) -> None:
+@pytest.mark.parametrize("level", [logging.WARNING, logging.ERROR, logging.CRITICAL])
+def test_each_level_has_its_color(monkeypatch: pytest.MonkeyPatch, level: int) -> None:
     tty = _tty(monkeypatch)
     log.configure_logging(file=None)
     logging.getLogger(OWN).log(level, "hello")
-    assert f"\x1b[{code}m{logging.getLevelName(level)}\x1b[0m" in tty.getvalue()
+    assert _colored(logging.getLevelName(level), tty.getvalue())
 
 
 def test_debug_has_no_color(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -791,7 +806,8 @@ def test_a_level_name_inside_the_message_is_not_colored(monkeypatch: pytest.Monk
     log.configure_logging(terminal=log.TerminalOutput(format="message"), file=None)
     logging.getLogger(OWN).info("INFO about the run")
     logging.getLogger(OWN).warning("WARNING again")
-    assert tty.getvalue() == "INFO about the run\n\x1b[33mWARNING\x1b[0m: WARNING again\n"
+    assert _colored("WARNING", tty.getvalue())
+    assert ANSI.sub("", tty.getvalue()) == "INFO about the run\nWARNING: WARNING again\n"
 
 
 def test_json_is_never_colored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -853,7 +869,7 @@ def test_end_of_run_is_colored_on_a_tty(monkeypatch: pytest.MonkeyPatch) -> None
     log.configure_logging(terminal=None, file=None, end_of_run=log.EndOfRunOutput())
     logging.getLogger(OWN).error("broken")
     log.print_end_of_run()
-    assert "\x1b[31mERROR\x1b[0m" in tty.getvalue()
+    assert _colored("ERROR", tty.getvalue())
 
 
 def test_end_of_run_is_not_colored_off_a_tty(capsys: pytest.CaptureFixture[str]) -> None:
@@ -861,6 +877,81 @@ def test_end_of_run_is_not_colored_off_a_tty(capsys: pytest.CaptureFixture[str])
     logging.getLogger(OWN).error("broken")
     log.print_end_of_run()
     assert not ANSI.search(capsys.readouterr().err)
+
+
+# <template-only feature="rich">
+# ---------------------------------------------------------------------------
+# rich terminal lines
+# ---------------------------------------------------------------------------
+
+SCREEN = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+@pytest.fixture(autouse=True)
+def _modern_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep rich from drawing for an old Windows console, as a CI runner would make it."""
+    monkeypatch.setattr("rich.console.WINDOWS", False)
+
+
+def test_a_long_message_wraps_under_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    monkeypatch.setenv("COLUMNS", "60")
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("word " * 12)
+    first, *rest = SCREEN.sub("", tty.getvalue()).rstrip("\n").split("\n")
+    assert first[8:].startswith(" | WARNING  | word")
+    assert rest
+    assert all(part.startswith(" " * 22 + "word") for part in rest)
+
+
+def test_no_color_still_wraps(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("COLUMNS", "60")
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("word " * 12)
+    assert not ANSI.search(tty.getvalue())
+    assert "\n" + " " * 22 + "word" in tty.getvalue()
+
+
+def test_a_wrapped_secret_stays_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = _tty(monkeypatch)
+    monkeypatch.setenv("COLUMNS", "60")
+    monkeypatch.setattr(log, "_SECRETS", ())
+    log.register_secret("abcdefghij" * 5)
+    log.configure_logging(file=None)
+    logging.getLogger(OWN).warning("the key is %s", "abcdefghij" * 5)
+    text = SCREEN.sub("", tty.getvalue())
+    assert "***" in text
+    assert "abcdefghij" not in text
+
+
+def test_a_log_line_during_a_progress_bar_gets_its_own_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tty = _tty(monkeypatch)
+    log.configure_logging(file=None)
+    with Output(sys.stderr).progress() as bar:
+        bar.stage("Working", 2)
+        logging.getLogger(OWN).warning("careful")
+    text = SCREEN.sub("", tty.getvalue().replace("\x1b[2K", "\n"))
+    assert re.search(r"(?m)^\d\d:\d\d:\d\d \| WARNING  \| careful\s*$", text)
+
+
+def test_redirected_log_lines_stay_on_standard_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    screen = _Tty()
+    monkeypatch.setattr(sys, "stdout", screen)
+    log.configure_logging(file=None)
+    with Output(sys.stdout).progress() as bar:
+        bar.stage("Working", 2)
+        logging.getLogger(OWN).warning("careful")
+    assert "careful" not in screen.getvalue()
+    assert "careful" in capsys.readouterr().err
+
+
+# </template-only>
 
 
 # ---------------------------------------------------------------------------

@@ -287,6 +287,37 @@ class Output:
         else:
             self._write(["", self._fit(f"RESULT: {label}" + (f" - {detail}" if detail else ""))])
 
+    def log_line(
+        self, text: str, *, mark: slice | None = None, role: Role | None = None, indent: int = 0
+    ) -> str:
+        """Style one log line, for a logging formatter to return. Nothing is printed.
+
+        Args:
+            text: The line.
+            mark: The part of ``text`` to color, such as the level word, or ``None``.
+            role: The role whose color the marked part takes, or ``None`` for no color.
+            indent: The number of characters before the message. A line that is too wide, and
+                the message's own lines, continue under this column. ``0``, or more than half
+                the width, wraps nothing.
+
+        Returns:
+            The line, with color codes and line breaks. The plain form returns ``text`` as it is.
+        """
+        if not self.terminal:
+            return text
+        styled = Text(self._fit(text))
+        if mark is not None and role is not None:
+            styled.stylize(self._palette.color(role), mark.start, mark.stop)
+        width = self._console.width
+        if 0 < indent <= width // 2:
+            pieces = styled[indent:].wrap(self._console, width - indent, overflow="fold")
+            for piece in pieces:
+                piece.rstrip()
+            styled = styled[:indent].append_text(Text("\n" + " " * indent).join(pieces))
+        with self._console.capture() as capture:
+            self._console.print(styled, soft_wrap=True, end="")
+        return capture.get()
+
     @contextmanager
     def progress(self) -> Iterator[ProgressBar]:
         """Show a progress bar while the ``with`` block runs, then erase it.

@@ -97,6 +97,24 @@ colored: WARNING yellow, ERROR red, CRITICAL bright red. DEBUG and INFO are
 plain. Color is used only when the output goes to a screen, never in `json`, and
 never when the `NO_COLOR` environment variable is set.
 
+### With the `rich` feature
+
+With the [`rich`](rich.md) feature on too, the terminal and end-of-run lines
+change on a screen:
+
+- The level word of a problem takes the color of its role in `style.py`.
+- A long message wraps under the start of the message. A traceback is not
+  wrapped.
+- A line logged while a progress bar is showing appears above the bar.
+
+```
+10:42:07 | WARNING  | Token for contoso expires in 2 days. Renew it before
+                      the next run.
+```
+
+`NO_COLOR` turns off the color and keeps the wrapping. The log file, the memory
+output, `json` output and redirected output do not change.
+
 ## Keeping secrets out of the logs
 
 - **Values from a credential store are hidden.** Each value `get_secret` reads
