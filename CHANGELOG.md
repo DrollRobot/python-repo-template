@@ -12,6 +12,7 @@ changes (see the [README](README.md)).
 
 - `rich`: a style module for terminal output. With `logging`, log lines wrap and take its
   colors. Off by default.
+- With `rich`, `scripts/demo_output.py` prints every terminal style and log format.
 - `pytest_timing`: saves each test's time, CPU and memory on every test run. Off
   by default.
 - The scripts work with repos on `<org>.ghe.com`.

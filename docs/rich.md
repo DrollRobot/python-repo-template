@@ -8,6 +8,17 @@ the [rich](https://rich.readthedocs.io/) dependency.
 The template manages `style.py`, so a sync replaces local edits. The module
 imports only the standard library and `rich`.
 
+## See every style
+
+The feature adds a script that prints each role, each kind of output and, with
+the `logging` feature, each log format:
+
+```
+uv run scripts/demo_output.py
+```
+
+Add `2> demo.txt` to see what a pipe or a file gets.
+
 ## Two forms
 
 `Output` picks a form from the stream it writes to:

@@ -268,7 +268,9 @@ description = "rich terminal output: panels, tables, a status line and a progres
 default = false
 managed = [
   "src/python_repo_template/style.py",
+  "scripts/demo_output.py",
   "tests/test_style.py",
+  "tests/test_demo_output.py",
 ]
 
 [features.keyring]
