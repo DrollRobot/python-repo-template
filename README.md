@@ -52,7 +52,7 @@ tools in the Python ecosystem.
   See the [logging](https://drollrobot.github.io/python-repo-template/logging/) docs.
 - **Terminal output.** An optional feature that adds a `rich` style module: panels, tables, a
   status line and a progress bar. Piped output stays plain text.
-  See the [terminal output](docs/rich.md) docs.
+  See the [terminal output](https://drollrobot.github.io/python-repo-template/rich/) docs.
 - **Azure container jobs.** An optional feature that runs the package as one or more
   scheduled Azure Container Apps jobs. CI builds the image and points the jobs at it.
   See the [container job](https://drollrobot.github.io/python-repo-template/container-job/)
