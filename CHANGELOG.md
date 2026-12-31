@@ -26,6 +26,7 @@ changes (see the [README](README.md)).
 
 - INFO log lines on the terminal are no longer colored.
 - The terminal separates time, level and message with pipes.
+- The release script tests are marked `slow`, so test runs before a commit or push skip them.
 - Every project gets Dependabot security pull requests, against `main`. If the
   project has private dependencies, uncomment `registries` in the new `uv` entry
   of `dependabot.yml`.

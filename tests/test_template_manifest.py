@@ -27,6 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import template_sync as ts
 
+pytestmark = pytest.mark.slow  # pre-commit runs skip this file; CI runs it
+
 GIT = shutil.which("git") or "git"
 
 _TEST_GIT_ENV = {

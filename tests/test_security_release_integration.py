@@ -23,6 +23,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.slow  # pre-commit runs skip this file; CI runs it
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "security_release.py"
 GIT = shutil.which("git") or "git"
 

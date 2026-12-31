@@ -19,6 +19,7 @@ import pytest
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.slow,  # pre-commit runs skip this file; CI runs it
     pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed"),
     pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed"),
 ]
