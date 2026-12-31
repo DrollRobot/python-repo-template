@@ -228,6 +228,7 @@ ignore_names = [
     # <template-only feature="rich">
     # style.py's public interface, for projects to call
     "Output",
+    "log_line",  # called by log.py
     "headline",
     "panel",
     "stage",

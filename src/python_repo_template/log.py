@@ -303,8 +303,6 @@ class _StyledFormatter(_ColorFormatter):
 
 
 # </template-only>
-
-
 def _screen_formatter(formatter: logging.Formatter, stream: TextIO, spec: str) -> logging.Formatter:
     """Return the formatter for lines written to ``stream``.
 
@@ -557,8 +555,6 @@ class _LiveStreamHandler(_StreamHandler):
 
 
 # </template-only>
-
-
 class _RecordBuffer(logging.Handler):
     """Keep copies of the records it receives, the newest ``max_records`` when one is set."""
 

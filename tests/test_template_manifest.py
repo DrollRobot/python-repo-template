@@ -251,6 +251,26 @@ def test_real_template_new_project_is_clean(real_template: Path, choice: str) ->
         assert any(f'"{name}"' in entrypoint for name in pyproject["project"]["scripts"])
 
 
+# The sample projects CI runs the gates in have logging and rich both on or both off. log.py
+# and style.py also have to pass with only one of them.
+@pytest.mark.integration
+@pytest.mark.parametrize(("on", "off"), [("logging", "rich"), ("rich", "logging")])
+def test_real_template_with_one_of_logging_and_rich_is_clean(
+    real_template: Path, on: str, off: str
+) -> None:
+    project = real_template.parent / f"my-widget-only-{on}"
+    code, _out, err = run(
+        "--template", real_template, "new", project, NO_BOOTSTRAP, "-y", *PROJECT_VALUES,
+        "--feature", f"{on}=true", "--feature", f"{off}=false",
+    )  # fmt: skip
+    assert code == 0, err
+    for gate in (["ruff", "format", "--check", "."], ["vulture"]):
+        proc = subprocess.run(  # noqa: S603  (fixed argv list, no shell)
+            [sys.executable, "-m", *gate], cwd=project, capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 @pytest.mark.integration
 def test_real_template_links_use_the_repo_owner_and_name(real_template: Path) -> None:
     # A repo owned by an organization and spelled unlike the package: every link
