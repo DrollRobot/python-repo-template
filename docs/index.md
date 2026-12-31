@@ -47,6 +47,9 @@ tools in the Python ecosystem.
   OS's user log folder. It hides secrets read from the secrets backend, and adds `-v` and
   `-q` to the command line.
   See the [logging](https://drollrobot.github.io/python-repo-template/logging/) docs.
+- **Terminal output.** An optional feature that adds a `rich` style module: panels, tables, a
+  status line and a progress bar. Piped output stays plain text.
+  See the [terminal output](rich.md) docs.
 - **Azure container jobs.** An optional feature that runs the package as one or more
   scheduled Azure Container Apps jobs. CI builds the image and points the jobs at it.
   See the [container job](https://drollrobot.github.io/python-repo-template/container-job/)
@@ -67,6 +70,7 @@ tools in the Python ecosystem.
 - [Development](development.md): set up, test and contribute to the template.
 - [Config system](config-system.md): how a project's settings and secrets work.
 - [Logging](logging.md): set up a project's log outputs, formats and secret hiding.
+- [Terminal output](rich.md): print panels, tables and progress bars in one style.
 - [GitHub settings](github-settings.md): the settings a project's GitHub repo gets,
   and the script that applies them.
 - [Private dependencies](private-dependencies.md): let CI and Dependabot read

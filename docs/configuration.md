@@ -53,6 +53,7 @@ add them:
 | `config_system` | A per-user `config.toml` for the package's own settings, with a config command. See [Config system](config-system.md). | on |
 | `secret_storage` | Secret backends for the config system. Requires `config_system`. | on |
 | `logging` | Logging setup with terminal, file, memory and end-of-run outputs. See [Logging](logging.md). | on |
+| `rich` | A style module for panels, tables and progress bars on the terminal. See [Terminal output](rich.md). | off |
 | `keyring` | The OS keyring secret backend. Requires `secret_storage`. | on |
 | `keyvault` | The Azure Key Vault secret backend. Requires `secret_storage`. | on |
 | `private_repo_deps` | CI and Dependabot steps that read private git dependencies. See [Private dependencies](private-dependencies.md). | on |

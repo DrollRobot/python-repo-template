@@ -21,6 +21,7 @@ nav:
   - Development: development.md
   - Config system: config-system.md
   - Logging: logging.md
+  - Terminal output: rich.md
   - GitHub settings: github-settings.md
   - Private dependencies: private-dependencies.md
   - Container job: container-job.md

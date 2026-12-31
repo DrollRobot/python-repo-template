@@ -263,6 +263,14 @@ managed = [
   "tests/test_log.py",
 ]
 
+[features.rich]
+description = "rich terminal output: panels, tables, a status line and a progress bar"
+default = false
+managed = [
+  "src/python_repo_template/style.py",
+  "tests/test_style.py",
+]
+
 [features.keyring]
 description = "OS keyring secret backend"
 requires = ["secret_storage"]
