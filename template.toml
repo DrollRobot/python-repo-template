@@ -183,6 +183,7 @@ managed = [
   "tests/test_new_release_integration.py",
   "scripts/github_settings.py",
   "tests/test_github_settings.py",
+  "tests/test_live_github_settings.py",
 ]
 merge = [
   "AGENTS.md",                       # Package Purpose and project rules

@@ -54,6 +54,7 @@ RULESETS_URL = "/repos/o/r/rulesets?per_page=100&page=1"
 VARIABLES = "/repos/o/r/actions/variables/"
 GITHUB = "github.com"
 GHE = "octo.ghe.com"
+GRAPHQL = ("POST", "graphql")
 
 
 class FakeGh:
@@ -1386,28 +1387,222 @@ def test_create_app_uses_the_repos_host(monkeypatch: pytest.MonkeyPatch) -> None
     assert got["post_url"] == "https://octo.ghe.com/organizations/octo-org/settings/apps/new"
     assert got["manifest"]["url"] == "https://octo.ghe.com/o/r"
     assert got["manifest"]["hook_attributes"]["url"] == "https://octo.ghe.com/o/r"
-    assert opened == ["https://octo.ghe.com/apps/my-app/installations/new"]
+    assert opened == ["https://octo.ghe.com/apps/octo-org/my-app/installations/new"]
     targets = [args[args.index("--repo") + 1] for args, _ in gh.runs]
     assert targets == ["octo.ghe.com/o/r"] * 3
 
 
+SUITES = ("GET", "/repos/o/r/commits/HEAD/check-suites?per_page=100")
+
+
 @pytest.mark.unit
+@pytest.mark.regression
 def test_rulesets_on_ghe_com_name_that_hosts_actions_app() -> None:
-    # The Actions app has another id on each host. Only its checks may count.
-    gh = FakeGh({("GET", "/apps/github-actions"): {"id": 42}}, host=GHE)
-    main = gs.shared_rulesets(gs.actions_app_id(gh))[0]
+    # The Actions app has another id on each host. Only its checks may count. A ghe.com host
+    # can answer 404 to /apps/github-actions, so the id comes from the repo's check suites.
+    suites = [
+        {"app": {"slug": "dependabot", "id": 9}},
+        {"app": {"slug": "github-actions", "id": 42}},
+    ]
+    gh = FakeGh({SUITES: {"check_suites": suites}}, host=GHE)
+    main = gs.shared_rulesets(gs.actions_app_id(gh, a_repo(host=GHE)))[0]
     checks = next(r for r in main["rules"] if r["type"] == "required_status_checks")
     assert checks["parameters"]["required_status_checks"] == [
         {"context": "CI summary", "integration_id": 42}
     ]
 
 
+ORG_REPOS = ("GET", "/orgs/o/repos?sort=pushed&per_page=30")
+USER_REPOS = ("GET", "/user/repos?affiliation=owner&sort=pushed&per_page=30")
+OTHER_SUITES = ("GET", "/repos/o/other/commits/HEAD/check-suites?per_page=100")
+WITH_ACTIONS = {"check_suites": [{"app": {"slug": "github-actions", "id": 42}}]}
+LISTED = [{"full_name": "o/r"}, {"full_name": "o/other"}]
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("reply", [None, {}, {"id": None}, {"id": "x"}, []])
-def test_an_actions_app_reply_without_an_id_is_a_settings_error(reply: object) -> None:
-    gh = FakeGh({("GET", "/apps/github-actions"): reply}, host=GHE)
-    with pytest.raises(gs.SettingsError, match=r"octo\.ghe\.com.*GitHub Actions app"):
-        gs.actions_app_id(gh)
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        {},
+        {"check_suites": []},
+        {"check_suites": [{"app": {"slug": "dependabot", "id": 9}}]},
+        {"check_suites": [{"app": {"slug": "github-actions", "id": None}}]},
+    ],
+)
+def test_the_actions_app_id_comes_from_another_repo_of_the_owner(reply: object) -> None:
+    gh = FakeGh({SUITES: reply, ORG_REPOS: LISTED, OTHER_SUITES: WITH_ACTIONS}, host=GHE)
+    repo = a_repo(host=GHE, owner_type="Organization")
+    assert gs.actions_app_id(gh, repo) == 42
+    assert gh.count(*SUITES) == 1
+
+
+@pytest.mark.unit
+def test_a_users_other_repos_are_searched_too() -> None:
+    gh = FakeGh({USER_REPOS: LISTED, OTHER_SUITES: WITH_ACTIONS}, host=GHE)
+    assert gs.actions_app_id(gh, a_repo(host=GHE)) == 42
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+@pytest.mark.parametrize("status", [403, 404, 409, 422])
+def test_a_repo_whose_checks_cannot_be_read_is_passed_over(status: int) -> None:
+    gh = FakeGh({USER_REPOS: LISTED, OTHER_SUITES: WITH_ACTIONS}, errors={SUITES: status}, host=GHE)
+    assert gs.actions_app_id(gh, a_repo(host=GHE)) == 42
+
+
+@pytest.mark.unit
+def test_no_actions_app_id_when_no_repo_has_a_check() -> None:
+    gh = FakeGh({USER_REPOS: LISTED}, errors={SUITES: 409}, host=GHE)
+    assert gs.actions_app_id(gh, a_repo(host=GHE)) is None
+
+
+@pytest.mark.unit
+def test_other_check_suite_failures_are_not_hidden() -> None:
+    gh = FakeGh(errors={SUITES: 500}, host=GHE)
+    with pytest.raises(gs.GhError):
+        gs.actions_app_id(gh, a_repo(host=GHE))
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+def test_without_the_actions_app_id_the_run_finishes_and_warns() -> None:
+    gh = FakeGh({GRAPHQL: roles("admin", 11)}, errors={SUITES: 409}, host=GHE)
+    warnings, problem = gs.apply_settings(gh, a_repo(host=GHE), frozenset())
+    created = [body["name"] for _, path, body in gh.calls if path.endswith("/rulesets")]
+    assert created == ["template: tag protect", "template: tag create"]
+    assert problem is None
+    assert len(warnings) == 1
+    assert "main and develop" in warnings[0]
+
+
+def roles(name: str | None, role_id: int | None, where: str = "repository") -> dict[str, Any]:
+    """A GraphQL reply with one ruleset exemption, in this repo or in another of its owner."""
+    actor = {"repositoryRoleName": name, "repositoryRoleDatabaseId": role_id}
+    found = {"rulesets": {"nodes": [{"bypassActors": {"nodes": [actor]}}]}}
+    empty: dict[str, Any] = {"rulesets": {"nodes": []}}
+    own = found if where == "repository" else empty
+    others = [] if where == "repository" else [found]
+    return {"data": {"repository": own, "repositoryOwner": {"repositories": {"nodes": others}}}}
+
+
+@pytest.mark.unit
+def test_the_admin_role_id_on_github_com_needs_no_lookup() -> None:
+    gh = FakeGh()
+    assert gs.admin_role_id(gh, a_repo()) == 5
+    assert gh.calls == []
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+@pytest.mark.parametrize("where", ["repository", "another"])
+def test_the_admin_role_id_on_ghe_com_comes_from_a_ruleset(where: str) -> None:
+    # A ghe.com host numbers its roles itself, and refuses github.com's id for Admin.
+    gh = FakeGh({GRAPHQL: roles("admin", 11, where)}, host=GHE)
+    admin = gs.admin_role_id(gh, a_repo(host=GHE))
+    assert admin == 11
+    main = gs.shared_rulesets(1, admin)[0]
+    assert [actor["actor_id"] for actor in main["bypass_actors"]] == [11]
+    assert gs.tag_create_ruleset(None, admin)["bypass_actors"][0]["actor_id"] == 11
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "reply", [None, {}, {"data": None}, roles("write", 4), roles(None, None), roles("admin", None)]
+)
+def test_no_admin_role_id_when_no_ruleset_exempts_admins(reply: object) -> None:
+    gh = FakeGh({GRAPHQL: reply}, host=GHE)
+    assert gs.admin_role_id(gh, a_repo(host=GHE)) is None
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+def test_without_the_admin_role_id_the_run_finishes_and_warns() -> None:
+    gh = FakeGh({SUITES: WITH_ACTIONS}, host=GHE)
+    warnings, problem = gs.apply_settings(gh, a_repo(host=GHE), frozenset())
+    created = [body["name"] for method, path, body in gh.calls if path.endswith("/rulesets")]
+    assert created == ["template: tag protect"]
+    assert problem is None
+    assert len(warnings) == 1
+    assert "https://octo.ghe.com/o/r/settings/rules/new?target=branch" in warnings[0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        ('{"message":"Validation Failed","errors":["Invalid bypass actor"]}', "bypass actor"),
+        ('{"errors":[{"message":"name is taken"}]}', "name is taken"),
+    ],
+)
+def test_a_failed_call_says_why_github_refused_it(
+    monkeypatch: pytest.MonkeyPatch, reply: str, reason: str
+) -> None:
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, reply, "gh: Validation Failed (HTTP 422)")
+
+    monkeypatch.setattr(gs.subprocess, "run", fake_run)
+    with pytest.raises(gs.GhError, match=rf"Validation Failed \(HTTP 422\).*{reason}") as caught:
+        gs.Gh("gh", GHE).api("GET", "/x")
+    assert caught.value.status == 422
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+@pytest.mark.parametrize(
+    ("responses", "errors"),
+    [
+        ({SUITES: WITH_ACTIONS}, {}),
+        ({GRAPHQL: roles("admin", 11)}, {SUITES: 409}),
+    ],
+    ids=["no admin role id", "no actions app id"],
+)
+def test_a_skipped_ruleset_is_reported_before_the_run_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    responses: dict[Key, Any],
+    errors: dict[Key, int],
+) -> None:
+    def stop(*_args: object) -> list[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gs, "ensure_merge_methods", stop)
+    gh = FakeGh(responses, errors=errors, host=GHE)
+    with pytest.raises(KeyboardInterrupt):
+        gs.apply_settings(gh, a_repo(host=GHE), frozenset({"security_automerge"}))
+    assert "main and develop" in capsys.readouterr().err.replace(",", " and")
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+def test_a_tag_ruleset_left_alone_is_reported_where_it_is_skipped(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gs.apply_settings(
+        FakeGh({("GET", f"{VARIABLES}RELEASE_APP_ID"): {"value": "7"}}), a_repo(), None
+    )
+    out = capsys.readouterr().out
+    assert "Release tags" in out
+    assert "Skipped" in out
+
+
+@pytest.mark.unit
+@pytest.mark.regression
+def test_an_app_that_is_not_installed_is_not_named_in_a_ruleset(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # GitHub refuses a ruleset that exempts an App which is not installed on the owner.
+    gh = FakeGh(
+        {
+            ("GET", f"{VARIABLES}RELEASE_APP_ID"): {"value": "7"},
+            ("GET", f"{VARIABLES}RELEASE_APP_CLIENT_ID"): {"value": "Iv1"},
+        }
+    )
+    warnings, _ = gs.apply_settings(gh, a_repo(), frozenset({"security_automerge"}))
+    created = [body["name"] for _, path, body in gh.calls if path.endswith("/rulesets") and body]
+    assert "template: tag create" not in created
+    assert any("not installed" in warning for warning in warnings)
+    assert "not installed" in capsys.readouterr().out
 
 
 @pytest.mark.unit

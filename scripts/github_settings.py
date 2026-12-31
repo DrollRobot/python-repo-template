@@ -49,7 +49,8 @@ when that is on another host and the project config has ``github_host = "none"``
 an ERROR line on stderr when it cannot finish: ``gh`` missing or logged out, the repo not on GitHub
 yet, a login without admin rights, a prompt answered 'n', or the GitHub App missing with no
 terminal to register it in. It warns, and still exits 0, when the App is registered but no longer
-installed on the repo.
+installed on the repo, or when a ghe.com host does not show an id that a ruleset needs, so the
+ruleset is skipped.
 
 Standard library only.
 """
@@ -90,12 +91,31 @@ CHECK_NAME = "CI summary"
 GITHUB_COM = "github.com"
 # The GitHub Actions app on github.com: only a check it reports counts.
 ACTIONS_APP_ID = 15368
-# GitHub's built-in "Admin" repository role. The id is community-documented, not official.
+# GitHub's built-in "Admin" repository role on github.com. The id is community-documented, not
+# official. A ghe.com host numbers its roles itself.
 ADMIN_ROLE_ID = 5
+# The bypass actors of the rulesets in a repo and in its owner's recently pushed repos.
+_ROLE_QUERY = """
+query($owner: String!, $name: String!, $count: Int!) {
+  repository(owner: $owner, name: $name) { ...exemptions }
+  repositoryOwner(login: $owner) {
+    repositories(
+      first: $count, ownerAffiliations: OWNER, orderBy: {field: PUSHED_AT, direction: DESC}
+    ) { nodes { ...exemptions } }
+  }
+}
+fragment exemptions on Repository {
+  rulesets(first: 20) {
+    nodes { bypassActors(first: 20) { nodes { repositoryRoleName repositoryRoleDatabaseId } } }
+  }
+}
+"""
 RULESET_PREFIX = "template"
 # The prefix before every project got the script. A ruleset that still has it is renamed.
 OLD_RULESET_PREFIX = "security-automerge"
 PAGE_SIZE = 100
+# How many of the owner's repos, newest push first, to look in for a check from GitHub Actions.
+REPOS_SEARCHED = 30
 # GitHub returns at most 30 Actions variables per page, whatever the request asks for.
 VARIABLES_PAGE_SIZE = 30
 # Where a project keeps its config, in the order the template's sync looks.
@@ -391,6 +411,22 @@ class GhError(SettingsError):
         self.status = status
 
 
+def _reasons(reply: str) -> str:
+    """The reasons in a reply GitHub refused a call with, which ``gh``'s error text leaves out.
+
+    Args:
+        reply: What ``gh`` printed on standard output.
+
+    Returns:
+        The reasons, or an empty string when the reply holds none.
+    """
+    try:
+        errors = json.loads(reply)["errors"]
+        return "; ".join(item if isinstance(item, str) else str(item["message"]) for item in errors)
+    except (ValueError, KeyError, TypeError):  # fmt: skip
+        return ""
+
+
 class Gh:
     """The ``gh`` command line tool."""
 
@@ -423,7 +459,9 @@ class Gh:
         if proc.returncode != 0:
             text = (proc.stderr or proc.stdout).strip()
             found = _HTTP_STATUS.search(text)
-            raise GhError(text, int(found.group(1)) if found else None)
+            status = int(found.group(1)) if found else None
+            reasons = _reasons(proc.stdout)
+            raise GhError(f"{text}: {reasons}" if reasons else text, status)
         return proc.stdout
 
     def api(
@@ -1299,7 +1337,9 @@ def install_app(
         id_var: The repo variable that holds the App's id.
         visit_page: Shows a page's address and returns when the maintainer is done there.
     """
-    install_url = f"https://{repo.host}/apps/{app.slug}/installations/new"
+    # A ghe.com host has the owner in the address. Without it, the page is not found.
+    owner = "" if repo.host == GITHUB_COM else f"{repo.owner}/"
+    install_url = f"https://{repo.host}/apps/{owner}{app.slug}/installations/new"
     task = f'Open this page, choose {repo.full_name}, and click "Install". Then answer d.'
     while True:
         visit_page(install_url, task)
@@ -1874,16 +1914,21 @@ def add_library(
     _print_steps(library)
 
 
-def _admin_bypass() -> dict[str, Any]:
+def _admin_bypass(role_id: int) -> dict[str, Any]:
     """The bypass entry that lets repo admins skip a ruleset.
+
+    Args:
+        role_id: The id of the Admin role on the repo's host.
 
     Returns:
         The bypass actor.
     """
-    return {"actor_type": "RepositoryRole", "actor_id": ADMIN_ROLE_ID, "bypass_mode": "always"}
+    return {"actor_type": "RepositoryRole", "actor_id": role_id, "bypass_mode": "always"}
 
 
-def _branch_ruleset(branch: str, actions_app_id: int, *, up_to_date: bool) -> dict[str, Any]:
+def _branch_ruleset(
+    branch: str, actions_app_id: int, admin_role_id: int, *, up_to_date: bool
+) -> dict[str, Any]:
     """A ruleset that needs a pull request and a passing CI summary for one branch.
 
     Only GitHub Actions may report the CI summary, so no other app can post a passing check.
@@ -1891,6 +1936,7 @@ def _branch_ruleset(branch: str, actions_app_id: int, *, up_to_date: bool) -> di
     Args:
         branch: The branch name.
         actions_app_id: The id of the GitHub Actions app on the repo's host.
+        admin_role_id: The id of the Admin role on the repo's host.
         up_to_date: Whether a pull request must hold the branch's latest commit before it
             merges, so the check ran on the code that lands.
 
@@ -1902,7 +1948,7 @@ def _branch_ruleset(branch: str, actions_app_id: int, *, up_to_date: bool) -> di
         "target": "branch",
         "enforcement": "active",
         "conditions": {"ref_name": {"include": [f"refs/heads/{branch}"], "exclude": []}},
-        "bypass_actors": [_admin_bypass()],
+        "bypass_actors": [_admin_bypass(admin_role_id)],
         "rules": [
             {
                 "type": "pull_request",
@@ -1948,7 +1994,9 @@ def _tag_ruleset(name: str, rules: list[str], bypass: list[dict[str, Any]]) -> d
     }
 
 
-def shared_rulesets(actions_app_id: int = ACTIONS_APP_ID) -> list[dict[str, Any]]:
+def shared_rulesets(
+    actions_app_id: int | None = ACTIONS_APP_ID, admin_role_id: int | None = ADMIN_ROLE_ID
+) -> list[dict[str, Any]]:
     """The rulesets every project gets that do not depend on the release App.
 
     A pull request to ``main`` must be up to date with it, as releases land there. Tag
@@ -1956,28 +2004,35 @@ def shared_rulesets(actions_app_id: int = ACTIONS_APP_ID) -> list[dict[str, Any]
     exempt from a ruleset is exempt from every rule in it.
 
     Args:
-        actions_app_id: The id of the GitHub Actions app on the repo's host.
+        actions_app_id: The id of the GitHub Actions app on the repo's host, or None when it
+            is not known. The rulesets for the branches need it, so they are left out then.
+        admin_role_id: The id of the Admin role on the repo's host, or None when it is not
+            known. The rulesets for the branches are left out then too.
 
     Returns:
         The ruleset bodies, in creation order.
     """
+    tags = _tag_ruleset("tag protect", ["update", "deletion"], [])
+    if actions_app_id is None or admin_role_id is None:
+        return [tags]
     return [
-        _branch_ruleset("main", actions_app_id, up_to_date=True),
-        _branch_ruleset("develop", actions_app_id, up_to_date=False),
-        _tag_ruleset("tag protect", ["update", "deletion"], []),
+        _branch_ruleset("main", actions_app_id, admin_role_id, up_to_date=True),
+        _branch_ruleset("develop", actions_app_id, admin_role_id, up_to_date=False),
+        tags,
     ]
 
 
-def tag_create_ruleset(app_id: int | None) -> dict[str, Any]:
+def tag_create_ruleset(app_id: int | None, admin_role_id: int = ADMIN_ROLE_ID) -> dict[str, Any]:
     """The ruleset that limits who creates release tags.
 
     Args:
         app_id: The release App's id, or None to exempt only admins.
+        admin_role_id: The id of the Admin role on the repo's host.
 
     Returns:
         The ruleset body.
     """
-    bypass = [_admin_bypass()]
+    bypass = [_admin_bypass(admin_role_id)]
     if app_id is not None:
         bypass.append({"actor_type": "Integration", "actor_id": app_id, "bypass_mode": "always"})
     return _tag_ruleset("tag create", ["creation"], bypass)
@@ -2010,26 +2065,99 @@ def _holds(actual: Any, wanted: Any) -> bool:
     return bool(actual == wanted)
 
 
-def actions_app_id(gh: Gh) -> int:
-    """The id of the GitHub Actions app, which differs from host to host.
+def _actions_app_id_in(gh: Gh, full_name: str) -> int | None:
+    """The GitHub Actions app's id in the check suites of a repo's latest commit.
 
     Args:
         gh: The GitHub client.
+        full_name: ``owner/name``.
 
     Returns:
-        The known id on github.com, and the id the host reports on ghe.com.
+        The id, or None when the repo shows no check from GitHub Actions.
 
     Raises:
-        SettingsError: When the host's reply holds no id.
+        GhError: When the check suites cannot be read for a reason not listed below.
+    """
+    path = f"/repos/{full_name}/commits/HEAD/check-suites?per_page={PAGE_SIZE}"
+    try:
+        data = gh.api("GET", path)
+    except GhError as err:
+        # 409: the repo is empty. 404 and 422: HEAD names no commit. 403: no right to read them.
+        if err.status not in (403, 404, 409, 422):
+            raise
+        return None
+    for suite in (data or {}).get("check_suites") or []:
+        app = suite.get("app") or {}
+        if app.get("slug") == "github-actions" and isinstance(app.get("id"), int):
+            return int(app["id"])
+    return None
+
+
+def actions_app_id(gh: Gh, repo: Repo) -> int | None:
+    """The id of the GitHub Actions app, which differs from host to host.
+
+    A ghe.com host can answer 404 to ``/apps/github-actions``. So there the id comes from the
+    check suites that CI created: the repo's own, or else those of another repo of its owner.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        The known id on github.com, and the id in the check suites on ghe.com. None when
+        neither the repo nor the owner's recently pushed repos show one.
+
+    Raises:
+        GhError: When GitHub cannot be asked.
     """
     if gh.host == GITHUB_COM:
         return ACTIONS_APP_ID
-    try:
-        return int(gh.api("GET", "/apps/github-actions")["id"])
-    except (KeyError, TypeError, ValueError):  # fmt: skip
-        raise SettingsError(
-            f"{gh.host} did not give the id of its GitHub Actions app, which the rulesets need"
-        ) from None
+    found = _actions_app_id_in(gh, repo.full_name)
+    if found is not None:
+        return found
+    if repo.owner_type == "Organization":
+        path = f"/orgs/{repo.owner}/repos?sort=pushed&per_page={REPOS_SEARCHED}"
+    else:
+        path = f"/user/repos?affiliation=owner&sort=pushed&per_page={REPOS_SEARCHED}"
+    for other in gh.api("GET", path) or []:
+        if other["full_name"] != repo.full_name:
+            found = _actions_app_id_in(gh, other["full_name"])
+            if found is not None:
+                return found
+    return None
+
+
+def admin_role_id(gh: Gh, repo: Repo) -> int | None:
+    """The id of the Admin role, which the rulesets exempt. It differs from host to host.
+
+    No API lists the built-in roles. So on a ghe.com host the id comes from a ruleset that
+    already exempts admins: the repo's own, or one of another repo of its owner.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        The known id on github.com, and the id in such a ruleset on ghe.com. None when neither
+        the repo nor the owner's recently pushed repos have one.
+
+    Raises:
+        GhError: When GitHub cannot be asked.
+    """
+    if gh.host == GITHUB_COM:
+        return ADMIN_ROLE_ID
+    owner, _, name = repo.full_name.partition("/")
+    variables = {"owner": owner, "name": name, "count": REPOS_SEARCHED}
+    body = {"query": _ROLE_QUERY, "variables": variables}
+    data = (gh.api("POST", "graphql", body, quiet=True) or {}).get("data") or {}
+    others = (data.get("repositoryOwner") or {}).get("repositories") or {}
+    for found in [data.get("repository"), *(others.get("nodes") or [])]:
+        for ruleset in ((found or {}).get("rulesets") or {}).get("nodes") or []:
+            for actor in (ruleset.get("bypassActors") or {}).get("nodes") or []:
+                role_id = actor.get("repositoryRoleDatabaseId")
+                if actor.get("repositoryRoleName") == "admin" and isinstance(role_id, int):
+                    return role_id
+    return None
 
 
 def ensure_rulesets(gh: Gh, repo: Repo, title: str, wanted: Sequence[dict[str, Any]]) -> list[str]:
@@ -2152,6 +2280,13 @@ def tag_create_plan(gh: Gh, repo: Repo, features: frozenset[str] | None) -> TagC
     if "security_automerge" not in features:
         return TagCreate(None, manage=True)
     app_id, warning = _release_app_id(gh, repo)
+    if app_id is not None and app_not_installed(gh, repo):
+        # GitHub refuses a ruleset that exempts an App which is not installed.
+        reason = (
+            "the release App is not installed, and GitHub exempts only an installed App, so the "
+            "'tag create' ruleset was left alone. Install the App, then run this again"
+        )
+        return TagCreate(None, manage=False, warning=reason)
     if app_id is None:
         reason = "no release App is registered, so the 'tag create' ruleset was left alone"
         return TagCreate(None, manage=False, warning=warning or reason)
@@ -2216,6 +2351,35 @@ def ensure_app(gh: Gh, repo: Repo) -> tuple[list[str], str | None]:
     return missing, None
 
 
+def _skipped_rulesets(repo: Repo, actions: int | None, admin: int | None) -> list[str]:
+    """Why rulesets are skipped on a host that does not show an id they need.
+
+    Args:
+        repo: The repo.
+        actions: The id of the GitHub Actions app, or None when it is not known.
+        admin: The id of the Admin role, or None when it is not known.
+
+    Returns:
+        One warning for each missing id.
+    """
+    messages = []
+    if admin is None:
+        messages.append(
+            "the rulesets for main, develop and the creation of v* tags were not set: they "
+            f"exempt admins, and no ruleset of {repo.owner} shows the id of the Admin role on "
+            f"{repo.host}. Create a ruleset with 'Repository admin' in its bypass list and "
+            f"enforcement disabled at https://{repo.host}/{repo.full_name}/settings/rules/new"
+            "?target=branch, then run this again"
+        )
+    if actions is None:
+        messages.append(
+            "the rulesets for main and develop were not set: they need the id of the GitHub "
+            f"Actions app, and no CI results of {repo.owner} show it. Push a commit, wait until "
+            "CI has started, then run this again"
+        )
+    return messages
+
+
 def apply_settings(
     gh: Gh, repo: Repo, features: frozenset[str] | None
 ) -> tuple[list[str], str | None]:
@@ -2237,8 +2401,13 @@ def apply_settings(
     problem = None
     ensure_security_updates(gh, repo)
     # Without rulesets the id is not needed, and asking for it could fail.
-    actions = actions_app_id(gh) if repo.plan_has_rulesets else ACTIONS_APP_ID
-    ensure_rulesets(gh, repo, "Rulesets", shared_rulesets(actions))
+    actions = actions_app_id(gh, repo) if repo.plan_has_rulesets else ACTIONS_APP_ID
+    admin = admin_role_id(gh, repo) if repo.plan_has_rulesets else ADMIN_ROLE_ID
+    ensure_rulesets(gh, repo, "Rulesets", shared_rulesets(actions, admin))
+    # Said here, so that a run that stops later has said it, and again at the end.
+    skipped = _skipped_rulesets(repo, actions, admin)
+    for message in skipped:
+        warn(message)
     if "security_automerge" in on:
         ensure_merge_methods(gh, repo)
         ensure_issues(gh, repo)
@@ -2253,8 +2422,13 @@ def apply_settings(
     # A missing App is already an error, or the reason it could not be found is a warning.
     if tags.warning and not problem and not warnings:
         warnings.append(tags.warning)
-    if tags.manage and repo.plan_has_rulesets:
-        ensure_rulesets(gh, repo, "Release tags", [tag_create_ruleset(tags.app_id)])
+    if tags.manage and repo.plan_has_rulesets and admin is not None:
+        ensure_rulesets(gh, repo, "Release tags", [tag_create_ruleset(tags.app_id, admin)])
+    elif not tags.manage and repo.plan_has_rulesets:
+        section("Release tags")
+        info("Skipped", tags.warning or "the release App's id is needed, and it is not known here")
+    # Added last: the check above takes any earlier warning as the reason for the tags one.
+    warnings += skipped
     return warnings, problem
 
 
