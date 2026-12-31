@@ -92,10 +92,10 @@ json     {"time": "2026-12-15T10:42:07.123-05:00", "level": "INFO", "logger": "m
 - `json` writes one object per line, with an `exception` key for a traceback.
   Tools such as Azure Log Analytics search it by field.
 
-On the terminal and in the end-of-run output, the level word is colored: INFO
-cyan, WARNING yellow, ERROR red, CRITICAL bright red. Color is used only when
-the output goes to a screen, never in `json`, and never when the `NO_COLOR`
-environment variable is set.
+On the terminal and in the end-of-run output, the level word of a problem is
+colored: WARNING yellow, ERROR red, CRITICAL bright red. DEBUG and INFO are
+plain. Color is used only when the output goes to a screen, never in `json`, and
+never when the `NO_COLOR` environment variable is set.
 
 ## Keeping secrets out of the logs
 

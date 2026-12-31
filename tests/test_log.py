@@ -747,7 +747,6 @@ def _tty(monkeypatch: pytest.MonkeyPatch) -> _Tty:
 
 def test_the_colors_are_the_spec_values() -> None:
     assert log.LEVEL_COLORS == {
-        logging.INFO: "\x1b[36m",
         logging.WARNING: "\x1b[33m",
         logging.ERROR: "\x1b[31m",
         logging.CRITICAL: "\x1b[91m",
@@ -755,13 +754,11 @@ def test_the_colors_are_the_spec_values() -> None:
     assert log.RESET == "\x1b[0m"
 
 
-def test_only_the_info_level_word_is_cyan(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_info_has_no_color(monkeypatch: pytest.MonkeyPatch) -> None:
     tty = _tty(monkeypatch)
     log.configure_logging(file=None)
     logging.getLogger(OWN).info("hello")
-    text = tty.getvalue()
-    assert "\x1b[36mINFO\x1b[0m" in text
-    assert text.endswith("\x1b[0m     hello\n")
+    assert not ANSI.search(tty.getvalue())
 
 
 @pytest.mark.parametrize(

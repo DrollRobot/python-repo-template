@@ -143,12 +143,11 @@ def make_formatter(spec: str) -> logging.Formatter:
 
 
 LEVEL_COLORS: dict[int, str] = {
-    logging.INFO: "\x1b[36m",  # cyan
     logging.WARNING: "\x1b[33m",  # yellow
     logging.ERROR: "\x1b[31m",  # red
     logging.CRITICAL: "\x1b[91m",  # bright red
 }
-"""ANSI color of the level word on the terminal, by level. DEBUG has none."""
+"""ANSI color of the level word on the terminal, by level. DEBUG and INFO have none."""
 
 RESET = "\x1b[0m"
 """ANSI code that ends a color."""
