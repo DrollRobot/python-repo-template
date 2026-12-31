@@ -82,7 +82,7 @@ as `"%(levelname)s %(message)s"`, whose `%(asctime)s` is ISO 8601 time:
 
 ```
 full     2026-12-15T10:42:07.123-05:00 | INFO     | my_widget.sync.run | Checked 42 tenants
-short    10:42:07 INFO     Checked 42 tenants
+short    10:42:07 | INFO     | Checked 42 tenants
 message  Checked 42 tenants
 json     {"time": "2026-12-15T10:42:07.123-05:00", "level": "INFO", "logger": "my_widget.sync", "function": "run", "message": "Checked 42 tenants"}
 ```

@@ -23,6 +23,7 @@ changes (see the [README](README.md)).
 ### Changed
 
 - INFO log lines on the terminal are no longer colored.
+- The terminal separates time, level and message with pipes.
 - Every project gets Dependabot security pull requests, against `main`. If the
   project has private dependencies, uncomment `registries` in the new `uv` entry
   of `dependabot.yml`.

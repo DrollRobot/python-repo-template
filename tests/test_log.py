@@ -84,7 +84,7 @@ def test_full_alias_uses_the_records_milliseconds() -> None:
 
 def test_short_alias_matches_the_spec() -> None:
     line = log.make_formatter("short").format(_record())
-    assert re.fullmatch(r"\d\d:\d\d:\d\d INFO     Checked 42 tenants", line)
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \| INFO     \| Checked 42 tenants", line)
 
 
 def test_message_alias_prints_only_the_message_below_warning() -> None:
@@ -161,7 +161,7 @@ def test_terminal_writes_short_lines_to_stderr_at_info(
     logging.getLogger(OWN).debug("hidden")
     logging.getLogger(OWN).info("shown")
     captured = capsys.readouterr()
-    assert re.fullmatch(r"\d\d:\d\d:\d\d INFO     shown\n", captured.err)
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \| INFO     \| shown\n", captured.err)
     assert captured.out == ""
 
 
@@ -482,8 +482,8 @@ def test_end_of_run_prints_problems_again(capsys: pytest.CaptureFixture[str]) ->
     log.print_end_of_run()
     lines = capsys.readouterr().err.splitlines()
     assert lines[0] == "2 problem(s) logged during this run:"
-    assert re.fullmatch(r"\d\d:\d\d:\d\d WARNING  careful", lines[1])
-    assert re.fullmatch(r"\d\d:\d\d:\d\d ERROR    broken", lines[2])
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \| WARNING  \| careful", lines[1])
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \| ERROR    \| broken", lines[2])
     assert len(lines) == 3
 
 
@@ -783,7 +783,7 @@ def test_color_keeps_the_padding(monkeypatch: pytest.MonkeyPatch) -> None:
     tty = _tty(monkeypatch)
     log.configure_logging(file=None)
     logging.getLogger(OWN).info("hello")
-    assert re.fullmatch(r"\d\d:\d\d:\d\d INFO     hello\n", ANSI.sub("", tty.getvalue()))
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \| INFO     \| hello\n", ANSI.sub("", tty.getvalue()))
 
 
 def test_a_level_name_inside_the_message_is_not_colored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -898,7 +898,7 @@ def test_the_traceback_is_printed_once_when_the_terminal_is_on(
     _crash(RuntimeError("boom"))
     err = capsys.readouterr().err
     assert err.count("RuntimeError: boom") == 1
-    assert "CRITICAL Uncaught exception" in err
+    assert "CRITICAL | Uncaught exception" in err
 
 
 def test_the_default_hook_still_runs_when_the_terminal_is_off(

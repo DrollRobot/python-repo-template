@@ -34,7 +34,7 @@ FORMAT_ALIASES: tuple[str, ...] = ("full", "short", "message", "json")
 """Names an output's ``format`` can take in place of a ``%``-style format string."""
 
 FULL_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s.%(funcName)s | %(message)s"
-SHORT_FORMAT = "%(asctime)s %(levelname)-8s %(message)s"
+SHORT_FORMAT = "%(asctime)s | %(levelname)-8s | %(message)s"
 
 
 def _iso_time(record: logging.LogRecord) -> str:

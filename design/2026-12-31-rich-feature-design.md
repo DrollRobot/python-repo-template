@@ -13,7 +13,9 @@ on, log lines on the terminal use the same colors, and the log file stays as it 
 
 - A `rich` template feature, off by default, because it adds a dependency.
 - `style.py` and its tests reach projects through template sync.
-- With `rich` and `logging` on, terminal log lines keep today's layout:
+- The `short` log format separates time, level and message with pipes, with `rich` and without
+  it: `10:42:07 | INFO     | Checked 42 tenants`.
+- With `rich` and `logging` on, terminal log lines keep that layout:
   - The level colors come from the `style.py` palette.
   - A long message wraps under the start of the message text.
   - A log line written while a progress bar is showing appears above the bar, on its own line.
@@ -44,7 +46,7 @@ on, log lines on the terminal use the same colors, and the log file stays as it 
 
 ## Approaches
 
-- **Today's line layout with the rich palette (chosen).** The smallest change to what projects
+- **One line per record with the rich palette (chosen).** The smallest change to what projects
   see. Long messages and progress bars are handled.
 - **A terminal that looks like the tool `style.py` comes from.** Boxes and a progress bar from the
   program, warnings and errors as one line each, and no INFO lines without `-v`. The maintainer
