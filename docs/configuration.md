@@ -62,6 +62,7 @@ add them:
 | `pytest_timing` | Saves each test's time, CPU and memory on every test run, and prints a chart of the run. Uses pytest-timing, which is alpha software. | off |
 | `security_policy` | `SECURITY.md`, and [private vulnerability reporting](github-settings.md#private-vulnerability-reporting) in a public repo. | on |
 | `container_job` | Runs the package as one or more scheduled Azure Container Apps jobs. See [Container job](container-job.md). | off |
+| `release_branches` | Moves a `v4` or `v0.2` branch to each release, for projects that import this one. See [GitHub settings](github-settings.md#rulesets-for-release-branches). | off |
 | `security_automerge` | Merges Dependabot security fixes once CI passes. See [Security auto-merge](security-automerge.md). | off |
 | `security_autorelease` | Releases a patch version with each security fix that reaches the package's users. Requires `security_automerge`. | off |
 | `license` | A `LICENSE` file, with one of the four licenses below. Off gives no `LICENSE` file. | on |

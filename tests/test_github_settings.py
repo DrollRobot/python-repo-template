@@ -519,6 +519,10 @@ BASE_SETTINGS = ["security_updates", "Rulesets"]
         ),
         (frozenset({"github_pages"}), [*BASE_SETTINGS, "pages", "Release tags"]),
         (frozenset({"security_policy"}), [*BASE_SETTINGS, "private_reporting", "Release tags"]),
+        (
+            frozenset({"release_branches"}),
+            [*BASE_SETTINGS, "app", "Release tags", "Release branches"],
+        ),
     ],
 )
 def test_apply_settings_by_feature(
@@ -534,7 +538,7 @@ def test_apply_settings_by_feature(
         return [], None
 
     monkeypatch.setattr(gs, "ensure_app", ensure_app)
-    on = features is not None and "security_automerge" in features
+    on = bool(features and features & {"security_automerge", "release_branches"})
     gh = FakeGh({("GET", VARIABLES + "RELEASE_APP_ID"): {"value": "7"}} if on else {})
     assert gs.apply_settings(gh, a_repo(), features) == ([], None)
     assert ran == expected
@@ -855,6 +859,74 @@ def test_both_ruleset_names_updates_the_new_one_and_warns(
     assert gs.ensure_rulesets(gh, a_repo(), "Rulesets", [main]) == []
     assert "'security-automerge: main'" in capsys.readouterr().err
     assert [method for method, _, _ in gh.calls if method != "GET"] == []
+
+
+RELEASE_BRANCH_REFS = [
+    "refs/heads/v[1-9]",
+    "refs/heads/v[1-9][0-9]",
+    "refs/heads/v0.[0-9]",
+    "refs/heads/v0.[0-9][0-9]",
+]
+
+
+@pytest.mark.unit
+def test_release_branch_rulesets_limit_moves_and_forbid_rewrites() -> None:
+    rulesets = by_name(gs.release_branch_rulesets(7))
+    assert list(rulesets) == ["template: release branch protect", "template: release branch move"]
+    for ruleset in rulesets.values():
+        assert ruleset["target"] == "branch"
+        assert ruleset["enforcement"] == "active"
+        assert ruleset["conditions"]["ref_name"]["include"] == RELEASE_BRANCH_REFS
+    protect = rulesets["template: release branch protect"]
+    assert {r["type"] for r in protect["rules"]} == {"deletion", "non_fast_forward"}
+    assert protect["bypass_actors"] == []
+    move = rulesets["template: release branch move"]
+    assert {r["type"] for r in move["rules"]} == {"creation", "update"}
+    assert {(a["actor_type"], a["actor_id"]) for a in move["bypass_actors"]} == {
+        ("RepositoryRole", 5),
+        ("Integration", 7),
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("app_id", "admin"), [(None, 5), (7, None)])
+def test_release_branch_moves_are_limited_only_with_both_ids(
+    app_id: int | None, admin: int | None
+) -> None:
+    # Without either exemption the ruleset would stop the workflow or the admins.
+    names = [r["name"] for r in gs.release_branch_rulesets(app_id, admin)]
+    assert names == ["template: release branch protect"]
+
+
+@pytest.mark.unit
+def test_release_branches_need_no_app_on_a_plan_without_rulesets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran: list[str] = []
+    monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "ensure_rulesets", lambda gh, repo, title, wanted: [])
+    monkeypatch.setattr(gs, "ensure_app", lambda gh, repo: ran.append("app"))
+    repo = a_repo(private=True, plan_has_rulesets=False)
+    assert gs.apply_settings(FakeGh(), repo, frozenset({"release_branches"})) == ([], None)
+    assert ran == []
+
+
+@pytest.mark.unit
+def test_an_unknown_app_leaves_release_branch_moves_open_and_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wanted_names: list[str] = []
+    monkeypatch.setattr(gs, "ensure_security_updates", lambda gh, repo: [])
+    monkeypatch.setattr(gs, "ensure_app", lambda gh, repo: ([], None))
+    monkeypatch.setattr(
+        gs,
+        "ensure_rulesets",
+        lambda gh, repo, title, wanted: wanted_names.extend(r["name"] for r in wanted),
+    )
+    warnings, _ = gs.apply_settings(FakeGh(), a_repo(), frozenset({"release_branches"}))
+    assert "template: release branch protect" in wanted_names
+    assert "template: release branch move" not in wanted_names
+    assert any("release branch move" in message for message in warnings)
 
 
 @pytest.mark.unit

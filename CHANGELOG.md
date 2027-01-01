@@ -10,6 +10,9 @@ changes (see the [README](README.md)).
 
 ### Added
 
+- `release_branches`: moves a `v4` or `v0.2` branch to each release tag, so
+  importing projects get new releases without editing a tag. Only admins and the
+  release App can move the branch. Off by default.
 - `rich`: a style module for terminal output. With `logging`, log lines wrap and take its
   colors. Off by default.
 - With `rich`, `scripts/demo_output.py` prints every terminal style and log format.

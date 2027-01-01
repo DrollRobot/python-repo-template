@@ -25,6 +25,9 @@ These come with a feature:
     - ``security_automerge``: allows squash merges and merge commits, and turns on Issues,
       where the workflow's failure notices go. Registers the GitHub App the release workflow
       signs in as, when the repo has none, and lets it create ``v*`` tags.
+    - ``release_branches``: registers the same App when the repo has rulesets. Only admins and
+      the App create or move the release branches, such as ``v4`` or ``v0.2``, and nobody
+      deletes or rewrites them.
     - ``github_pages``: publishes the docs site from GitHub Actions.
     - ``security_policy``: turns on private vulnerability reporting in a public repo.
 
@@ -88,6 +91,10 @@ LIBRARY_CLIENT_ID_VAR = "LIBRARY_APP_CLIENT_ID"
 LIBRARY_APP_ID_VAR = "LIBRARY_APP_ID"
 LIBRARY_SLUG_VAR = "LIBRARY_APP_SLUG"
 CHECK_NAME = "CI summary"
+# The branches release-branch.yml moves: v1 to v99, and v0.0 to v0.99.
+RELEASE_BRANCH_REFS = [
+    f"refs/heads/{pattern}" for pattern in ("v[1-9]", "v[1-9][0-9]", "v0.[0-9]", "v0.[0-9][0-9]")
+]
 GITHUB_COM = "github.com"
 # The GitHub Actions app on github.com: only a check it reports counts.
 ACTIONS_APP_ID = 15368
@@ -1973,6 +1980,35 @@ def _branch_ruleset(
     }
 
 
+def _ref_ruleset(
+    name: str,
+    target: str,
+    refs: list[str],
+    rules: list[str],
+    bypass: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """A ruleset made of rules that take no parameters.
+
+    Args:
+        name: The part of the name after the prefix.
+        target: ``branch`` or ``tag``.
+        refs: The ref patterns it covers.
+        rules: The rule types to apply.
+        bypass: Who may skip the ruleset.
+
+    Returns:
+        The ruleset body.
+    """
+    return {
+        "name": f"{RULESET_PREFIX}: {name}",
+        "target": target,
+        "enforcement": "active",
+        "conditions": {"ref_name": {"include": refs, "exclude": []}},
+        "bypass_actors": bypass,
+        "rules": [{"type": rule} for rule in rules],
+    }
+
+
 def _tag_ruleset(name: str, rules: list[str], bypass: list[dict[str, Any]]) -> dict[str, Any]:
     """A ruleset for the ``v*`` tags.
 
@@ -1984,14 +2020,45 @@ def _tag_ruleset(name: str, rules: list[str], bypass: list[dict[str, Any]]) -> d
     Returns:
         The ruleset body.
     """
-    return {
-        "name": f"{RULESET_PREFIX}: {name}",
-        "target": "tag",
-        "enforcement": "active",
-        "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
-        "bypass_actors": bypass,
-        "rules": [{"type": rule} for rule in rules],
-    }
+    return _ref_ruleset(name, "tag", ["refs/tags/v*"], rules, bypass)
+
+
+def release_branch_rulesets(
+    app_id: int | None, admin_role_id: int | None = ADMIN_ROLE_ID
+) -> list[dict[str, Any]]:
+    """The rulesets for the release branches, such as ``v4`` and ``v0.2``.
+
+    Nobody deletes or rewrites them. Only admins and the release App create or move them.
+    These are two rulesets, because an account exempt from a ruleset is exempt from every
+    rule in it.
+
+    Args:
+        app_id: The release App's id, or None when it is not known.
+        admin_role_id: The id of the Admin role on the repo's host, or None when it is not
+            known.
+
+    Returns:
+        The ruleset bodies, in creation order. The one that limits who moves the branches is
+        left out unless both ids are known.
+    """
+    protect = _ref_ruleset(
+        "release branch protect",
+        "branch",
+        RELEASE_BRANCH_REFS,
+        ["deletion", "non_fast_forward"],
+        [],
+    )
+    if app_id is None or admin_role_id is None:
+        return [protect]
+    app = {"actor_type": "Integration", "actor_id": app_id, "bypass_mode": "always"}
+    move = _ref_ruleset(
+        "release branch move",
+        "branch",
+        RELEASE_BRANCH_REFS,
+        ["creation", "update"],
+        [_admin_bypass(admin_role_id), app],
+    )
+    return [protect, move]
 
 
 def shared_rulesets(
@@ -2245,6 +2312,28 @@ def _release_app_id(gh: Gh, repo: Repo) -> tuple[int | None, str | None]:
     return None, f"App id unknown, 'tag create' ruleset left alone: {reason}"
 
 
+def _release_branch_app_id(gh: Gh, repo: Repo) -> tuple[int | None, str | None]:
+    """The release App to exempt in the ``release branch move`` ruleset.
+
+    GitHub exempts only an installed App, so an App that is registered but not installed
+    gives no id.
+
+    Args:
+        gh: The GitHub client.
+        repo: The repo.
+
+    Returns:
+        The id and None, or None and why the ruleset is left out.
+    """
+    app_id, _ = _release_app_id(gh, repo)
+    if app_id is not None and not app_not_installed(gh, repo):
+        return app_id, None
+    return None, (
+        "the release App is not registered and installed, so the 'release branch move' "
+        "ruleset was left alone. Run this again once it is"
+    )
+
+
 @dataclass(frozen=True)
 class TagCreate:
     """What to do with the ruleset that limits who creates release tags.
@@ -2411,6 +2500,8 @@ def apply_settings(
     if "security_automerge" in on:
         ensure_merge_methods(gh, repo)
         ensure_issues(gh, repo)
+    # Without rulesets, the release branch workflow uses its own token and needs no App.
+    if "security_automerge" in on or ("release_branches" in on and repo.plan_has_rulesets):
         missing, problem = ensure_app(gh, repo)
         if not missing and (warning := app_not_installed(gh, repo)):
             warnings.append(warning)
@@ -2427,6 +2518,12 @@ def apply_settings(
     elif not tags.manage and repo.plan_has_rulesets:
         section("Release tags")
         info("Skipped", tags.warning or "the release App's id is needed, and it is not known here")
+    if "release_branches" in on and repo.plan_has_rulesets:
+        app_id, reason = _release_branch_app_id(gh, repo)
+        wanted = release_branch_rulesets(app_id, admin)
+        ensure_rulesets(gh, repo, "Release branches", wanted)
+        if reason and not problem:
+            warnings.append(reason)
     # Added last: the check above takes any earlier warning as the reason for the tags one.
     warnings += skipped
     return warnings, problem

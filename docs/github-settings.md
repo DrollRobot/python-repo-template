@@ -45,7 +45,9 @@ settings that every project gets.
 | [Ruleset `template: tag protect`](#ruleset-tag-protect) | always, if the plan has rulesets |
 | [Merge methods](#merge-methods) | `security_automerge` is on |
 | [Issues](#issues) | `security_automerge` is on |
-| [Release App](#release-app) | `security_automerge` is on |
+| [Release App](#release-app) | `security_automerge` is on, or `release_branches` is on and the plan has rulesets |
+| [Ruleset `template: release branch protect`](#rulesets-for-release-branches) | `release_branches` is on, if the plan has rulesets |
+| [Ruleset `template: release branch move`](#rulesets-for-release-branches) | `release_branches` is on, if the plan has rulesets |
 | [GitHub Pages](#github-pages) | `github_pages` and `mkdocs` are on, if the plan has Pages |
 | [Private vulnerability reporting](#private-vulnerability-reporting) | `security_policy` is on, in a public repo |
 
@@ -67,8 +69,8 @@ yourself, then merge `main` into `develop`.
 
 ### Rulesets
 
-The script changes only the four rulesets named here. It leaves your own rulesets alone. When
-one of the four differs from what the script sets, the next run puts it back. To add a rule,
+The script changes only the rulesets named here. It leaves your own rulesets alone. When
+one of them differs from what the script sets, the next run puts it back. To add a rule,
 make a ruleset of your own.
 
 Private repos on GitHub Free have no rulesets. The script skips them and says so.
@@ -101,6 +103,25 @@ project config whose repo has a release App.
 
 Nobody can move or delete a `v*` tag, admins included. A version always means the same code.
 
+#### Rulesets for release branches
+
+With `release_branches` on, `.github/workflows/release-branch.yml` moves a branch to each
+release tag: `v4` for tag `v4.2.0`, and `v0.2` for tag `v0.2.3`. A project that imports yours
+depends on that branch:
+
+```toml
+[tool.uv.sources]
+my-library = { git = "https://github.com/OWNER/my-library.git", branch = "v4" }
+```
+
+- `release branch move`: only repo admins and the release App can create or move these branches,
+  because importing projects install what is on them. The script leaves this ruleset out while
+  the App is not registered and installed.
+- `release branch protect`: nobody can delete or rewrite them, admins included.
+
+A release on an older line, such as `v4.1.1` after `v4.2.0`, does not move the branch backward.
+The workflow run fails instead.
+
 ### Merge methods
 
 Allows squash merges and merge commits. The workflow squashes security pull requests into
@@ -112,7 +133,7 @@ Turns on Issues. The workflow reports a failed run by opening an issue.
 
 ### Release App
 
-Registers a GitHub App that the workflow signs in as, when the repo has none. This step needs a
+Registers a GitHub App that the release workflows sign in as, when the repo has none. This step needs a
 terminal and a browser. See [Security auto-merge](security-automerge.md#turn-it-on).
 
 ### GitHub Pages

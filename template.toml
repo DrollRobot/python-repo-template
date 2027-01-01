@@ -332,6 +332,12 @@ merge = [
   ".github/workflows/image.yml",  # projects list their private libraries
 ]
 
+[features.release_branches]
+description = "move a v4 or v0.2 branch to each release, for projects that import this one"
+default = false
+managed = ["tests/test_release_branch_workflow.py"]
+merge = [".github/workflows/release-branch.yml"]  # Dependabot bumps its action pins
+
 [features.security_automerge]
 description = "merge Dependabot security fixes on their own once CI passes"
 default = false
