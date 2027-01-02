@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = [pytest.mark.unit, pytest.mark.regression]
+pytestmark = [pytest.mark.unit, pytest.mark.regression, pytest.mark.slow]
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 RELEASE = SCRIPTS / "release"

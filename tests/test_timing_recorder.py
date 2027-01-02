@@ -15,6 +15,8 @@ import pytest
 
 from tests import timing_recorder as recorder
 
+pytestmark = pytest.mark.slow  # pre-push runs skip this file; CI runs it
+
 ROOT = Path(__file__).resolve().parent.parent
 
 SAMPLE_CONFTEST = """\
