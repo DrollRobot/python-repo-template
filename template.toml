@@ -168,6 +168,8 @@ managed = [
   "AGENTS.RELEASING.md",
   "AGENTS.TESTING.md",
   "CLAUDE.md",
+  "tests/_repo_templates.py",
+  "tests/test_repo_templates.py",
   "tests/detect_secrets_hook.py",
   "tests/test_detect_secrets_hook.py",
   "tests/test_mypy_stub_guard.py",

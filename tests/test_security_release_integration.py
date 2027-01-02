@@ -17,11 +17,14 @@ import subprocess
 import sys
 from collections.abc import Callable
 from datetime import date
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+
+from tests._repo_templates import copy_repos
 
 pytestmark = pytest.mark.slow  # pre-commit runs skip this file; CI runs it
 
@@ -179,18 +182,23 @@ class Repo:
         self.main = root / "main"
         self.pr = root / "pr"
         self.out = root / "out"
-        self.main.mkdir()
-        sh(self.main, "init", "-q", "-b", "main")
+        copy_repos(root, f"security-repo-{tag}", partial(self._build, tag=tag))
+
+    @staticmethod
+    def _build(root: Path, *, tag: bool) -> None:
+        main, pr = root / "main", root / "pr"
+        main.mkdir()
+        sh(main, "init", "-q", "-b", "main")
         commit(
-            self.main,
+            main,
             "first",
             pyproject_toml=PYPROJECT,
             uv_lock=_lock(),
             CHANGELOG_md=CHANGELOG,
         )
         if tag:
-            sh(self.main, "tag", "-a", "-m", "v1.2.3", "v1.2.3")
-        sh(self.main, "worktree", "add", "-q", "-b", "dependabot/uv/foo-2", str(self.pr), "main")
+            sh(main, "tag", "-a", "-m", "v1.2.3", "v1.2.3")
+        sh(main, "worktree", "add", "-q", "-b", "dependabot/uv/foo-2", str(pr), "main")
 
     def update_head(self, *, foo: str = "2.0.1", devtool: str = "1.0.0", req: str = "") -> str:
         """Commit a Dependabot-like update on the head; return its sha."""
@@ -270,12 +278,26 @@ def test_prepare_counts_a_release_whose_tag_is_not_made_yet(repo: Repo) -> None:
     assert "[1.2.5]: https://github.com/o/r/compare/v1.2.4...v1.2.5" in changelog
 
 
-@pytest.mark.integration
+@pytest.mark.unit
 @pytest.mark.parametrize("released", ["1.2", "v1.2.4", "1.2.4\n"])
-def test_prepare_refuses_a_badly_formed_release(repo: Repo, released: str) -> None:
-    repo.update_head(req="foo>=2")
+def test_prepare_refuses_a_badly_formed_release(tmp_path: Path, released: str) -> None:
     with pytest.raises(ValueError, match="release"):
-        run(repo, released=released)
+        sr.prepare(
+            tmp_path,
+            tmp_path,
+            tmp_path / "out",
+            pr=7,
+            head_sha="a" * 40,
+            main_sha="b" * 40,
+            head_ref="dependabot/uv/foo-2",
+            main_clean=True,
+            autorelease=True,
+            container=False,
+            repo="o/r",
+            host="github.com",
+            today=date(2026, 12, 12),
+            released=released,
+        )
 
 
 @pytest.mark.integration
@@ -1108,13 +1130,18 @@ class World:
         self.origin = root / "origin.git"
         self.seed = root / "seed"
         self.work = root / "work"
-        self.origin.mkdir()
-        sh(self.origin, "init", "-q", "--bare", "-b", "main")
-        self.seed.mkdir()
-        sh(self.seed, "init", "-q", "-b", "main")
-        sh(self.seed, "remote", "add", "origin", str(self.origin))
-        commit(self.seed, "first", CHANGELOG_md=CHANGELOG, a_txt="one\n")
-        sh(self.seed, "push", "-q", "origin", "main")
+        copy_repos(root, "security-world", self._build)
+
+    @staticmethod
+    def _build(root: Path) -> None:
+        origin, seed = root / "origin.git", root / "seed"
+        origin.mkdir()
+        sh(origin, "init", "-q", "--bare", "-b", "main")
+        seed.mkdir()
+        sh(seed, "init", "-q", "-b", "main")
+        sh(seed, "remote", "add", "origin", str(origin))
+        commit(seed, "first", CHANGELOG_md=CHANGELOG, a_txt="one\n")
+        sh(seed, "push", "-q", "origin", "main")
 
     def add_develop(self, **files: str) -> None:
         sh(self.seed, "switch", "-q", "-c", "develop")
@@ -1501,27 +1528,33 @@ class TwoPulls:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.main = root / "main"
-        self.main.mkdir()
-        sh(self.main, "init", "-q", "-b", "main")
+        self.dirs = {number: root / f"pr{number}" for number in TWO_BRANCHES}
+        copy_repos(root, "security-two-pulls", self._build)
+
+    @staticmethod
+    def _build(root: Path) -> None:
+        main = root / "main"
+        dirs = {number: root / f"pr{number}" for number in TWO_BRANCHES}
+        main.mkdir()
+        sh(main, "init", "-q", "-b", "main")
         commit(
-            self.main,
+            main,
             "first",
             pyproject_toml=TWO_PYPROJECT,
             uv_lock=_two_lock(),
             CHANGELOG_md=CHANGELOG,
         )
-        sh(self.main, "tag", "-a", "-m", "v1.2.3", "v1.2.3")
-        self.dirs = {number: root / f"pr{number}" for number in TWO_BRANCHES}
+        sh(main, "tag", "-a", "-m", "v1.2.3", "v1.2.3")
         for number, branch in TWO_BRANCHES.items():
-            sh(self.main, "worktree", "add", "-q", "-b", branch, str(self.dirs[number]), "main")
+            sh(main, "worktree", "add", "-q", "-b", branch, str(dirs[number]), "main")
         commit(
-            self.dirs[7],
+            dirs[7],
             "Bump foo",
             pyproject_toml=TWO_PYPROJECT.replace("foo>=1", "foo>=2"),
             uv_lock=_two_lock(foo="2.0.1"),
         )
         commit(
-            self.dirs[8],
+            dirs[8],
             "Bump bar",
             pyproject_toml=TWO_PYPROJECT.replace("bar>=1", "bar>=2"),
             uv_lock=_two_lock(bar="2.0.1"),

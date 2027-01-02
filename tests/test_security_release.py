@@ -23,6 +23,8 @@ from typing import Any
 
 import pytest
 
+from tests._repo_templates import copy_repos
+
 pytestmark = pytest.mark.slow  # pre-commit runs skip this file; CI runs it
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "security_release.py"
@@ -608,12 +610,17 @@ def commit_release(git_dir: Path, version: str, foo: str) -> str:
 @pytest.fixture
 def main_repo(tmp_path: Path) -> Path:
     """A checkout of main at the released v1.2.3."""
-    git_dir = tmp_path / "main"
+    copy_repos(tmp_path, "security-main", _build_main_repo)
+    return tmp_path / "main"
+
+
+def _build_main_repo(root: Path) -> None:
+    """Build the checkout of the ``main_repo`` fixture in ``root``."""
+    git_dir = root / "main"
     git_dir.mkdir()
     sh(git_dir, "init", "-b", "main")
     commit_release(git_dir, "1.2.3", "1.0.0")
     sh(git_dir, "tag", "-a", "v1.2.3", "-m", "v1.2.3")
-    return git_dir
 
 
 def merged_dependabot_pr(number: int = 7) -> dict[str, Any]:

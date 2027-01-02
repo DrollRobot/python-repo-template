@@ -12,10 +12,12 @@ import json
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
 
+from tests._repo_templates import copy_repos
 from tests.secrets_push_check import (
     BaselineError,
     Finding,
@@ -247,14 +249,19 @@ _PUBLISHED = _entry("docs/example.md", "hash-published", is_secret=False)
 @pytest.fixture
 def repo(tmp_path: Path, env: dict[str, str]) -> Path:
     """A clone whose one commit, with an audited baseline, is pushed."""
-    remote = tmp_path / "remote.git"
-    _git(env, tmp_path, "init", "-q", "--bare", "-b", "develop", str(remote))
-    work = tmp_path / "work"
-    _git(env, tmp_path, "clone", "-q", str(remote), str(work))
+    copy_repos(tmp_path, "secrets-push-check", partial(_build_repo, env))
+    return tmp_path / "work"
+
+
+def _build_repo(env: dict[str, str], root: Path) -> None:
+    """Build the repos of the ``repo`` fixture in ``root``."""
+    remote = root / "remote.git"
+    _git(env, root, "init", "-q", "--bare", "-b", "develop", str(remote))
+    work = root / "work"
+    _git(env, root, "clone", "-q", str(remote), str(work))
     _git(env, work, "checkout", "-q", "-b", "develop")
     _commit_baseline(env, work, "chore: init", _PUBLISHED)
     _git(env, work, "push", "-q", "-u", "origin", "develop")
-    return work
 
 
 @pytest.mark.integration
