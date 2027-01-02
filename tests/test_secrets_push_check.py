@@ -265,6 +265,7 @@ def _build_repo(env: dict[str, str], root: Path) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_finding_added_then_removed_before_the_push_is_refused(
     env: dict[str, str], repo: Path
@@ -282,6 +283,7 @@ def test_finding_added_then_removed_before_the_push_is_refused(
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_unaudited_finding_in_the_pushed_commit_is_refused(env: dict[str, str], repo: Path) -> None:
     _commit_baseline(
@@ -295,6 +297,7 @@ def test_unaudited_finding_in_the_pushed_commit_is_refused(env: dict[str, str], 
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_push_passes_once_every_new_finding_is_audited(env: dict[str, str], repo: Path) -> None:
     _commit_baseline(
@@ -314,6 +317,7 @@ def test_push_passes_once_every_new_finding_is_audited(env: dict[str, str], repo
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_finding_published_earlier_may_be_removed(env: dict[str, str], repo: Path) -> None:
     _commit_baseline(env, repo, "refactor: drop the example")
@@ -324,6 +328,7 @@ def test_finding_published_earlier_may_be_removed(env: dict[str, str], repo: Pat
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_the_commit_being_pushed_is_checked_not_head(env: dict[str, str], repo: Path) -> None:
     _git(env, repo, "checkout", "-q", "-b", "feature")
@@ -340,6 +345,7 @@ def test_the_commit_being_pushed_is_checked_not_head(env: dict[str, str], repo: 
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_uncommitted_audit_labels_are_pointed_out(env: dict[str, str], repo: Path) -> None:
     _commit_baseline(
@@ -354,6 +360,7 @@ def test_uncommitted_audit_labels_are_pointed_out(env: dict[str, str], repo: Pat
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_pushed_commit_without_a_baseline_is_refused(env: dict[str, str], repo: Path) -> None:
     _git(env, repo, "rm", "-q", _BASELINE)
@@ -366,6 +373,7 @@ def test_pushed_commit_without_a_baseline_is_refused(env: dict[str, str], repo: 
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.regression
 def test_check_reads_the_repo_a_hook_names_in_git_dir(env: dict[str, str], repo: Path) -> None:
     """git exports GIT_DIR to hooks, absolute in a worktree; the check must still work.
@@ -385,6 +393,7 @@ def test_check_reads_the_repo_a_hook_names_in_git_dir(env: dict[str, str], repo:
 
 
 @pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.functional
 def test_first_push_of_a_repo_checks_every_commit(env: dict[str, str], tmp_path: Path) -> None:
     repo = tmp_path / "new"
