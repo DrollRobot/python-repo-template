@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import _repo_templates
 from tests._repo_templates import copy_repos
 
 
@@ -61,6 +62,38 @@ def test_a_copy_uses_its_own_remote_and_worktree(tmp_path: Path) -> None:
     git(second / "tree", "commit", "-q", "--allow-empty", "-m", "feat: side")
     assert git(second / "repo", "log", "-1", "--format=%s", "side") == "feat: side"
     assert git(first / "repo", "log", "-1", "--format=%s", "side") == "chore: init"
+
+
+@pytest.mark.unit
+def test_xdist_workers_share_one_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    builds: list[Path] = []
+
+    def build(root: Path) -> None:
+        builds.append(root)
+        (root / "file").write_text("x", encoding="utf-8")
+
+    for worker in ("gw0", "gw1"):
+        dest = tmp_path / f"popen-{worker}" / "dest"
+        dest.mkdir(parents=True)
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+        copy_repos(dest, "shared", build)
+        assert (dest / "file").read_text(encoding="utf-8") == "x"
+
+    assert len(builds) == 1
+
+
+@pytest.mark.unit
+def test_a_lock_that_is_never_released_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(_repo_templates, "_WAIT_SECONDS", 0.0)
+    (tmp_path / "template-stuck.lock").touch()
+
+    with pytest.raises(TimeoutError, match=r"template-stuck\.lock"):
+        copy_repos(dest, "stuck", lambda root: None)
 
 
 @pytest.mark.unit
